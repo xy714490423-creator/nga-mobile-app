@@ -1,9 +1,11 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useRouter } from 'expo-router';
-import React, { useMemo, useState } from 'react';
+import { useFocusEffect, useRouter } from 'expo-router';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   Alert,
+  BackHandler,
   FlatList,
+  Keyboard,
   Pressable,
   StyleSheet,
   Text,
@@ -21,6 +23,20 @@ export default function HistoryScreen() {
   const router = useRouter();
   const { history, removeHistory, clearAllHistory, palette } = useApp();
   const [filter, setFilter] = useState('');
+
+  useFocusEffect(
+    useCallback(() => {
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (filter.length > 0) {
+          setFilter('');
+          Keyboard.dismiss();
+          return true;
+        }
+        return false;
+      });
+      return () => sub.remove();
+    }, [filter])
+  );
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();

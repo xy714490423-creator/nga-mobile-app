@@ -1,11 +1,13 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Animated,
+  BackHandler,
+  Keyboard,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -312,6 +314,41 @@ export default function ForumHomeScreen() {
 
   const trimmedQuery = searchText.trim();
   const isTidQuery = /^\d{5,}$/.test(trimmedQuery);
+  const exitSearchMode = useCallback(() => {
+    setSearchText('');
+    setRemoteSearchResults(null);
+    Keyboard.dismiss();
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (searchText.length > 0 || remoteSearchResults !== null) {
+          exitSearchMode();
+          return true;
+        }
+        if (editingFavorites) {
+          setEditingFavorites(false);
+          setSelectedEditKey(null);
+          return true;
+        }
+        if (selectedRailId !== FAVORITES_TAB_ID) {
+          switchRailCategory(FAVORITES_TAB_ID);
+          return true;
+        }
+        return false;
+      });
+      return () => sub.remove();
+    }, [
+      searchText,
+      remoteSearchResults,
+      editingFavorites,
+      selectedRailId,
+      exitSearchMode,
+      switchRailCategory,
+    ])
+  );
+
   const isFidQuery = /^-?\d{1,9}$/.test(trimmedQuery) && trimmedQuery !== '0';
   const displayedRecent = showAllRecent
     ? visitedBoards
@@ -331,29 +368,43 @@ export default function ForumHomeScreen() {
           },
         ]}
       >
-        <Pressable
-          onPress={() => router.push(session ? '/(tabs)/profile' : '/login')}
-          style={[
-            styles.avatarBtn,
-            { backgroundColor: palette.iconTileBg, borderColor: palette.border },
-          ]}
-          hitSlop={6}
-        >
-          {avatarUri ? (
-            <ExpoImage
-              source={{ uri: avatarUri }}
-              style={styles.avatarImg}
-              contentFit="cover"
-              cachePolicy="memory-disk"
-            />
-          ) : (
-            <Ionicons
-              name={session ? 'person' : 'paw'}
-              size={18}
-              color={session ? palette.accent : palette.gold}
-            />
-          )}
-        </Pressable>
+        {trimmedQuery ? (
+          <Pressable
+            onPress={exitSearchMode}
+            accessibilityLabel="退出搜索"
+            style={[
+              styles.avatarBtn,
+              { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
+            ]}
+            hitSlop={6}
+          >
+            <Ionicons name="chevron-back" size={20} color={palette.text} />
+          </Pressable>
+        ) : (
+          <Pressable
+            onPress={() => router.push(session ? '/(tabs)/profile' : '/login')}
+            style={[
+              styles.avatarBtn,
+              { backgroundColor: palette.iconTileBg, borderColor: palette.border },
+            ]}
+            hitSlop={6}
+          >
+            {avatarUri ? (
+              <ExpoImage
+                source={{ uri: avatarUri }}
+                style={styles.avatarImg}
+                contentFit="cover"
+                cachePolicy="memory-disk"
+              />
+            ) : (
+              <Ionicons
+                name={session ? 'person' : 'paw'}
+                size={18}
+                color={session ? palette.accent : palette.gold}
+              />
+            )}
+          </Pressable>
+        )}
 
         <View
           style={[
@@ -478,8 +529,14 @@ export default function ForumHomeScreen() {
             </View>
           ) : null}
 
-          <View style={styles.searchSectionHeader}>
-            <Text style={[styles.sectionTitle, { color: palette.text }]}>
+          <View
+            style={[
+              styles.searchSectionHeader,
+              styles.paneHeaderGlass,
+              { backgroundColor: palette.glassBg, borderColor: palette.glassBorder, marginHorizontal: 0 },
+            ]}
+          >
+            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
               {remoteSearchResults ? '全站搜索结果' : '本地匹配版面'} (
               {(remoteSearchResults ?? localMatches).length})
             </Text>
@@ -1070,7 +1127,7 @@ export default function ForumHomeScreen() {
                       <View
                         style={[styles.groupBar, { backgroundColor: palette.accent }]}
                       />
-                      <Text style={[styles.groupTitle, { color: palette.textSecondary }]}>
+                      <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.groupTitle, { color: palette.textSecondary }]}>
                         {grp.name}
                       </Text>
                     </View>
