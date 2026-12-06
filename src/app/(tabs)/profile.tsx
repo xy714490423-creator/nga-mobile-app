@@ -1,9 +1,10 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
-import React from 'react';
+import React, { useCallback, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Pressable,
   ScrollView,
@@ -12,8 +13,9 @@ import {
   View,
 } from 'react-native';
 
-import { getCardShadow } from '@/constants/ngaTheme';
+import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
+import { ngaApi, type NgaCheckInStat } from '@/services/ngaApi';
 import type { ThemePreference } from '@/types/nga';
 
 export default function ProfileScreen() {
@@ -29,6 +31,72 @@ export default function ProfileScreen() {
     refreshProfile,
     palette,
   } = useApp();
+
+  const textOutline = getTextOutlineStyle(palette, 'normal');
+  const subtleOutline = getTextOutlineStyle(palette, 'subtle');
+  const [checkInStat, setCheckInStat] = useState<NgaCheckInStat | null>(null);
+  const [loadingCheckIn, setLoadingCheckIn] = useState(false);
+  const [checkingIn, setCheckingIn] = useState(false);
+
+  const loadCheckInStat = useCallback(async () => {
+    if (!session) {
+      setCheckInStat(null);
+      return;
+    }
+    setLoadingCheckIn(true);
+    try {
+      const stat = await ngaApi.fetchCheckInStat(session);
+      setCheckInStat(stat);
+    } catch {
+      // ignore transient errors
+    } finally {
+      setLoadingCheckIn(false);
+    }
+  }, [session]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadCheckInStat();
+    }, [loadCheckInStat])
+  );
+
+  const handleCheckIn = async () => {
+    if (!session) {
+      Alert.alert('请先登录', '每日签到需要先登录 NGA 账号。', [
+        { text: '取消', style: 'cancel' },
+        { text: '去登录', onPress: () => router.push('/login') },
+      ]);
+      return;
+    }
+    setCheckingIn(true);
+    try {
+      const res = await ngaApi.performCheckIn(session);
+      if (res.stat) {
+        setCheckInStat(res.stat);
+      } else {
+        setCheckInStat((prev) =>
+          prev
+            ? {
+                ...prev,
+                checkedInToday: true,
+                sum: res.alreadyCheckedIn ? prev.sum : prev.sum + 1,
+                continued: res.alreadyCheckedIn ? prev.continued : prev.continued + 1,
+              }
+            : { continued: 1, sum: 1, lastTime: Math.floor(Date.now() / 1000), checkedInToday: true }
+        );
+      }
+      Alert.alert(res.alreadyCheckedIn ? '今日已签到' : '签到成功', res.message);
+    } catch (err) {
+      Alert.alert('签到失败', err instanceof Error ? err.message : '请稍后重试');
+    } finally {
+      setCheckingIn(false);
+    }
+  };
+
+  const copperTotal = checkInStat?.moneyCopper ?? profile?.money ?? 0;
+  const goldCoins = Math.floor(copperTotal / 10000);
+  const silverCoins = Math.floor((copperTotal % 10000) / 100);
+  const copperCoins = copperTotal % 100;
 
   const handleLogout = () => {
     Alert.alert('退出登录', '确定要退出当前 NGA 账号吗？本地历史浏览记录仍会保留。', [
@@ -148,20 +216,110 @@ export default function ProfileScreen() {
         )}
       </View>
 
+      {/* Daily Forum Check-In Card */}
+      {session ? (
+        <View
+          style={[
+            styles.card,
+            getCardShadow(palette, 'sm'),
+            { backgroundColor: palette.card, borderColor: palette.glassBorder },
+          ]}
+        >
+          <View style={styles.checkInHeader}>
+            <View style={styles.checkInInfo}>
+              <View style={styles.checkInTitleRow}>
+                <Ionicons name="calendar-outline" size={16} color={palette.accent} />
+                <Text style={[styles.sectionTitle, textOutline, { color: palette.text }]}>
+                  论坛每日签到
+                </Text>
+                <Pressable onPress={loadCheckInStat} hitSlop={8}>
+                  {loadingCheckIn ? (
+                    <ActivityIndicator size="small" color={palette.textMuted} />
+                  ) : (
+                    <Ionicons name="refresh-outline" size={15} color={palette.textMuted} />
+                  )}
+                </Pressable>
+              </View>
+              <Text style={[styles.checkInDays, subtleOutline, { color: palette.textSecondary }]}>
+                {checkInStat
+                  ? `累计签到 ${checkInStat.sum} 天 · 连续签到 ${checkInStat.continued} 天`
+                  : '完成每日签到以解锁各分区发帖与回复权限'}
+              </Text>
+              <View style={styles.coinRow}>
+                <View style={styles.coinItem}>
+                  <Text style={[styles.coinNum, subtleOutline, { color: palette.text }]}>{goldCoins}</Text>
+                  <View style={[styles.coinDot, { backgroundColor: '#F59E0B' }]} />
+                </View>
+                <View style={styles.coinItem}>
+                  <Text style={[styles.coinNum, subtleOutline, { color: palette.text }]}>{silverCoins}</Text>
+                  <View style={[styles.coinDot, { backgroundColor: '#9CA3AF' }]} />
+                </View>
+                <View style={styles.coinItem}>
+                  <Text style={[styles.coinNum, subtleOutline, { color: palette.text }]}>{copperCoins}</Text>
+                  <View style={[styles.coinDot, { backgroundColor: '#92400E' }]} />
+                </View>
+                {checkInStat?.moneyN !== undefined ? (
+                  <View style={[styles.coinItem, { marginLeft: 8 }]}>
+                    <Text style={[styles.coinNum, subtleOutline, { color: palette.text }]}>
+                      N币: {checkInStat.moneyN}
+                    </Text>
+                    <View style={[styles.coinDot, { backgroundColor: '#7C3AED' }]} />
+                  </View>
+                ) : null}
+              </View>
+            </View>
+
+            <Pressable
+              disabled={checkingIn || Boolean(checkInStat?.checkedInToday)}
+              onPress={handleCheckIn}
+              style={({ pressed }) => [
+                styles.checkInBtn,
+                {
+                  backgroundColor: checkInStat?.checkedInToday
+                    ? palette.surfaceAlt
+                    : palette.accent,
+                  borderColor: checkInStat?.checkedInToday
+                    ? palette.glassBorder
+                    : palette.accent,
+                  opacity: pressed ? 0.85 : 1,
+                },
+              ]}
+            >
+              {checkingIn ? (
+                <ActivityIndicator size="small" color={palette.accentText} />
+              ) : (
+                <Text
+                  style={[
+                    styles.checkInBtnText,
+                    {
+                      color: checkInStat?.checkedInToday
+                        ? palette.textSecondary
+                        : palette.accentText,
+                    },
+                  ]}
+                >
+                  {checkInStat?.checkedInToday ? '已签到' : '签到'}
+                </Text>
+              )}
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
       {/* Theme Selector */}
       <View
         style={[
           styles.card,
           getCardShadow(palette, 'sm'),
-          { backgroundColor: palette.card, borderColor: palette.border },
+          { backgroundColor: palette.card, borderColor: palette.glassBorder },
         ]}
       >
-        <Text style={[styles.sectionTitle, { color: palette.text }]}>阅读配色主题</Text>
+        <Text style={[styles.sectionTitle, textOutline, { color: palette.text }]}>阅读配色主题</Text>
         <View style={styles.themeRow}>
           {(
             [
               { key: 'auto', label: '跟随系统', icon: 'phone-portrait-outline' },
-              { key: 'light', label: '经典羊皮纸', icon: 'sunny-outline' },
+              { key: 'light', label: '浅色猫娘', icon: 'sunny-outline' },
               { key: 'dark', label: '夜间模式', icon: 'moon-outline' },
             ] as { key: ThemePreference; label: string; icon: keyof typeof Ionicons.glyphMap }[]
           ).map((opt) => {
@@ -228,7 +386,7 @@ export default function ProfileScreen() {
         <MenuRow
           icon="globe-outline"
           title="打开 NGA 网页原站"
-          subtitle="https://bbs.nga.cn · 客户端 v1.0.8"
+          subtitle="https://bbs.nga.cn · 客户端 v1.0.9"
           onPress={() => WebBrowser.openBrowserAsync('https://bbs.nga.cn').catch(() => undefined)}
         />
       </View>
@@ -263,8 +421,8 @@ function MenuRow({
         <Ionicons name={icon} size={18} color={palette.accent} />
       </View>
       <View style={styles.menuText}>
-        <Text style={[styles.menuTitle, { color: palette.text }]}>{title}</Text>
-        <Text style={[styles.menuSub, { color: palette.textMuted }]}>{subtitle}</Text>
+        <Text style={[styles.menuTitle, getTextOutlineStyle(palette, 'subtle'), { color: palette.text }]}>{title}</Text>
+        <Text style={[styles.menuSub, getTextOutlineStyle(palette, 'subtle'), { color: palette.textMuted }]}>{subtitle}</Text>
       </View>
       <Ionicons name="chevron-forward" size={18} color={palette.textMuted} />
     </Pressable>
@@ -374,6 +532,59 @@ const styles = StyleSheet.create({
   sectionTitle: {
     fontSize: 15,
     fontWeight: '700',
+  },
+  checkInHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  checkInInfo: {
+    flex: 1,
+    gap: 5,
+  },
+  checkInTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  checkInDays: {
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  coinRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 2,
+  },
+  coinItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  coinNum: {
+    fontSize: 12,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  coinDot: {
+    width: 11,
+    height: 11,
+    borderRadius: 5.5,
+  },
+  checkInBtn: {
+    minWidth: 74,
+    height: 38,
+    paddingHorizontal: 14,
+    borderRadius: 19,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkInBtnText: {
+    fontSize: 13.5,
+    fontWeight: '800',
   },
   themeRow: {
     flexDirection: 'row',

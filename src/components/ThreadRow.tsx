@@ -2,7 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { getCardShadow } from '../constants/ngaTheme';
+import { getCardShadow, getTextOutlineStyle } from '../constants/ngaTheme';
 import { useApp } from '../context/AppContext';
 import { bbCodeToPlainPreview } from '../services/bbcodeParser';
 import { formatNgaTime } from '../services/ngaJson';
@@ -24,6 +24,8 @@ export function ThreadRow({
   const { palette } = useApp();
   const isHot = item.replies >= 100;
   const hasBadges = Boolean(item.isTopped || item.isDigest || item.isCollection || item.isLocked);
+  const textOutline = getTextOutlineStyle(palette, 'normal');
+  const subtleOutline = getTextOutlineStyle(palette, 'subtle');
 
   return (
     <Pressable
@@ -66,6 +68,7 @@ export function ThreadRow({
       <Text
         style={[
           styles.subject,
+          textOutline,
           {
             color: item.titleColor || palette.text,
             fontWeight: item.titleBold || item.isTopped ? '700' : '600',
@@ -85,7 +88,7 @@ export function ThreadRow({
             { backgroundColor: palette.quoteBg, borderLeftColor: palette.accent },
           ]}
         >
-          <Text style={[styles.snippetText, { color: palette.textSecondary }]} numberOfLines={2}>
+          <Text style={[styles.snippetText, subtleOutline, { color: palette.textSecondary }]} numberOfLines={2}>
             我的回复：{bbCodeToPlainPreview(item.replySnippet.content, 100)}
           </Text>
         </View>
@@ -96,11 +99,11 @@ export function ThreadRow({
           <View style={[styles.authorDot, { backgroundColor: palette.surfaceAlt }]}>
             <Ionicons name="person" size={9} color={palette.textMuted} />
           </View>
-          <Text style={[styles.metaText, { color: palette.textSecondary }]} numberOfLines={1}>
+          <Text style={[styles.metaText, subtleOutline, { color: palette.textSecondary }]} numberOfLines={1}>
             {item.author}
           </Text>
-          <Text style={[styles.dot, { color: palette.textMuted }]}>·</Text>
-          <Text style={[styles.metaTime, { color: palette.textMuted }]}>
+          <Text style={[styles.dot, subtleOutline, { color: palette.textMuted }]}>·</Text>
+          <Text style={[styles.metaTime, subtleOutline, { color: palette.textMuted }]}>
             {formatNgaTime(item.lastpost || item.postdate)}
           </Text>
         </View>

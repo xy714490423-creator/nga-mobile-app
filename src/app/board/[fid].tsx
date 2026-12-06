@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -15,7 +15,9 @@ import {
 } from 'react-native';
 
 import { BoardIcon } from '@/components/BoardIcon';
+import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { ThreadRow } from '@/components/ThreadRow';
+import { getTextOutlineStyle } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 import { ngaApi } from '@/services/ngaApi';
 import type { NgaSubForum, NgaThreadItem } from '@/types/nga';
@@ -23,7 +25,8 @@ import type { NgaSubForum, NgaThreadItem } from '@/types/nga';
 export default function BoardScreen() {
   const params = useLocalSearchParams<{ fid: string; stid?: string; name?: string }>();
   const router = useRouter();
-  const { session, palette, isBoardPinned, togglePinBoard, recordVisitedBoard } = useApp();
+  const { session, palette, isBoardPinned, togglePinBoard, recordVisitedBoard, postMutationSignal } = useApp();
+  const lastHandledPostTsRef = useRef<number>(postMutationSignal?.ts || 0);
 
   const fid = params.fid || '';
   const stid = params.stid || '';
@@ -98,6 +101,20 @@ export default function BoardScreen() {
     loadThreads(1, false);
   }, [loadThreads]);
 
+  useFocusEffect(
+    useCallback(() => {
+      if (
+        postMutationSignal &&
+        postMutationSignal.kind === 'new' &&
+        (!postMutationSignal.fid || postMutationSignal.fid === fid) &&
+        postMutationSignal.ts > lastHandledPostTsRef.current
+      ) {
+        lastHandledPostTsRef.current = postMutationSignal.ts;
+        loadThreads(1, false);
+      }
+    }, [postMutationSignal, fid, loadThreads])
+  );
+
   const pinned = isBoardPinned(fid, stid || undefined);
 
   const handleOpenCompose = () => {
@@ -120,7 +137,8 @@ export default function BoardScreen() {
   };
 
   return (
-    <View style={[styles.container, { backgroundColor: palette.background }]}>
+    <View style={[styles.container, { backgroundColor: 'transparent' }]}>
+      <CatgirlBackdrop />
       <Stack.Screen
         options={{
           title: boardName,
@@ -135,7 +153,10 @@ export default function BoardScreen() {
                 tilePadding={2}
               />
               <Text
-                style={{ fontSize: 16.5, fontWeight: '800', color: palette.text, flexShrink: 1 }}
+                style={[
+                  { fontSize: 16.5, fontWeight: '800', color: palette.text, flexShrink: 1 },
+                  getTextOutlineStyle(palette, 'subtle'),
+                ]}
                 numberOfLines={1}
               >
                 {boardName}
@@ -180,7 +201,7 @@ export default function BoardScreen() {
         <View
           style={[
             styles.searchRow,
-            { backgroundColor: palette.background, borderColor: palette.border },
+            { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
           ]}
         >
           <Ionicons name="search-outline" size={16} color={palette.textMuted} />

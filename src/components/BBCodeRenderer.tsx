@@ -12,8 +12,10 @@ import {
   type TextStyle,
 } from 'react-native';
 
+import { getTextOutlineStyle } from '../constants/ngaTheme';
 import { useApp } from '../context/AppContext';
 import { parseBbCode, type BbNode } from '../services/bbcodeParser';
+import { resolveImageCandidates } from '../services/ngaJson';
 
 interface BBCodeRendererProps {
   content: string;
@@ -106,7 +108,7 @@ function CollapseBlock({
   );
 }
 
-function PostImageBlock({
+export function PostImageBlock({
   url,
   onPress,
 }: {
@@ -114,11 +116,15 @@ function PostImageBlock({
   onPress?: (url: string) => void;
 }) {
   const { palette } = useApp();
+  const candidates = useMemo(() => resolveImageCandidates(url), [url]);
+  const [candidateIdx, setCandidateIdx] = useState(0);
   const [ratio, setRatio] = useState(1.5);
   const [failed, setFailed] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
 
-  if (failed) {
+  const activeSource = candidates[candidateIdx] || { uri: url };
+
+  if (failed || !activeSource.uri) {
     return (
       <View
         style={[
@@ -129,17 +135,32 @@ function PostImageBlock({
         <Ionicons name="image-outline" size={18} color={palette.textMuted} />
         <Pressable
           onPress={() => {
+            setCandidateIdx(0);
             setFailed(false);
             setRetryTick((n) => n + 1);
           }}
           style={{ flex: 1 }}
         >
-          <Text style={[styles.imgFallbackText, { color: palette.accent }]} numberOfLines={1}>
+          <Text
+            style={[
+              styles.imgFallbackText,
+              getTextOutlineStyle(palette, 'subtle'),
+              { color: palette.accent },
+            ]}
+            numberOfLines={1}
+          >
             图片加载失败，点此重试
           </Text>
         </Pressable>
-        <Pressable onPress={() => Linking.openURL(url).catch(() => undefined)} hitSlop={8}>
-          <Text style={{ color: palette.link, fontSize: 12, fontWeight: '600' }}>原图</Text>
+        <Pressable onPress={() => Linking.openURL(activeSource.uri || url).catch(() => undefined)} hitSlop={8}>
+          <Text
+            style={[
+              { color: palette.link, fontSize: 12, fontWeight: '600' },
+              getTextOutlineStyle(palette, 'subtle'),
+            ]}
+          >
+            原图
+          </Text>
         </Pressable>
       </View>
     );
@@ -147,19 +168,19 @@ function PostImageBlock({
 
   return (
     <Pressable
-      onPress={() => onPress?.(url)}
+      onPress={() => onPress?.(activeSource.uri)}
       style={[
         styles.imgWrapper,
         {
           borderColor: palette.border,
-          backgroundColor: palette.isDark ? '#2B2621' : 'rgba(0,0,0,0.03)',
+          backgroundColor: palette.isDark ? 'rgba(30, 26, 36, 0.65)' : 'rgba(225, 218, 210, 0.45)',
         },
       ]}
     >
       <ExpoImage
-        key={`${url}_${retryTick}`}
-        source={{ uri: url, headers: { Referer: 'https://bbs.nga.cn/' } }}
-        style={[styles.postImg, { aspectRatio: Math.max(0.5, Math.min(2.6, ratio)) }]}
+        key={`${activeSource.uri}_${candidateIdx}_${retryTick}`}
+        source={activeSource}
+        style={[styles.postImg, { aspectRatio: Math.max(0.42, Math.min(2.6, ratio)) }]}
         contentFit="contain"
         cachePolicy="memory-disk"
         transition={120}
@@ -168,7 +189,13 @@ function PostImageBlock({
           const h = e.source?.height;
           if (w && h) setRatio(w / h);
         }}
-        onError={() => setFailed(true)}
+        onError={() => {
+          if (candidateIdx + 1 < candidates.length) {
+            setCandidateIdx((prev) => prev + 1);
+          } else {
+            setFailed(true);
+          }
+        }}
       />
     </Pressable>
   );
@@ -348,6 +375,7 @@ function BbNodeList({
     color: palette.text,
     fontSize: compact ? 13 : 15,
     lineHeight: compact ? 20 : 23,
+    ...getTextOutlineStyle(palette, 'normal'),
   };
 
   // Group contiguous inline nodes into a single <Text> container
@@ -483,7 +511,7 @@ function BbNodeList({
               { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
             ]}
           >
-            <Text selectable style={[styles.codeText, { color: palette.text }]}>
+            <Text selectable style={[styles.codeText, getTextOutlineStyle(palette, 'subtle'), { color: palette.text }]}>
               {node.code}
             </Text>
           </View>

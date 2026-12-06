@@ -18,6 +18,13 @@ import type {
   ThemePreference,
 } from '../types/nga';
 
+export interface PostMutationSignal {
+  kind: 'reply' | 'new';
+  tid?: number;
+  fid?: string;
+  ts: number;
+}
+
 interface AppContextValue {
   isHydrated: boolean;
   session: NgaSession | null;
@@ -31,6 +38,8 @@ interface AppContextValue {
   isDark: boolean;
   palette: NgaPalette;
   notiReadTs: number;
+  postMutationSignal: PostMutationSignal | null;
+  notifyPostCreated: (signal: Omit<PostMutationSignal, 'ts'>) => void;
   loginWithCredentials: (uid: string, cid: string, extraCookie?: string) => Promise<NgaUserProfile | null>;
   refreshProfile: () => Promise<void>;
   refreshFavoriteBoards: () => Promise<void>;
@@ -62,6 +71,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [visitedBoards, setVisitedBoards] = useState<BoardEntry[]>([]);
   const [themePref, setThemePrefState] = useState<ThemePreference>('auto');
   const [notiReadTs, setNotiReadTs] = useState<number>(0);
+  const [postMutationSignal, setPostMutationSignal] = useState<PostMutationSignal | null>(null);
+
+  const notifyPostCreated = useCallback((signal: Omit<PostMutationSignal, 'ts'>) => {
+    setPostMutationSignal({ ...signal, ts: Date.now() });
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -327,6 +341,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       isDark,
       palette,
       notiReadTs,
+      postMutationSignal,
+      notifyPostCreated,
       loginWithCredentials,
       refreshProfile,
       refreshFavoriteBoards,
@@ -355,6 +371,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       isDark,
       palette,
       notiReadTs,
+      postMutationSignal,
+      notifyPostCreated,
       loginWithCredentials,
       refreshProfile,
       refreshFavoriteBoards,

@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Linking,
   Modal,
@@ -10,6 +10,8 @@ import {
   Text,
   View,
 } from 'react-native';
+
+import { resolveImageCandidates } from '@/services/ngaJson';
 
 interface ImageViewerModalProps {
   visible: boolean;
@@ -28,6 +30,14 @@ export function ImageViewerModal({
 }: ImageViewerModalProps) {
   const safeIndex = Math.max(0, Math.min(images.length - 1, currentIndex));
   const currentUrl = images[safeIndex] || '';
+  const candidates = useMemo(() => resolveImageCandidates(currentUrl), [currentUrl]);
+  const [candIdx, setCandIdx] = useState(0);
+
+  useEffect(() => {
+    setCandIdx(0);
+  }, [currentUrl, visible]);
+
+  const activeSource = candidates[candIdx] || (currentUrl ? { uri: currentUrl } : null);
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
@@ -52,12 +62,18 @@ export function ImageViewerModal({
         </View>
 
         <Pressable style={styles.imageArea} onPress={onClose}>
-          {currentUrl ? (
+          {activeSource ? (
             <ExpoImage
-              source={{ uri: currentUrl, headers: { Referer: 'https://bbs.nga.cn/' } }}
+              key={`${activeSource.uri}_${candIdx}`}
+              source={activeSource}
               style={styles.fullImage}
               contentFit="contain"
               cachePolicy="memory-disk"
+              onError={() => {
+                if (candIdx + 1 < candidates.length) {
+                  setCandIdx((prev) => prev + 1);
+                }
+              }}
             />
           ) : null}
         </Pressable>

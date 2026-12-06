@@ -1,7 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
+import * as ImagePicker from 'expo-image-picker';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -15,10 +16,12 @@ import {
   View,
 } from 'react-native';
 
+import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
+import { getTextOutlineStyle } from '@/constants/ngaTheme';
 import { QUICK_SMILE_KEYS } from '@/constants/smiles';
 import { useApp } from '@/context/AppContext';
 import { bbCodeToPlainPreview } from '@/services/bbcodeParser';
-import { ngaApi } from '@/services/ngaApi';
+import { ngaApi, type NgaUploadedAttachment } from '@/services/ngaApi';
 
 const QUICK_TAGS = [
   { label: '加粗', snippet: '[b][/b]' },
@@ -26,7 +29,7 @@ const QUICK_TAGS = [
   { label: '折叠', snippet: '[collapse=点击展开][/collapse]' },
   { label: '引用', snippet: '[quote][/quote]' },
   { label: '链接', snippet: '[url=https://][/url]' },
-  { label: '图片', snippet: '[img][/img]' },
+  { label: '图片URL', snippet: '[img][/img]' },
 ];
 
 export default function ComposeScreen() {
@@ -41,7 +44,8 @@ export default function ComposeScreen() {
     quoteContent?: string;
   }>();
   const router = useRouter();
-  const { session, palette } = useApp();
+  const { session, palette, notifyPostCreated } = useApp();
+  const subtleOutline = getTextOutlineStyle(palette, 'subtle');
 
   const action = params.action || 'reply';
   const isNewThread = action === 'new';
@@ -53,9 +57,113 @@ export default function ComposeScreen() {
   const [includeQuote, setIncludeQuote] = useState(Boolean(params.quoteContent && params.pid));
   const [showSmiles, setShowSmiles] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadedAttachments, setUploadedAttachments] = useState<
+    Array<NgaUploadedAttachment & { localUri: string; id: string }>
+  >([]);
+  const attachAuthRef = useRef<{ auth: string; attachUrl: string; fid: string } | null>(null);
 
   const appendText = (snippet: string) => {
     setContent((prev) => (prev ? `${prev}${snippet}` : snippet));
+  };
+
+  const handlePickAndUploadImages = async () => {
+    if (!session) {
+      Alert.alert('尚未登录', '上传图片需要先登录 NGA 账号。', [
+        { text: '取消', style: 'cancel' },
+        { text: '去登录', onPress: () => router.replace('/login') },
+      ]);
+      return;
+    }
+
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('需要相册权限', '请在系统设置中允许访问相册以选择并上传图片。');
+        return;
+      }
+
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsMultipleSelection: true,
+        selectionLimit: 5,
+        quality: 0.88,
+      });
+
+      if (result.canceled || !result.assets || result.assets.length === 0) {
+        return;
+      }
+
+      setUploading(true);
+
+      // Prepare upload auth token from NGA post.php (cached for this compose session)
+      if (!attachAuthRef.current) {
+        attachAuthRef.current = await ngaApi.preparePostAttach({
+          session,
+          action: isNewThread ? 'new' : params.pid ? 'quote' : 'reply',
+          fid: params.fid,
+          tid: params.tid ? Number(params.tid) : undefined,
+          pid: params.pid ? Number(params.pid) : undefined,
+        });
+      }
+
+      const { auth, attachUrl, fid } = attachAuthRef.current;
+      const insertedTags: string[] = [];
+      const newlyUploaded: Array<NgaUploadedAttachment & { localUri: string; id: string }> = [];
+
+      for (let i = 0; i < result.assets.length; i++) {
+        const asset = result.assets[i];
+        const fallbackExt = asset.mimeType?.includes('png')
+          ? 'png'
+          : asset.mimeType?.includes('webp')
+            ? 'webp'
+            : asset.mimeType?.includes('gif')
+              ? 'gif'
+              : 'jpg';
+        const fileName = asset.fileName || `nga_upload_${Date.now()}_${i}.${fallbackExt}`;
+        const uploaded = await ngaApi.uploadAttachment({
+          session,
+          auth,
+          attachUrl,
+          fid,
+          fileUri: asset.uri,
+          fileName,
+          mimeType: asset.mimeType || 'image/jpeg',
+          autoSize: true,
+        });
+
+        newlyUploaded.push({
+          ...uploaded,
+          localUri: asset.uri,
+          id: `${Date.now()}_${i}_${uploaded.url}`,
+        });
+        const relUrl = uploaded.url.startsWith('./')
+          ? uploaded.url
+          : `./${uploaded.url.replace(/^\/+/, '')}`;
+        insertedTags.push(`[img]${relUrl}[/img]`);
+      }
+
+      if (newlyUploaded.length > 0) {
+        setUploadedAttachments((prev) => [...prev, ...newlyUploaded]);
+        const block = insertedTags.join('\n');
+        setContent((prev) => (prev.trim() ? `${prev}\n${block}\n` : `${block}\n`));
+      }
+    } catch (err) {
+      attachAuthRef.current = null;
+      Alert.alert(
+        '图片上传失败',
+        err instanceof Error ? err.message : '上传图片时出现问题，请稍后重试'
+      );
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleRemoveAttachment = (att: NgaUploadedAttachment & { localUri: string; id: string }) => {
+    setUploadedAttachments((prev) => prev.filter((item) => item.id !== att.id));
+    const relUrl = att.url.startsWith('./') ? att.url : `./${att.url.replace(/^\/+/, '')}`;
+    const tag = `[img]${relUrl}[/img]`;
+    setContent((prev) => prev.replace(tag, '').replace(/\n{3,}/g, '\n\n'));
   };
 
   const handleSubmit = async () => {
@@ -66,26 +174,46 @@ export default function ComposeScreen() {
       return;
     }
 
+    if (uploading) {
+      Alert.alert('请稍候', '图片正在上传中，上传完成后再发布哦。');
+      return;
+    }
+
     if (isNewThread && !subject.trim()) {
       Alert.alert('缺少标题', '发表新主题需要填写标题。');
       return;
     }
 
-    if (!content.trim()) {
-      Alert.alert('缺少内容', '请输入回复或主题正文。');
+    if (!content.trim() && uploadedAttachments.length === 0) {
+      Alert.alert('缺少内容', '请输入回复正文或添加图片。');
       return;
     }
 
     let finalContent = content.trim();
+    if (!finalContent && uploadedAttachments.length > 0) {
+      finalContent = uploadedAttachments
+        .map((a) => `[img]./${a.url.replace(/^\.\//, '')}[/img]`)
+        .join('\n');
+    }
+
     if (!isNewThread && includeQuote && params.pid && params.quoteContent) {
       const quotePreview = bbCodeToPlainPreview(params.quoteContent, 140);
       const quoteHeader = `[quote][pid=${params.pid},${params.tid || ''}]Reply[/pid] [b]Post by ${params.quoteAuthor || '坛友'}:[/b]\n${quotePreview}[/quote]\n`;
       finalContent = `${quoteHeader}${finalContent}`;
     }
 
+    const attachmentsStr =
+      uploadedAttachments.length > 0
+        ? `${uploadedAttachments.map((a) => a.attachments).join('\t')}\t`
+        : undefined;
+    const attachmentsCheckStr =
+      uploadedAttachments.length > 0
+        ? `${uploadedAttachments.map((a) => a.attachmentsCheck).join('\t')}\t`
+        : undefined;
+
     setSubmitting(true);
     try {
-      const res = await ngaApi.submitPost({
+      await ngaApi.submitPost({
         session,
         action: isNewThread ? 'new' : params.pid ? 'quote' : 'reply',
         fid: params.fid,
@@ -93,14 +221,18 @@ export default function ComposeScreen() {
         pid: params.pid ? Number(params.pid) : undefined,
         subject: isNewThread ? subject.trim() : undefined,
         content: finalContent,
+        attachments: attachmentsStr,
+        attachmentsCheck: attachmentsCheckStr,
       });
 
-      Alert.alert('发送成功', res.message, [
-        {
-          text: '确定',
-          onPress: () => router.back(),
-        },
-      ]);
+      // Signal thread/board screen to refresh immediately upon returning!
+      notifyPostCreated({
+        kind: isNewThread ? 'new' : 'reply',
+        tid: params.tid ? Number(params.tid) : undefined,
+        fid: params.fid,
+      });
+
+      router.back();
     } catch (err) {
       Alert.alert('发送失败', err instanceof Error ? err.message : '发帖请求失败，请稍后重试');
     } finally {
@@ -110,23 +242,24 @@ export default function ComposeScreen() {
 
   return (
     <KeyboardAvoidingView
-      style={[styles.container, { backgroundColor: palette.background }]}
+      style={[styles.container, { backgroundColor: 'transparent' }]}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
+      <CatgirlBackdrop />
       <Stack.Screen
         options={{
           title: isNewThread
             ? `发新帖 · ${params.boardName || `FID ${params.fid}`}`
             : params.pid
-            ? `引用回复 #${params.pid}`
-            : '回复主题',
+              ? `引用回复 #${params.pid}`
+              : '回复主题',
           headerRight: () => (
             <Pressable
-              disabled={submitting}
+              disabled={submitting || uploading}
               onPress={handleSubmit}
               style={[
                 styles.sendBtn,
-                { backgroundColor: palette.accent, opacity: submitting ? 0.6 : 1 },
+                { backgroundColor: palette.accent, opacity: submitting || uploading ? 0.6 : 1 },
               ]}
             >
               {submitting ? (
@@ -148,9 +281,10 @@ export default function ComposeScreen() {
             placeholderTextColor={palette.textMuted}
             style={[
               styles.subjectInput,
+              subtleOutline,
               {
                 backgroundColor: palette.card,
-                borderColor: palette.border,
+                borderColor: palette.glassBorder,
                 color: palette.text,
               },
             ]}
@@ -162,17 +296,17 @@ export default function ComposeScreen() {
               styles.quotePreviewBox,
               {
                 backgroundColor: palette.quoteBg,
-                borderColor: includeQuote ? palette.accent : palette.border,
+                borderColor: includeQuote ? palette.accent : palette.glassBorder,
               },
             ]}
           >
             <View style={styles.quoteTop}>
-              <Text style={[styles.quoteAuthor, { color: palette.accent }]}>
+              <Text style={[styles.quoteAuthor, subtleOutline, { color: palette.accent }]}>
                 {includeQuote ? '✓ 将附带引用:' : '○ 不引用原楼层:'} {params.quoteAuthor || '坛友'}
               </Text>
-              <Text style={{ fontSize: 11, color: palette.textMuted }}>点击切换</Text>
+              <Text style={[{ fontSize: 11, color: palette.textMuted }, subtleOutline]}>点击切换</Text>
             </View>
-            <Text style={[styles.quoteSnippet, { color: palette.textSecondary }]} numberOfLines={2}>
+            <Text style={[styles.quoteSnippet, subtleOutline, { color: palette.textSecondary }]} numberOfLines={2}>
               {bbCodeToPlainPreview(params.quoteContent, 120)}
             </Text>
           </Pressable>
@@ -181,29 +315,94 @@ export default function ComposeScreen() {
         <TextInput
           value={content}
           onChangeText={setContent}
-          placeholder="输入正文内容（支持 NGA BBCode 与 AC娘表情）…"
+          placeholder="输入正文内容（支持 NGA BBCode、AC娘表情与上传图片）…"
           placeholderTextColor={palette.textMuted}
           multiline
           textAlignVertical="top"
           style={[
             styles.bodyInput,
+            subtleOutline,
             {
               backgroundColor: palette.card,
-              borderColor: palette.border,
+              borderColor: palette.glassBorder,
               color: palette.text,
             },
           ]}
         />
 
-        {/* Formatting & Smile Toggle Toolbar */}
+        {/* Uploaded Images Preview Strip */}
+        {uploadedAttachments.length > 0 ? (
+          <View
+            style={[
+              styles.attachStrip,
+              { backgroundColor: palette.card, borderColor: palette.glassBorder },
+            ]}
+          >
+            <Text style={[styles.attachStripTitle, subtleOutline, { color: palette.textSecondary }]}>
+              已上传图片 ({uploadedAttachments.length}) · 点击可再次插入标签
+            </Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.attachRow}>
+              {uploadedAttachments.map((att) => (
+                <View key={att.id} style={styles.attachThumbWrap}>
+                  <Pressable
+                    onPress={() =>
+                      appendText(`\n[img]./${att.url.replace(/^\.\//, '')}[/img]\n`)
+                    }
+                  >
+                    <ExpoImage
+                      source={{ uri: att.localUri }}
+                      style={[styles.attachThumb, { borderColor: palette.glassBorder }]}
+                      contentFit="cover"
+                    />
+                  </Pressable>
+                  <Pressable
+                    onPress={() => handleRemoveAttachment(att)}
+                    hitSlop={6}
+                    style={[styles.attachRemoveBtn, { backgroundColor: palette.danger }]}
+                  >
+                    <Ionicons name="close" size={12} color="#FFFFFF" />
+                  </Pressable>
+                </View>
+              ))}
+            </ScrollView>
+          </View>
+        ) : null}
+
+        {/* Formatting, Image Upload & Smile Toggle Toolbar */}
         <View style={styles.toolbar}>
+          <Pressable
+            disabled={uploading}
+            onPress={handlePickAndUploadImages}
+            style={[
+              styles.toolChip,
+              {
+                backgroundColor: uploading ? palette.surfaceAlt : palette.accent,
+                borderColor: palette.accent,
+              },
+            ]}
+          >
+            {uploading ? (
+              <ActivityIndicator size="small" color={palette.accent} />
+            ) : (
+              <Ionicons name="image-outline" size={16} color={palette.accentText} />
+            )}
+            <Text
+              style={[
+                styles.toolChipText,
+                { color: uploading ? palette.accent : palette.accentText },
+              ]}
+            >
+              {uploading ? '上传中…' : '上传图片'}
+            </Text>
+          </Pressable>
+
           <Pressable
             onPress={() => setShowSmiles((v) => !v)}
             style={[
               styles.toolChip,
               {
-                backgroundColor: showSmiles ? palette.accent : palette.surface,
-                borderColor: showSmiles ? palette.accent : palette.border,
+                backgroundColor: showSmiles ? palette.accent : palette.glassStrongBg,
+                borderColor: showSmiles ? palette.accent : palette.glassBorder,
               },
             ]}
           >
@@ -215,10 +414,11 @@ export default function ComposeScreen() {
             <Text
               style={[
                 styles.toolChipText,
+                !showSmiles && subtleOutline,
                 { color: showSmiles ? palette.accentText : palette.accent },
               ]}
             >
-              AC娘表情
+              AC娘
             </Text>
           </Pressable>
 
@@ -229,10 +429,10 @@ export default function ComposeScreen() {
                 onPress={() => appendText(t.snippet)}
                 style={[
                   styles.toolChip,
-                  { backgroundColor: palette.surface, borderColor: palette.border },
+                  { backgroundColor: palette.glassStrongBg, borderColor: palette.glassBorder },
                 ]}
               >
-                <Text style={[styles.toolChipText, { color: palette.textSecondary }]}>
+                <Text style={[styles.toolChipText, subtleOutline, { color: palette.textSecondary }]}>
                   {t.label}
                 </Text>
               </Pressable>
@@ -245,7 +445,7 @@ export default function ComposeScreen() {
           <View
             style={[
               styles.smileGrid,
-              { backgroundColor: palette.card, borderColor: palette.border },
+              { backgroundColor: palette.card, borderColor: palette.glassBorder },
             ]}
           >
             {QUICK_SMILE_KEYS.map((s) => (
@@ -255,7 +455,7 @@ export default function ComposeScreen() {
                 style={[styles.smileCell, { backgroundColor: palette.surfaceAlt }]}
               >
                 <ExpoImage source={{ uri: s.url }} style={styles.smileIcon} contentFit="contain" />
-                <Text style={[styles.smileLabel, { color: palette.textMuted }]} numberOfLines={1}>
+                <Text style={[styles.smileLabel, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
                   {s.label}
                 </Text>
               </Pressable>
@@ -284,7 +484,7 @@ const styles = StyleSheet.create({
   },
   subjectInput: {
     borderWidth: 1,
-    borderRadius: 10,
+    borderRadius: 14,
     paddingHorizontal: 12,
     paddingVertical: 11,
     fontSize: 15,
@@ -292,7 +492,7 @@ const styles = StyleSheet.create({
   },
   quotePreviewBox: {
     borderWidth: 1,
-    borderRadius: 10,
+    borderRadius: 14,
     padding: 10,
     gap: 4,
   },
@@ -311,16 +511,49 @@ const styles = StyleSheet.create({
   },
   bodyInput: {
     borderWidth: 1,
-    borderRadius: 12,
+    borderRadius: 16,
     padding: 12,
     fontSize: 15,
     lineHeight: 22,
-    minHeight: 200,
+    minHeight: 190,
+  },
+  attachStrip: {
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 10,
+    gap: 8,
+  },
+  attachStripTitle: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  attachRow: {
+    gap: 10,
+    paddingVertical: 2,
+  },
+  attachThumbWrap: {
+    position: 'relative',
+  },
+  attachThumb: {
+    width: 68,
+    height: 68,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  attachRemoveBtn: {
+    position: 'absolute',
+    top: -5,
+    right: -5,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   toolbar: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 7,
   },
   tagScroll: {
     gap: 6,
@@ -336,14 +569,14 @@ const styles = StyleSheet.create({
   },
   toolChipText: {
     fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '700',
   },
   smileGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 8,
     padding: 10,
-    borderRadius: 12,
+    borderRadius: 14,
     borderWidth: 1,
   },
   smileCell: {

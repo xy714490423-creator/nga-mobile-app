@@ -17,6 +17,7 @@ import {
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import type { AndroidWebViewProps } from 'react-native-webview/lib/WebViewTypes';
 
+import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { useApp } from '@/context/AppContext';
 import { parseCookieString } from '@/services/ngaJson';
 
@@ -250,7 +251,8 @@ export default function LoginScreen() {
   };
 
   return (
-    <View style={[styles.container, { backgroundColor: palette.background }]}>
+    <View style={[styles.container, { backgroundColor: 'transparent' }]}>
+      <CatgirlBackdrop />
       <Stack.Screen options={{ title: '登录 NGA 账号' }} />
 
       {/* Mode Switch */}

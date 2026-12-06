@@ -12,12 +12,14 @@ import {
 import {
   extractApiError,
   parseAppApiThreadDetailPayload,
+  parseCheckInStatPayload,
   parseFavoriteBoardsPayload,
   parseFavorFoldersPayload,
   parseNotificationsPayload,
   parseReadHtmlThreadDetail,
   parseThreadDetailPayload,
   parseThreadListPayload,
+  parseUploadAttachmentResponse,
 } from '../src/services/ngaApi';
 import {
   computeDialedPage,
@@ -28,6 +30,7 @@ import {
   parseCookieString,
   parseNgaJson,
   resolveBoardIconCandidates,
+  resolveImageCandidates,
   resolveImageUrl,
   resolveSwipePageTarget,
   sanitizeNgaJsonText,
@@ -467,4 +470,83 @@ test('parseReadHtmlThreadDetail recovers full thread floors, pagination, and att
   assert.equal(res.posts[1].author, '坛友乙');
   assert.equal(res.posts[1].pid, 890012345);
   assert.equal(res.posts[1].content, '二楼回复');
+});
+
+test('resolveImageUrl and resolveImageCandidates rewrite legacy dead NGA hosts and handle external Referer safely', () => {
+  assert.equal(
+    resolveImageUrl('https://img.nga.178.com/attachments/mon_202612/06/test.jpg'),
+    'https://img.nga.cn/attachments/mon_202612/06/test.jpg'
+  );
+  assert.equal(
+    resolveImageUrl('mon_202612/06/no_dot.jpg'),
+    'https://img.nga.cn/attachments/mon_202612/06/no_dot.jpg'
+  );
+  const ngaCands = resolveImageCandidates('https://img.nga.178.com/attachments/mon_202612/06/pic.jpg.medium.jpg');
+  assert.equal(ngaCands[0].uri, 'https://img.nga.cn/attachments/mon_202612/06/pic.jpg.medium.jpg');
+  assert.equal(ngaCands[0].headers?.Referer, 'https://bbs.nga.cn/');
+  assert.ok(ngaCands.some((c) => c.uri === 'https://img.nga.cn/attachments/mon_202612/06/pic.jpg'));
+
+  const extCands = resolveImageCandidates('https://i0.hdslb.com/bfs/article/sample.png');
+  assert.equal(extCands[0].uri, 'https://i0.hdslb.com/bfs/article/sample.png');
+  assert.equal(extCands[0].headers, undefined);
+});
+
+test('parseReadHtmlThreadDetail preserves images after nested <span> tags inside postcontent', () => {
+  const html = `
+    <html><body>
+    <script>
+      var __PAGE = {0:'/read.php?tid=48100001',1:5,2:4,3:20};
+      commonui.userInfo.setAll({"300":{"uid":300,"username":"高楼贴图侠"}});
+      commonui.postArg.setDefault(7,0,48100001,300,0,"","");
+    </script>
+    <span id='postdate62'>2026-12-06 14:00</span>
+    <span id='postcontent62' class='postcontent ubbcode'><span class='silver'>回复提示</span><br/>[img]./mon_202612/06/highfloor.jpg[/img]</span>
+    <script>
+      commonui.postArg.proc( 62, $('postcontainer62'),$('postsubject62'),$('postcontent62'),$('postsign62'),$('posterinfo62'),$('postInfo62'),$('postBtnPos62'), null,null,890055555,0, null,'300',1796528000,'5,0,0','10', '','','8 Android','',null,0 )
+    </script>
+    </body></html>
+  `;
+  const detail = parseReadHtmlThreadDetail(html, 48100001);
+  assert.equal(detail.posts.length, 1);
+  assert.equal(detail.posts[0].lou, 62);
+  assert.ok(detail.posts[0].content.includes('[img]./mon_202612/06/highfloor.jpg[/img]'));
+});
+
+test('parseUploadAttachmentResponse parses NGA JSON and JS upload responses', () => {
+  const jsonRes = parseUploadAttachmentResponse(
+    'window.script_muti_get_var_store={"data":{"attachments":"att_token_1","attachments_check":"chk_1","url":"mon_202612/06/up.jpg","thumb":1}};'
+  );
+  assert.equal(jsonRes.attachments, 'att_token_1');
+  assert.equal(jsonRes.attachmentsCheck, 'chk_1');
+  assert.equal(jsonRes.previewUrl, 'https://img.nga.cn/attachments/mon_202612/06/up.jpg');
+});
+
+test('parseCheckInStatPayload parses continued/sum days, coins, and BJT today status', () => {
+  // 2026-12-06 10:00:00 UTC+8 -> 1796522400
+  const nowMs = 1796522400 * 1000;
+  const statToday = parseCheckInStatPayload(
+    {
+      data: {
+        '0': { continued: 1, sum: 16, last_time: 1796518800 },
+        '1': { money: 1300, money_n: 2 },
+      },
+    },
+    nowMs
+  );
+  assert.equal(statToday.sum, 16);
+  assert.equal(statToday.continued, 1);
+  assert.equal(statToday.checkedInToday, true);
+  assert.equal(statToday.moneyCopper, 1300);
+  assert.equal(statToday.moneyN, 2);
+
+  const statYesterday = parseCheckInStatPayload(
+    {
+      data: {
+        '0': { continued: 1, sum: 15, last_time: 1796518800 - 86400 },
+        '1': { money: 1200, money_n: 1 },
+      },
+    },
+    nowMs
+  );
+  assert.equal(statYesterday.checkedInToday, false);
 });

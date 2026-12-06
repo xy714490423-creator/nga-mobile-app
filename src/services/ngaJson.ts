@@ -215,20 +215,90 @@ export function resolveAvatarUrl(rawAvatar: unknown): string | undefined {
   // NGA multi-avatar syntax: url|.a|...
   const first = rawAvatar.split('|')[0]?.trim();
   if (!first || first.startsWith('.')) return undefined;
-  return upgradeToHttps(first);
+  return normalizeNgaImageHost(upgradeToHttps(first));
+}
+
+const LEGACY_NGA_IMG_HOSTS = new Set([
+  'img.nga.178.com',
+  'img.ngacn.cc',
+  'img6.nga.cn',
+  'img.ngabbs.com',
+]);
+
+export function normalizeNgaImageHost(url: string): string {
+  if (!url) return '';
+  return url.replace(
+    /^(https?:\/\/)(img\.nga\.178\.com|img\.ngacn\.cc|img6\.nga\.cn|img\.ngabbs\.com)(\/|$)/i,
+    '$1img.nga.cn$3'
+  );
+}
+
+export function isNgaImageHost(url: string): boolean {
+  const m = url.match(/^https?:\/\/([^/]+)/i);
+  if (!m) return false;
+  const host = m[1].toLowerCase();
+  return (
+    host === 'img.nga.cn' ||
+    host.endsWith('.nga.cn') ||
+    host.endsWith('.ngabbs.com') ||
+    host.endsWith('.178.com') ||
+    LEGACY_NGA_IMG_HOSTS.has(host)
+  );
 }
 
 export function resolveImageUrl(rawUrl: string, attachBase = 'img.nga.cn/attachments'): string {
   const cleaned = unescapeNgaHtml(rawUrl).trim();
   if (!cleaned) return '';
+  const normalizedBase = normalizeNgaImageHost(
+    `https://${attachBase.replace(/^https?:\/\//, '').replace(/\/+$/, '')}`
+  );
   if (cleaned.startsWith('./')) {
-    const base = attachBase.replace(/^https?:\/\//, '').replace(/\/+$/, '');
-    return `https://${base}/${cleaned.slice(2)}`;
+    return `${normalizedBase}/${cleaned.slice(2)}`;
+  }
+  if (/^mon_\d{6}\//i.test(cleaned)) {
+    return `${normalizedBase}/${cleaned}`;
   }
   if (cleaned.startsWith('/attachments/')) {
     return `https://img.nga.cn${cleaned}`;
   }
-  return upgradeToHttps(cleaned);
+  return normalizeNgaImageHost(upgradeToHttps(cleaned));
+}
+
+export function resolveImageCandidates(
+  rawUrl: string
+): Array<{ uri: string; headers?: Record<string, string> }> {
+  const primary = resolveImageUrl(rawUrl);
+  if (!primary) return [];
+
+  const out: Array<{ uri: string; headers?: Record<string, string> }> = [];
+  const seen = new Set<string>();
+  const push = (uri: string, useReferer: boolean) => {
+    if (!uri) return;
+    const key = `${uri}|${useReferer ? 'ref' : 'noref'}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(
+      useReferer
+        ? { uri, headers: { Referer: 'https://bbs.nga.cn/' } }
+        : { uri }
+    );
+  };
+
+  const ngaHost = isNgaImageHost(primary);
+  // NGA attachments: try with Referer first, then without Referer;
+  // External hosts (Weibo/Bilibili/Imgur/etc.): try WITHOUT Referer first to avoid hotlink 403!
+  push(primary, ngaHost);
+  push(primary, !ngaHost);
+
+  // If image URL ends with NGA thumbnail suffix (.medium.jpg / .thumb.jpg / .thumb_s.jpg / .thumb_ss.jpg),
+  // also include original full-resolution URL as fallback
+  const strippedThumb = primary.replace(/\.(medium|thumb|thumb_s|thumb_ss)\.jpg$/i, '');
+  if (strippedThumb !== primary) {
+    push(strippedThumb, ngaHost);
+    push(strippedThumb, !ngaHost);
+  }
+
+  return out;
 }
 
 export function formatNgaTime(timestampSecOrStr: number | string, nowMs = Date.now()): string {

@@ -17,13 +17,80 @@ import {
   buildCookieHeader,
   decodeNgaBuffer,
   getAnonyName,
+  normalizeNgaImageHost,
   normalizeObjectList,
   parseNgaJson,
   parseTitleFont,
   resolveAvatarUrl,
   resolveImageUrl,
   unescapeNgaHtml,
+  upgradeToHttps,
 } from './ngaJson';
+
+export interface NgaUploadedAttachment {
+  attachments: string;
+  attachmentsCheck: string;
+  url: string;
+  previewUrl: string;
+  isThumb?: boolean;
+}
+
+export interface NgaCheckInStat {
+  continued: number;
+  sum: number;
+  lastTime: number;
+  checkedInToday: boolean;
+  moneyCopper?: number;
+  moneyN?: number;
+}
+
+export function parseCheckInStatPayload(
+  payload: Record<string, unknown>,
+  nowMs = Date.now()
+): NgaCheckInStat {
+  const root = (payload.data || payload.result || payload) as Record<string, unknown> | unknown[];
+  let signObj: Record<string, unknown> = {};
+  let moneyObj: Record<string, unknown> = {};
+
+  if (Array.isArray(root)) {
+    if (root[0] && typeof root[0] === 'object') signObj = root[0] as Record<string, unknown>;
+    if (root[1] && typeof root[1] === 'object') moneyObj = root[1] as Record<string, unknown>;
+  } else if (root && typeof root === 'object') {
+    const rec = root as Record<string, unknown>;
+    const first = (rec['0'] || rec.sign_info || rec) as Record<string, unknown>;
+    const second = (rec['1'] || rec.money_info || rec) as Record<string, unknown>;
+    if (first && typeof first === 'object') signObj = first;
+    if (second && typeof second === 'object') moneyObj = second;
+  }
+
+  const continued = Math.max(0, Number(signObj.continued ?? 0) || 0);
+  const sum = Math.max(0, Number(signObj.sum ?? 0) || 0);
+  const lastTime = Math.max(0, Number(signObj.last_time ?? signObj.lastTime ?? 0) || 0);
+  // NGA check-in resets at midnight Beijing Time (UTC+8)
+  const toBjtDay = (sec: number) => Math.floor((sec + 8 * 3600) / 86400);
+  const checkedInToday =
+    lastTime > 0 && toBjtDay(lastTime) === toBjtDay(Math.floor(nowMs / 1000));
+
+  const rawMoney = moneyObj.money ?? signObj.money;
+  const rawMoneyN = moneyObj.money_n ?? signObj.money_n;
+  const moneyCopper =
+    rawMoney !== undefined && rawMoney !== null && Number.isFinite(Number(rawMoney))
+      ? Number(rawMoney)
+      : undefined;
+  const moneyN =
+    rawMoneyN !== undefined && rawMoneyN !== null && Number.isFinite(Number(rawMoneyN))
+      ? Number(rawMoneyN)
+      : undefined;
+
+  return {
+    continued,
+    sum,
+    lastTime,
+    checkedInToday,
+    moneyCopper,
+    moneyN,
+  };
+}
 
 const NGA_BASE_URL = 'https://bbs.nga.cn';
 const NGA_USER_AGENT = 'NGA_WP_JW';
@@ -302,13 +369,16 @@ export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaT
 
     const rawAttachs = normalizeObjectList<Record<string, unknown>>(r.attachs);
     const attachs: NgaPostAttachment[] = rawAttachs
-      .map((a) => ({
-        attachurl: String(a.attachurl || ''),
-        name: String(a.name || ''),
-        type: String(a.type || 'img'),
-        size: Number(a.size || 0),
-        url: resolveImageUrl(`./${String(a.attachurl || '').replace(/^\.\//, '')}`, attachBaseUrl),
-      }))
+      .map((a) => {
+        const attachurl = String(a.attachurl || '');
+        return {
+          attachurl,
+          name: String(a.name || ''),
+          type: normalizeAttachType(a.type, attachurl),
+          size: Number(a.size || 0),
+          url: resolveImageUrl(`./${attachurl.replace(/^\.\//, '')}`, attachBaseUrl),
+        };
+      })
       .filter((a) => Boolean(a.attachurl));
 
     const rawComments = normalizeObjectList<Record<string, unknown>>(r.comment);
@@ -437,13 +507,16 @@ export function parseAppApiThreadDetailPayload(
     const author = resolveAuthorObj(r.author, Number(r.authorid || 0));
     const rawAttachs = normalizeObjectList<Record<string, unknown>>(r.attches ?? r.attachs);
     const attachs: NgaPostAttachment[] = rawAttachs
-      .map((a) => ({
-        attachurl: String(a.attachurl || ''),
-        name: String(a.name || ''),
-        type: String(a.type || 'img'),
-        size: Number(a.size || 0),
-        url: resolveImageUrl(`./${String(a.attachurl || '').replace(/^\.\//, '')}`, attachBaseUrl),
-      }))
+      .map((a) => {
+        const attachurl = String(a.attachurl || '');
+        return {
+          attachurl,
+          name: String(a.name || ''),
+          type: normalizeAttachType(a.type, attachurl),
+          size: Number(a.size || 0),
+          url: resolveImageUrl(`./${attachurl.replace(/^\.\//, '')}`, attachBaseUrl),
+        };
+      })
       .filter((a) => Boolean(a.attachurl));
 
     const rawComments = normalizeObjectList<Record<string, unknown>>(r.comments ?? r.comment);
@@ -545,6 +618,78 @@ function extractBalancedJsonObject(source: string, startIdx: number): string | n
   return null;
 }
 
+function extractBalancedTagContent(html: string, tagName: string, contentStartIdx: number): string {
+  const lower = tagName.toLowerCase();
+  const tokenRe = new RegExp(`<(\\/)?${lower}\\b[^>]*>`, 'gi');
+  tokenRe.lastIndex = contentStartIdx;
+  let depth = 1;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(html)) !== null) {
+    if (m[1]) {
+      depth -= 1;
+      if (depth === 0) {
+        return html.slice(contentStartIdx, m.index);
+      }
+    } else if (!m[0].endsWith('/>')) {
+      depth += 1;
+    }
+  }
+  return html.slice(contentStartIdx, Math.min(html.length, contentStartIdx + 65536));
+}
+
+function normalizeAttachType(rawType: unknown, attachurl: string): string {
+  const t = String(rawType || '').trim().toLowerCase();
+  if (t === 'img' || t === 'image') return 'img';
+  if (/\.(jpe?g|png|gif|webp|bmp)(\.(medium|thumb|thumb_s)\.jpg)?$/i.test(attachurl)) {
+    return 'img';
+  }
+  return t || 'img';
+}
+
+export function parseUploadAttachmentResponse(rawText: string): NgaUploadedAttachment {
+  // Try JSON first (__output=8 / lite=js)
+  try {
+    const parsed = parseNgaJson<Record<string, unknown>>(rawText);
+    const err = extractApiError(parsed);
+    if (err) throw err;
+    const data = (parsed.data || parsed) as Record<string, unknown>;
+    const attachments = String(data.attachments || '');
+    const attachmentsCheck = String(data.attachments_check || '');
+    const url = String(data.url || '');
+    if (attachments && attachmentsCheck && url) {
+      return {
+        attachments,
+        attachmentsCheck,
+        url,
+        previewUrl: resolveImageUrl(`./${url.replace(/^\.\//, '')}`),
+        isThumb: Boolean(data.thumb),
+      };
+    }
+  } catch (e) {
+    if (e instanceof NgaApiError) throw e;
+  }
+
+  // Fallback regex extraction for JS/HTML iframe upload responses
+  const attM = rawText.match(/['"]?attachments['"]?\s*[:=]\s*['"]([^'"]+)['"]/i);
+  const chkM = rawText.match(/['"]?attachments_check['"]?\s*[:=]\s*['"]([^'"]+)['"]/i);
+  const urlM = rawText.match(/['"]?url['"]?\s*[:=]\s*['"]([^'"]+)['"]/i);
+  if (attM?.[1] && chkM?.[1] && urlM?.[1]) {
+    const url = urlM[1];
+    return {
+      attachments: attM[1],
+      attachmentsCheck: chkM[1],
+      url,
+      previewUrl: resolveImageUrl(`./${url.replace(/^\.\//, '')}`),
+    };
+  }
+
+  const errM = rawText.match(/['"]?error['"]?\s*[:=]\s*['"]([^'"]+)['"]/i);
+  if (errM?.[1]) {
+    throw new NgaApiError(unescapeNgaHtml(errM[1]));
+  }
+  throw new NgaApiError('上传图片响应解析失败，请稍后重试');
+}
+
 export function parseReadHtmlThreadDetail(
   html: string,
   fallbackTid = 0
@@ -624,11 +769,13 @@ export function parseReadHtmlThreadDetail(
 
   // 5. Extract per-floor content, date, and attachments keyed by floor index
   const contentByIdx = new Map<number, string>();
-  const contentRe =
-    /<(p|span)\s+id=['"]postcontent(\d+)['"][^>]*>([\s\S]*?)<\/\1>/gi;
+  const contentOpenRe = /<(p|span)\s+id=['"]postcontent(\d+)['"][^>]*>/gi;
   let cm: RegExpExecArray | null;
-  while ((cm = contentRe.exec(html)) !== null) {
-    contentByIdx.set(Number(cm[2]), cm[3]);
+  while ((cm = contentOpenRe.exec(html)) !== null) {
+    const tagName = cm[1];
+    const idx = Number(cm[2]);
+    const body = extractBalancedTagContent(html, tagName, cm.index + cm[0].length);
+    contentByIdx.set(idx, body);
   }
 
   const dateByIdx = new Map<number, string>();
@@ -657,7 +804,7 @@ export function parseReadHtmlThreadDetail(
         list.push({
           attachurl,
           name: nameM?.[1] || '',
-          type: typeM?.[1] || 'img',
+          type: normalizeAttachType(typeM?.[1], attachurl),
           size: Number(sizeM?.[1] || 0),
           url: resolveImageUrl(`./${attachurl.replace(/^\.\//, '')}`, attachBaseUrl),
         });
@@ -1273,6 +1420,47 @@ export const ngaApi = {
     await mutateFavoriteBoard(session, 'del', board);
   },
 
+  async fetchCheckInStat(session: NgaSession): Promise<NgaCheckInStat> {
+    const payload = await requestNga('/nuke.php', {
+      method: 'POST',
+      query: { __lib: 'check_in', __act: 'get_stat', __output: 11 },
+      session,
+    });
+    return parseCheckInStatPayload(payload);
+  },
+
+  async performCheckIn(
+    session: NgaSession
+  ): Promise<{ message: string; alreadyCheckedIn: boolean; stat: NgaCheckInStat | null }> {
+    let message = '签到成功';
+    let alreadyCheckedIn = false;
+    try {
+      const payload = await requestNga('/nuke.php', {
+        method: 'POST',
+        query: { __lib: 'check_in', __act: 'check_in', __output: 11 },
+        session,
+      });
+      const data = (payload.data || payload) as Record<string, unknown>;
+      if (typeof data['0'] === 'string' && data['0'].trim()) {
+        message = unescapeNgaHtml(data['0'].trim());
+      } else if (typeof payload.msg === 'string' && payload.msg.trim()) {
+        message = unescapeNgaHtml(payload.msg.trim());
+      }
+    } catch (err) {
+      if (
+        err instanceof NgaApiError &&
+        (err.message.includes('已签到') || err.message.includes('已经签到'))
+      ) {
+        alreadyCheckedIn = true;
+        message = err.message;
+      } else {
+        throw err;
+      }
+    }
+    const stat = await ngaApi.fetchCheckInStat(session).catch(() => null);
+    return { message, alreadyCheckedIn, stat };
+  },
+
   async votePost(
     session: NgaSession,
     tid: number,
@@ -1290,6 +1478,83 @@ export const ngaApi = {
     return Number.isFinite(delta) ? delta : 0;
   },
 
+  async preparePostAttach(params: {
+    session: NgaSession;
+    action: 'new' | 'reply' | 'quote';
+    fid?: string | number;
+    tid?: number;
+    pid?: number;
+  }): Promise<{ auth: string; attachUrl: string; fid: string }> {
+    const payload = await requestNga('/post.php', {
+      method: 'GET',
+      query: {
+        action: params.action,
+        fid: params.fid,
+        tid: params.tid,
+        pid: params.pid,
+        lite: 'js',
+      },
+      session: params.session,
+    });
+    const data = (payload.data || payload) as Record<string, unknown>;
+    const auth = String(data.auth || '');
+    const rawAttachUrl = String(data.attach_url || 'https://img.nga.cn/attach.php');
+    const resolvedAttachUrl = rawAttachUrl.startsWith('/')
+      ? `${NGA_BASE_URL}${rawAttachUrl}`
+      : normalizeNgaImageHost(upgradeToHttps(rawAttachUrl));
+    const fid = String(data.fid ?? params.fid ?? '');
+    if (!auth) {
+      throw new NgaApiError('未能获取图片上传凭证，请确认已登录并具有该版面发帖权限');
+    }
+    return { auth, attachUrl: resolvedAttachUrl, fid };
+  },
+
+  async uploadAttachment(params: {
+    session: NgaSession;
+    auth: string;
+    attachUrl: string;
+    fid: string;
+    fileUri: string;
+    fileName: string;
+    mimeType?: string;
+    autoSize?: boolean;
+  }): Promise<NgaUploadedAttachment> {
+    const cookie = buildCookieHeader(params.session, cachedGuestJs);
+    const formData = new FormData();
+    formData.append('v2', '1');
+    formData.append('func', 'upload');
+    formData.append('fid', params.fid || '0');
+    formData.append('auth', params.auth);
+    formData.append('origin_domain', 'bbs.nga.cn');
+    formData.append('lite', 'js');
+    formData.append('__output', '8');
+    formData.append('attachment_file1_url_utf8_name', encodeURIComponent(params.fileName));
+    formData.append('attachment_file1_dscp', '');
+    formData.append('attachment_file1_img', '1');
+    formData.append('attachment_file1_auto_size', params.autoSize === false ? '' : '1');
+    formData.append('attachment_file1_watermark', '');
+    formData.append('attachment_file1', {
+      uri: params.fileUri,
+      name: params.fileName,
+      type: params.mimeType || 'image/jpeg',
+    } as unknown as Blob);
+
+    const headers: Record<string, string> = {
+      'User-Agent': NGA_USER_AGENT,
+      Referer: `${NGA_BASE_URL}/`,
+    };
+    if (cookie) headers.Cookie = cookie;
+
+    const res = await fetch(params.attachUrl, {
+      method: 'POST',
+      headers,
+      body: formData,
+    });
+    const buffer = await res.arrayBuffer();
+    const rawText = decodeNgaBuffer(buffer, res.headers.get('content-type'));
+    return parseUploadAttachmentResponse(rawText);
+  },
+
   async submitPost(params: {
     session: NgaSession;
     action: 'new' | 'reply' | 'quote';
@@ -1298,6 +1563,8 @@ export const ngaApi = {
     pid?: number;
     subject?: string;
     content: string;
+    attachments?: string;
+    attachmentsCheck?: string;
   }): Promise<{ message: string; tid?: number; pid?: number }> {
     const payload = await requestNga('/post.php', {
       method: 'POST',
@@ -1313,6 +1580,8 @@ export const ngaApi = {
         pid: params.pid,
         post_subject: params.subject || '',
         post_content: params.content,
+        attachments: params.attachments || undefined,
+        attachments_check: params.attachmentsCheck || undefined,
         __inchst: 'UTF8',
       },
       session: params.session,

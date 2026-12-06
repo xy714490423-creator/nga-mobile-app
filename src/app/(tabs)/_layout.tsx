@@ -4,7 +4,9 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { GlassSurface } from '@/components/GlassSurface';
+import { getTextOutlineStyle } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 
 type CustomTabBarProps = Parameters<NonNullable<React.ComponentProps<typeof Tabs>['tabBar']>>[0];
@@ -79,9 +81,10 @@ function LiquidGlassTabBar({ state, descriptors, navigateToTab, insets: tabInset
               <Text
                 style={[
                   styles.dockLabel,
+                  getTextOutlineStyle(palette, 'subtle'),
                   {
-                    color: focused ? palette.accent : palette.textMuted,
-                    fontWeight: focused ? '800' : '600',
+                    color: focused ? palette.accent : palette.textSecondary,
+                    fontWeight: focused ? '800' : '700',
                   },
                 ]}
                 numberOfLines={1}
@@ -100,21 +103,25 @@ export default function TabsLayout() {
   const { palette } = useApp();
 
   return (
-    <Tabs
-      tabBar={(props) => <LiquidGlassTabBar {...props} />}
-      screenOptions={{
-        headerStyle: {
-          backgroundColor: palette.surface,
-        },
-        headerTintColor: palette.text,
-        headerTitleStyle: {
-          fontWeight: '800',
-          fontSize: 18,
-          letterSpacing: 0.1,
-        },
-        headerShadowVisible: false,
-      }}
-    >
+    <View style={{ flex: 1 }}>
+      <CatgirlBackdrop />
+      <Tabs
+        tabBar={(props) => <LiquidGlassTabBar {...props} />}
+        screenOptions={{
+          sceneStyle: { backgroundColor: 'transparent' },
+          headerStyle: {
+            backgroundColor: palette.surface,
+          },
+          headerTintColor: palette.text,
+          headerTitleStyle: {
+            fontWeight: '800',
+            fontSize: 18,
+            letterSpacing: 0.1,
+            ...getTextOutlineStyle(palette, 'subtle'),
+          },
+          headerShadowVisible: false,
+        }}
+      >
       <Tabs.Screen
         name="index"
         options={{
@@ -150,7 +157,8 @@ export default function TabsLayout() {
           headerTitle: '账号与设置',
         }}
       />
-    </Tabs>
+      </Tabs>
+    </View>
   );
 }
 

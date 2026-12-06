@@ -12,7 +12,7 @@ import {
 } from 'react-native';
 
 import { BoardIcon } from '@/components/BoardIcon';
-import { getCardShadow } from '@/constants/ngaTheme';
+import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 import { formatNgaTime } from '@/services/ngaJson';
 
@@ -56,7 +56,7 @@ export default function HistoryScreen() {
         <View
           style={[
             styles.searchBox,
-            { backgroundColor: palette.background, borderColor: palette.border },
+            { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
           ]}
         >
           <Ionicons name="search-outline" size={16} color={palette.textMuted} />

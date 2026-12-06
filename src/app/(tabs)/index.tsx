@@ -23,7 +23,7 @@ import {
   type BoardCategory,
   type BoardEntry,
 } from '@/constants/boards';
-import { getCardShadow } from '@/constants/ngaTheme';
+import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 import { ngaApi } from '@/services/ngaApi';
 import { NGA_DEFAULT_BOARD_ICON_URL } from '@/services/ngaJson';
@@ -61,6 +61,8 @@ export default function ForumHomeScreen() {
   const [showAllRecent, setShowAllRecent] = useState(false);
   const [addModalVisible, setAddModalVisible] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [checkedInToday, setCheckedInToday] = useState(false);
+  const [checkingIn, setCheckingIn] = useState(false);
 
   const loadRemoteData = useCallback(async () => {
     try {
@@ -75,8 +77,35 @@ export default function ForumHomeScreen() {
       } catch {
         // ignore optional sync error
       }
+      ngaApi
+        .fetchCheckInStat(session)
+        .then((stat) => setCheckedInToday(stat.checkedInToday))
+        .catch(() => undefined);
+    } else {
+      setCheckedInToday(false);
     }
   }, [session, refreshFavoriteBoards]);
+
+  const handleQuickCheckIn = useCallback(async () => {
+    if (!session) {
+      router.push('/login');
+      return;
+    }
+    if (checkingIn) return;
+    setCheckingIn(true);
+    try {
+      const res = await ngaApi.performCheckIn(session);
+      setCheckedInToday(true);
+      const detailText = res.stat
+        ? `${res.message}\n累计签到 ${res.stat.sum} 天 · 连续 ${res.stat.continued} 天`
+        : res.message;
+      Alert.alert(res.alreadyCheckedIn ? '今日已签到' : '签到成功', detailText);
+    } catch (err) {
+      Alert.alert('签到失败', err instanceof Error ? err.message : '请稍后重试');
+    } finally {
+      setCheckingIn(false);
+    }
+  }, [session, checkingIn, router]);
 
   useEffect(() => {
     loadRemoteData();
@@ -281,7 +310,7 @@ export default function ForumHomeScreen() {
         <View
           style={[
             styles.searchPill,
-            { backgroundColor: palette.background, borderColor: palette.border },
+            { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
           ]}
         >
           <Ionicons name="search-outline" size={16} color={palette.textMuted} />
@@ -319,6 +348,34 @@ export default function ForumHomeScreen() {
             </Pressable>
           ) : null}
         </View>
+
+        {session ? (
+          <Pressable
+            onPress={handleQuickCheckIn}
+            disabled={checkingIn}
+            hitSlop={4}
+            style={[
+              styles.headerCheckInBtn,
+              {
+                backgroundColor: checkedInToday ? palette.surfaceAlt : palette.accent,
+                borderColor: checkedInToday ? palette.glassBorder : palette.accent,
+              },
+            ]}
+          >
+            {checkingIn ? (
+              <ActivityIndicator size="small" color={palette.accentText} />
+            ) : (
+              <Text
+                style={[
+                  styles.headerCheckInText,
+                  { color: checkedInToday ? palette.textSecondary : palette.accentText },
+                ]}
+              >
+                {checkedInToday ? '已签' : '签到'}
+              </Text>
+            )}
+          </Pressable>
+        ) : null}
       </View>
 
       {/* Search Mode */}
@@ -548,7 +605,7 @@ export default function ForumHomeScreen() {
                   <View style={styles.paneSection}>
                     <View style={styles.paneHeader}>
                       <View style={styles.paneTitleGroup}>
-                        <Text style={[styles.sectionTitle, { color: palette.text }]}>
+                        <Text style={[styles.sectionTitle, getTextOutlineStyle(palette, 'strong'), { color: palette.text }]}>
                           最近访问
                         </Text>
                         {visitedBoards.length > INITIAL_RECENT_LIMIT ? (
@@ -587,7 +644,7 @@ export default function ForumHomeScreen() {
                 <View style={styles.paneSection}>
                   <View style={styles.paneHeader}>
                     <View style={styles.paneTitleGroup}>
-                      <Text style={[styles.sectionTitle, { color: palette.text }]}>
+                      <Text style={[styles.sectionTitle, getTextOutlineStyle(palette, 'strong'), { color: palette.text }]}>
                         我的收藏
                       </Text>
                       {isAccountBoardsSynced ? (
@@ -867,7 +924,7 @@ export default function ForumHomeScreen() {
             ) : activeCategory ? (
               <View style={styles.catContent}>
                 <View style={styles.catHeroRow}>
-                  <Text style={[styles.catHeroTitle, { color: palette.text }]}>
+                  <Text style={[styles.catHeroTitle, getTextOutlineStyle(palette, 'strong'), { color: palette.text }]}>
                     {activeCategory.name}
                   </Text>
                   <Text style={[styles.catHeroCount, { color: palette.textMuted }]}>
@@ -995,9 +1052,10 @@ function BoardIconTile({
       <Text
         style={[
           styles.tileName,
+          getTextOutlineStyle(palette, 'strong'),
           {
             color: selected ? palette.accent : palette.text,
-            fontWeight: selected ? '700' : '500',
+            fontWeight: selected ? '700' : '600',
           },
         ]}
         numberOfLines={2}
@@ -1576,5 +1634,17 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     lineHeight: 18,
     textAlign: 'center',
+  },
+  headerCheckInBtn: {
+    height: 34,
+    paddingHorizontal: 11,
+    borderRadius: 17,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerCheckInText: {
+    fontSize: 12,
+    fontWeight: '800',
   },
 });

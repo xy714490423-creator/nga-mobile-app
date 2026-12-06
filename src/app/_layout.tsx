@@ -2,9 +2,12 @@ import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect } from 'react';
+import { View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
+import { getTextOutlineStyle } from '@/constants/ngaTheme';
 import { AppProvider, useApp } from '@/context/AppContext';
 
 SplashScreen.preventAutoHideAsync().catch(() => undefined);
@@ -19,14 +22,15 @@ function RootNavigator() {
   }, [isHydrated]);
 
   return (
-    <>
+    <View style={{ flex: 1 }}>
+      <CatgirlBackdrop />
       <StatusBar style={isDark ? 'light' : 'dark'} />
       <Stack
         screenOptions={{
           headerStyle: { backgroundColor: palette.surface },
           headerTintColor: palette.text,
-          headerTitleStyle: { fontWeight: '700' },
-          contentStyle: { backgroundColor: palette.background },
+          headerTitleStyle: { fontWeight: '800', ...getTextOutlineStyle(palette, 'subtle') },
+          contentStyle: { backgroundColor: 'transparent' },
           headerShadowVisible: false,
         }}
       >
@@ -36,7 +40,7 @@ function RootNavigator() {
         <Stack.Screen name="login" options={{ title: '登录 NGA 账号' }} />
         <Stack.Screen name="compose" options={{ title: '发表内容' }} />
       </Stack>
-    </>
+    </View>
   );
 }
 

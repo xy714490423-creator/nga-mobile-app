@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
-import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -24,11 +24,12 @@ import {
 } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { BBCodeRenderer } from '@/components/BBCodeRenderer';
+import { BBCodeRenderer, PostImageBlock } from '@/components/BBCodeRenderer';
+import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { GlassSurface } from '@/components/GlassSurface';
 import { ImageViewerModal } from '@/components/ImageViewerModal';
 import { PageDialModal } from '@/components/PageDialModal';
-import { getCardShadow } from '@/constants/ngaTheme';
+import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 import { extractImagesFromBbNodes, parseBbCode } from '@/services/bbcodeParser';
 import { ngaApi } from '@/services/ngaApi';
@@ -57,7 +58,10 @@ export default function ThreadDetailScreen() {
   }>();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { session, palette, recordHistory } = useApp();
+  const { session, palette, recordHistory, postMutationSignal } = useApp();
+  const textOutline = getTextOutlineStyle(palette, 'normal');
+  const subtleOutline = getTextOutlineStyle(palette, 'subtle');
+  const lastHandledPostTsRef = useRef<number>(postMutationSignal?.ts || 0);
 
   const tid = Number(params.tid || 0);
   const initialPid = params.pid ? Number(params.pid) : undefined;
@@ -163,7 +167,12 @@ export default function ThreadDetailScreen() {
   }, [clearIdleTimer, scheduleIdleHide]);
 
   const loadThread = useCallback(
-    async (opts: { targetPage?: number | 'e'; pidQuery?: number; opFilter?: boolean }) => {
+    async (opts: {
+      targetPage?: number | 'e';
+      pidQuery?: number;
+      opFilter?: boolean;
+      scrollToBottom?: boolean;
+    }) => {
       setLoading(true);
       setErrorMsg(null);
       try {
@@ -198,6 +207,10 @@ export default function ThreadDetailScreen() {
               listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.1 });
             }, 250);
           }
+        } else if (opts.scrollToBottom) {
+          setTimeout(() => {
+            listRef.current?.scrollToEnd({ animated: true });
+          }, 280);
         } else {
           lastScrollYRef.current = 0;
           listRef.current?.scrollToOffset({ offset: 0, animated: false });
@@ -219,6 +232,23 @@ export default function ThreadDetailScreen() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tid, initialPid]);
+
+  // Immediately refresh and jump to last page when returning after posting a reply
+  useFocusEffect(
+    useCallback(() => {
+      if (
+        postMutationSignal &&
+        postMutationSignal.kind === 'reply' &&
+        postMutationSignal.tid === tid &&
+        postMutationSignal.ts > lastHandledPostTsRef.current
+      ) {
+        lastHandledPostTsRef.current = postMutationSignal.ts;
+        setOnlyOp(false);
+        setTargetPid(undefined);
+        loadThread({ targetPage: 'e', opFilter: false, scrollToBottom: true });
+      }
+    }, [postMutationSignal, tid, loadThread])
+  );
 
   // Collect all images across current page posts for smooth gallery modal navigation
   const allPageImages = useMemo(() => {
@@ -435,7 +465,8 @@ export default function ThreadDetailScreen() {
   }, [scheduleIdleHide]);
 
   return (
-    <View style={[styles.container, { backgroundColor: palette.background }]}>
+    <View style={[styles.container, { backgroundColor: 'transparent' }]}>
+      <CatgirlBackdrop />
       <Stack.Screen
         options={{
           title: detail?.forumName || params.forumName || `帖子 #${tid}`,
@@ -544,11 +575,11 @@ export default function ThreadDetailScreen() {
                   { backgroundColor: palette.surface, borderBottomColor: palette.divider },
                 ]}
               >
-                <Text selectable style={[styles.threadTitle, { color: palette.text }]}>
+                <Text selectable style={[styles.threadTitle, textOutline, { color: palette.text }]}>
                   {detail.subject}
                 </Text>
                 <View style={styles.threadMetaRow}>
-                  <Text style={[styles.threadMeta, { color: palette.textSecondary }]}>
+                  <Text style={[styles.threadMeta, subtleOutline, { color: palette.textSecondary }]}>
                     楼主: {detail.author} · {detail.replies} 回复 · TID {detail.tid}
                   </Text>
                   {onlyOp ? (
@@ -578,8 +609,8 @@ export default function ThreadDetailScreen() {
                   getCardShadow(palette, 'sm'),
                   {
                     backgroundColor: palette.card,
-                    borderColor: isHighlighted ? palette.accent : palette.border,
-                    borderWidth: isHighlighted ? 2 : StyleSheet.hairlineWidth,
+                    borderColor: isHighlighted ? palette.accent : palette.glassBorder,
+                    borderWidth: isHighlighted ? 2 : 1,
                   },
                 ]}
               >
@@ -604,7 +635,7 @@ export default function ThreadDetailScreen() {
 
                   <View style={styles.floorAuthorBox}>
                     <View style={styles.authorNameLine}>
-                      <Text style={[styles.authorName, { color: palette.text }]} numberOfLines={1}>
+                      <Text style={[styles.authorName, textOutline, { color: palette.text }]} numberOfLines={1}>
                         {item.author}
                       </Text>
                       {isOp ? (
@@ -613,12 +644,12 @@ export default function ThreadDetailScreen() {
                         </View>
                       ) : null}
                       {cleanHonorLabel(item.authorGroup) ? (
-                        <Text style={[styles.groupTag, { color: palette.textMuted }]} numberOfLines={1}>
+                        <Text style={[styles.groupTag, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
                           {cleanHonorLabel(item.authorGroup)}
                         </Text>
                       ) : null}
                     </View>
-                    <Text style={[styles.floorSub, { color: palette.textMuted }]}>
+                    <Text style={[styles.floorSub, subtleOutline, { color: palette.textMuted }]}>
                       {item.postdate || formatNgaTime(item.postTimestamp)}
                       {formatClientLabel(item.fromClient)
                         ? ` · ${formatClientLabel(item.fromClient)}`
@@ -627,7 +658,7 @@ export default function ThreadDetailScreen() {
                   </View>
 
                   <View style={[styles.louPill, { backgroundColor: palette.surfaceAlt }]}>
-                    <Text style={[styles.louText, { color: palette.textSecondary }]}>
+                    <Text style={[styles.louText, subtleOutline, { color: palette.textSecondary }]}>
                       {item.lou === 0 ? '主楼' : `#${item.lou}`}
                     </Text>
                   </View>
@@ -658,25 +689,11 @@ export default function ThreadDetailScreen() {
 
                   {/* Un-inlined Attachments */}
                   {extraImgs.map((att, ai) => (
-                    <Pressable
+                    <PostImageBlock
                       key={`att_${item.pid}_${ai}`}
-                      onPress={() => handleImagePress(att.url)}
-                      style={[
-                        styles.extraImgWrap,
-                        {
-                          borderColor: palette.border,
-                          backgroundColor: palette.isDark ? '#2B2621' : 'rgba(0,0,0,0.03)',
-                        },
-                      ]}
-                    >
-                      <ExpoImage
-                        source={{ uri: att.url, headers: { Referer: 'https://bbs.nga.cn/' } }}
-                        style={styles.extraImg}
-                        contentFit="contain"
-                        cachePolicy="memory-disk"
-                        transition={120}
-                      />
-                    </Pressable>
+                      url={att.url}
+                      onPress={handleImagePress}
+                    />
                   ))}
 
                   {/* Edit / Moderation info */}
@@ -718,14 +735,14 @@ export default function ThreadDetailScreen() {
                 ) : null}
 
                 {/* Floor Actions */}
-                <View style={[styles.floorFooter, { borderTopColor: palette.border }]}>
+                <View style={[styles.floorFooter, { borderTopColor: palette.divider }]}>
                   <View style={styles.voteGroup}>
                     <Pressable
                       onPress={() => handleVote(item, 1)}
                       style={[styles.floorActionBtn, { backgroundColor: palette.surfaceAlt }]}
                     >
                       <Ionicons name="thumbs-up-outline" size={14} color={palette.textSecondary} />
-                      <Text style={[styles.floorActionText, { color: palette.textSecondary }]}>
+                      <Text style={[styles.floorActionText, subtleOutline, { color: palette.textSecondary }]}>
                         {totalRecommend}
                       </Text>
                     </Pressable>
@@ -742,7 +759,7 @@ export default function ThreadDetailScreen() {
                     style={[styles.floorActionBtn, { backgroundColor: palette.accentSoft }]}
                   >
                     <Ionicons name="chatbox-ellipses-outline" size={14} color={palette.accent} />
-                    <Text style={[styles.floorActionText, { color: palette.accent }]}>
+                    <Text style={[styles.floorActionText, subtleOutline, { color: palette.accent }]}>
                       {item.lou === 0 ? '回复主题' : `回复 #${item.lou}`}
                     </Text>
                   </Pressable>
@@ -863,9 +880,9 @@ export default function ThreadDetailScreen() {
               <ActivityIndicator size="small" color={palette.accent} />
             ) : (
               <View style={styles.capsulePageRow}>
-                <Text style={[styles.capsulePageCurrent, { color: palette.accent }]}>{page}</Text>
-                <Text style={[styles.capsulePageSep, { color: palette.textMuted }]}>/</Text>
-                <Text style={[styles.capsulePageTotal, { color: palette.textSecondary }]}>
+                <Text style={[styles.capsulePageCurrent, textOutline, { color: palette.accent }]}>{page}</Text>
+                <Text style={[styles.capsulePageSep, subtleOutline, { color: palette.textMuted }]}>/</Text>
+                <Text style={[styles.capsulePageTotal, textOutline, { color: palette.textSecondary }]}>
                   {totalPages}
                 </Text>
               </View>
