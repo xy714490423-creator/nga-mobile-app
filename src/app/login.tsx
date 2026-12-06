@@ -15,18 +15,47 @@ import {
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import type { AndroidWebViewProps } from 'react-native-webview/lib/WebViewTypes';
 
+import { useApp } from '@/context/AppContext';
+import { parseCookieString } from '@/services/ngaJson';
+
 interface WebViewHandle {
   injectJavaScript: (script: string) => void;
+  reload: () => void;
 }
 
 const NativeWebView = WebView as unknown as React.ComponentType<
   AndroidWebViewProps & { ref?: React.Ref<WebViewHandle | null> }
 >;
 
-import { useApp } from '@/context/AppContext';
-import { parseCookieString } from '@/services/ngaJson';
+type LoginEndpointKey = 'password' | 'sms' | 'qr' | 'mirror';
 
-const NGA_LOGIN_URL = 'https://bbs.nga.cn/nuke.php?__lib=login&__act=account';
+const LOGIN_ENDPOINTS: { key: LoginEndpointKey; label: string; url: string }[] = [
+  {
+    key: 'password',
+    label: '密码登录',
+    url: 'https://bbs.nga.cn/nuke.php?__lib=login&__act=account&login',
+  },
+  {
+    key: 'sms',
+    label: '短信登录',
+    url: 'https://bbs.nga.cn/nuke.php?__lib=login&__act=account&smslogin',
+  },
+  {
+    key: 'qr',
+    label: '扫码登录',
+    url: 'https://bbs.nga.cn/nuke.php?__lib=login&__act=account&qrlogin',
+  },
+  {
+    key: 'mirror',
+    label: '备用线路',
+    url: 'https://ngabbs.com/nuke.php?__lib=login&__act=account&login',
+  },
+];
+
+// Include lowercase "android" token so NGA account_copy.html detects Android WebView
+// without "; wv)" restriction from Tencent Captcha / OAuth pages.
+const ANDROID_MOBILE_UA =
+  'Mozilla/5.0 (Linux; Android 14; android Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36';
 
 const INJECTED_LOGIN_HOOK = `
 (function() {
@@ -112,12 +141,17 @@ export default function LoginScreen() {
   const [mode, setMode] = useState<'webview' | 'cookie'>(
     Platform.OS === 'web' ? 'cookie' : 'webview'
   );
+  const [endpointKey, setEndpointKey] = useState<LoginEndpointKey>('password');
   const [cookieInput, setCookieInput] = useState('');
   const [uidInput, setUidInput] = useState('');
   const [cidInput, setCidInput] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [webLoading, setWebLoading] = useState(true);
+  const [webError, setWebError] = useState<string | null>(null);
   const handledRef = useRef(false);
+
+  const currentUrl =
+    LOGIN_ENDPOINTS.find((e) => e.key === endpointKey)?.url || LOGIN_ENDPOINTS[0].url;
 
   const completeLogin = useCallback(
     async (uid: string, cid: string, extraCookie?: string) => {
@@ -158,7 +192,10 @@ export default function LoginScreen() {
           if (parsed) {
             completeLogin(parsed.uid, parsed.cid, parsed.extraCookie);
           } else {
-            Alert.alert('未检测到登录凭证', '请先在网页内完成登录操作，或改用手动 Cookie 导入。');
+            Alert.alert(
+              '未检测到登录凭证',
+              '请先在网页内完成登录操作；如果网络无法打开登录页，可尝试切换“备用线路”或改用“Cookie / UID+CID 导入”。'
+            );
           }
         }
       } catch {
@@ -251,15 +288,62 @@ export default function LoginScreen() {
 
       {mode === 'webview' && Platform.OS !== 'web' ? (
         <View style={styles.webWrap}>
+          {/* Endpoint & Refresh Toolbar */}
           <View
             style={[
-              styles.webHintBar,
+              styles.webToolbar,
               { backgroundColor: palette.surfaceAlt, borderBottomColor: palette.border },
             ]}
           >
-            <Text style={[styles.webHintText, { color: palette.textSecondary }]}>
-              登录成功后将自动捕获凭证并返回；如未自动跳转可点右侧提取。
-            </Text>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.endpointRow}
+            >
+              {LOGIN_ENDPOINTS.map((ep) => {
+                const active = ep.key === endpointKey;
+                return (
+                  <Pressable
+                    key={ep.key}
+                    onPress={() => {
+                      setWebError(null);
+                      setWebLoading(true);
+                      setEndpointKey(ep.key);
+                    }}
+                    style={[
+                      styles.epChip,
+                      {
+                        backgroundColor: active ? palette.accent : palette.card,
+                        borderColor: active ? palette.accent : palette.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: '600',
+                        color: active ? palette.accentText : palette.textSecondary,
+                      }}
+                    >
+                      {ep.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            <Pressable
+              onPress={() => {
+                setWebError(null);
+                setWebLoading(true);
+                webViewRef.current?.reload();
+              }}
+              style={[styles.iconActionBtn, { borderColor: palette.border, backgroundColor: palette.card }]}
+              hitSlop={6}
+            >
+              <Ionicons name="refresh" size={16} color={palette.text} />
+            </Pressable>
+
             <Pressable
               onPress={() => {
                 webViewRef.current?.injectJavaScript(`
@@ -283,25 +367,83 @@ export default function LoginScreen() {
           {webLoading ? (
             <View style={styles.webLoader}>
               <ActivityIndicator size="small" color={palette.accent} />
-              <Text style={{ color: palette.textMuted, fontSize: 12 }}>正在打开 NGA 通行证…</Text>
+              <Text style={{ color: palette.textMuted, fontSize: 12 }}>
+                正在打开 NGA 通行证…
+              </Text>
             </View>
           ) : null}
 
-          <NativeWebView
-            ref={webViewRef}
-            source={{ uri: NGA_LOGIN_URL }}
-            javaScriptEnabled
-            domStorageEnabled
-            thirdPartyCookiesEnabled
-            injectedJavaScript={INJECTED_LOGIN_HOOK}
-            onMessage={handleWebViewMessage}
-            onLoadStart={() => setWebLoading(true)}
-            onLoadEnd={() => {
-              setWebLoading(false);
-              webViewRef.current?.injectJavaScript(INJECTED_LOGIN_HOOK);
-            }}
-            style={styles.webView}
-          />
+          {webError ? (
+            <View style={styles.webErrorBox}>
+              <Ionicons name="cloud-offline-outline" size={36} color={palette.danger} />
+              <Text style={[styles.webErrorTitle, { color: palette.text }]}>
+                登录页加载失败
+              </Text>
+              <Text style={[styles.webErrorDesc, { color: palette.textSecondary }]}>
+                {webError}
+              </Text>
+              <View style={styles.webErrorActions}>
+                <Pressable
+                  onPress={() => {
+                    setWebError(null);
+                    setWebLoading(true);
+                    webViewRef.current?.reload();
+                  }}
+                  style={[styles.retryBtn, { backgroundColor: palette.accent }]}
+                >
+                  <Text style={{ color: palette.accentText, fontWeight: '700', fontSize: 13 }}>
+                    刷新重试
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    setWebError(null);
+                    setWebLoading(true);
+                    setEndpointKey('mirror');
+                  }}
+                  style={[styles.retryBtn, { backgroundColor: palette.surfaceAlt }]}
+                >
+                  <Text style={{ color: palette.text, fontWeight: '600', fontSize: 13 }}>
+                    切换 ngabbs 备用线路
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : (
+            <NativeWebView
+              key={endpointKey}
+              ref={webViewRef}
+              source={{ uri: currentUrl }}
+              userAgent={ANDROID_MOBILE_UA}
+              javaScriptEnabled
+              domStorageEnabled
+              thirdPartyCookiesEnabled
+              mixedContentMode="always"
+              originWhitelist={['*']}
+              setSupportMultipleWindows={false}
+              injectedJavaScript={INJECTED_LOGIN_HOOK}
+              onMessage={handleWebViewMessage}
+              onLoadStart={() => {
+                setWebLoading(true);
+                setWebError(null);
+              }}
+              onLoadEnd={() => {
+                setWebLoading(false);
+                webViewRef.current?.injectJavaScript(INJECTED_LOGIN_HOOK);
+              }}
+              onError={(e) => {
+                setWebLoading(false);
+                setWebError(e.nativeEvent.description || '网络连接失败，请检查网络或切换备用线路');
+              }}
+              onHttpError={(e) => {
+                if (e.nativeEvent.statusCode >= 400) {
+                  setWebLoading(false);
+                  setWebError(`服务器返回 HTTP ${e.nativeEvent.statusCode}，请切换备用线路或重试`);
+                }
+              }}
+              style={styles.webView}
+            />
+          )}
         </View>
       ) : (
         <ScrollView contentContainerStyle={styles.cookieContainer}>
@@ -426,18 +568,28 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   webWrap: { flex: 1 },
-  webHintBar: {
+  webToolbar: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
+    gap: 6,
+    paddingHorizontal: 10,
     paddingVertical: 8,
     borderBottomWidth: 1,
   },
-  webHintText: {
-    flex: 1,
-    fontSize: 12,
-    lineHeight: 16,
+  endpointRow: {
+    gap: 6,
+    paddingRight: 4,
+  },
+  epChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  iconActionBtn: {
+    padding: 6,
+    borderRadius: 8,
+    borderWidth: 1,
   },
   extractBtn: {
     paddingHorizontal: 10,
@@ -451,7 +603,36 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingVertical: 8,
   },
-  webView: { flex: 1 },
+  webErrorBox: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+    gap: 10,
+  },
+  webErrorTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  webErrorDesc: {
+    fontSize: 13,
+    textAlign: 'center',
+    lineHeight: 19,
+  },
+  webErrorActions: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 6,
+  },
+  retryBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 10,
+  },
+  webView: {
+    flex: 1,
+    minHeight: 360,
+  },
   cookieContainer: {
     padding: 14,
     gap: 14,
