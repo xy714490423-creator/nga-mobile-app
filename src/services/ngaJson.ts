@@ -356,8 +356,8 @@ export function resolveSwipePageTarget(
   currentPage: number,
   totalPages: number
 ): number | null {
-  const isSwipeNext = dx <= -64 || (dx <= -32 && vx <= -0.45);
-  const isSwipePrev = dx >= 64 || (dx >= 32 && vx >= 0.45);
+  const isSwipeNext = dx <= -56 || (dx <= -28 && vx <= -0.35);
+  const isSwipePrev = dx >= 56 || (dx >= 28 && vx >= 0.35);
   if (isSwipeNext && currentPage < totalPages) {
     return currentPage + 1;
   }

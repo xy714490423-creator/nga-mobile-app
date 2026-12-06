@@ -8,18 +8,22 @@ import {
   Alert,
   Animated,
   Dimensions,
-  FlatList,
+  type FlatList as RNFlatList,
   Modal,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
-  PanResponder,
   Pressable,
-  RefreshControl,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import {
+  FlatList as GHFlatList,
+  GestureDetector,
+  RefreshControl as GHRefreshControl,
+  usePanGesture,
+} from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BBCodeRenderer } from '@/components/BBCodeRenderer';
@@ -47,7 +51,7 @@ export default function ThreadDetailScreen() {
   const initialPid = params.pid ? Number(params.pid) : undefined;
   const initialPage = params.page ? Math.max(1, Number(params.page) || 1) : 1;
 
-  const listRef = useRef<FlatList<NgaPostItem>>(null);
+  const listRef = useRef<RNFlatList<NgaPostItem>>(null);
   const [detail, setDetail] = useState<NgaThreadDetailResult | null>(null);
   const [page, setPage] = useState(initialPage);
   const [onlyOp, setOnlyOp] = useState(false);
@@ -320,52 +324,83 @@ export default function ThreadDetailScreen() {
   const pagerRef = useRef({ page, totalPages, loading, goPage });
   pagerRef.current = { page, totalPages, loading, goPage };
 
-  const shouldClaimHorizontalSwipe = (gs: { x0: number; dx: number; dy: number }) => {
-    const screenW = Dimensions.get('window').width;
-    // Leave screen edges free for Android/iOS system back gesture
-    if (gs.x0 < 22 || gs.x0 > screenW - 22) return false;
-    return Math.abs(gs.dx) > 22 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.9;
-  };
+  const swipeOffsetAnim = useRef(new Animated.Value(0)).current;
+  const swipeStartXRef = useRef(0);
 
-  const panResponder = useRef(
-    PanResponder.create({
-      onMoveShouldSetPanResponderCapture: (_evt, gs) => shouldClaimHorizontalSwipe(gs),
-      onMoveShouldSetPanResponder: (_evt, gs) => shouldClaimHorizontalSwipe(gs),
-      onPanResponderTerminationRequest: () => false,
-      onPanResponderMove: (_evt, gs) => {
-        if (Math.abs(gs.dx) < 20) return;
-        const { page: cur, totalPages: total } = pagerRef.current;
-        const direction: 'next' | 'prev' = gs.dx < 0 ? 'next' : 'prev';
-        const atBoundary = direction === 'next' ? cur >= total : cur <= 1;
-        const ready = !atBoundary && Math.abs(gs.dx) >= 64;
-        const prev = swipeHintRef.current;
-        if (
-          !prev ||
-          prev.direction !== direction ||
-          prev.ready !== ready ||
-          prev.atBoundary !== atBoundary
-        ) {
-          const nextHint = { direction, ready, atBoundary };
-          swipeHintRef.current = nextHint;
-          setSwipeHint(nextHint);
-        }
-      },
-      onPanResponderRelease: (_evt, gs) => {
-        swipeHintRef.current = null;
-        setSwipeHint(null);
-        const { page: cur, totalPages: total, loading: busy, goPage: navigate } = pagerRef.current;
-        if (busy) return;
-        const target = resolveSwipePageTarget(gs.dx, gs.vx, cur, total);
-        if (target !== null) {
-          navigate(target);
-        }
-      },
-      onPanResponderTerminate: () => {
-        swipeHintRef.current = null;
-        setSwipeHint(null);
-      },
-    })
-  ).current;
+  const resetSwipeVisual = useCallback(() => {
+    swipeHintRef.current = null;
+    setSwipeHint(null);
+    Animated.spring(swipeOffsetAnim, {
+      toValue: 0,
+      useNativeDriver: true,
+      speed: 24,
+      bounciness: 4,
+    }).start();
+  }, [swipeOffsetAnim]);
+
+  const handleSwipeBegin = useCallback((e: { absoluteX: number }) => {
+    swipeStartXRef.current = e.absoluteX;
+  }, []);
+
+  const handleSwipeUpdate = useCallback(
+    (e: { translationX: number }) => {
+      const screenW = Dimensions.get('window').width;
+      if (swipeStartXRef.current < 18 || swipeStartXRef.current > screenW - 18) return;
+      const dx = e.translationX;
+      const clamped = Math.max(-44, Math.min(44, dx * 0.35));
+      swipeOffsetAnim.setValue(clamped);
+
+      if (Math.abs(dx) < 16) return;
+      const { page: cur, totalPages: total } = pagerRef.current;
+      const direction: 'next' | 'prev' = dx < 0 ? 'next' : 'prev';
+      const atBoundary = direction === 'next' ? cur >= total : cur <= 1;
+      const ready = !atBoundary && Math.abs(dx) >= 56;
+      const prev = swipeHintRef.current;
+      if (
+        !prev ||
+        prev.direction !== direction ||
+        prev.ready !== ready ||
+        prev.atBoundary !== atBoundary
+      ) {
+        const nextHint = { direction, ready, atBoundary };
+        swipeHintRef.current = nextHint;
+        setSwipeHint(nextHint);
+      }
+    },
+    [swipeOffsetAnim]
+  );
+
+  const handleSwipeDeactivate = useCallback(
+    (e: { translationX: number; velocityX: number; canceled: boolean }) => {
+      resetSwipeVisual();
+      if (e.canceled) return;
+      const screenW = Dimensions.get('window').width;
+      if (swipeStartXRef.current < 18 || swipeStartXRef.current > screenW - 18) return;
+      const { page: cur, totalPages: total, loading: busy, goPage: navigate } = pagerRef.current;
+      if (busy) return;
+      const target = resolveSwipePageTarget(e.translationX, e.velocityX / 1000, cur, total);
+      if (target !== null) {
+        navigate(target);
+      }
+    },
+    [resetSwipeVisual]
+  );
+
+  const swipePanConfig = useMemo(
+    () => ({
+      disableReanimated: true as const,
+      runOnJS: true,
+      activeOffsetX: [-16, 16] as [number, number],
+      failOffsetY: [-18, 18] as [number, number],
+      onBegin: handleSwipeBegin,
+      onUpdate: handleSwipeUpdate,
+      onDeactivate: handleSwipeDeactivate,
+      onFinalize: resetSwipeVisual,
+    }),
+    [handleSwipeBegin, handleSwipeUpdate, handleSwipeDeactivate, resetSwipeVisual]
+  );
+
+  const swipeGesture = usePanGesture(swipePanConfig);
 
   const handleListScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -389,10 +424,7 @@ export default function ThreadDetailScreen() {
   }, [scheduleIdleHide]);
 
   return (
-    <View
-      style={[styles.container, { backgroundColor: palette.background }]}
-      {...panResponder.panHandlers}
-    >
+    <View style={[styles.container, { backgroundColor: palette.background }]}>
       <Stack.Screen
         options={{
           title: detail?.forumName || params.forumName || `帖子 #${tid}`,
@@ -460,30 +492,38 @@ export default function ThreadDetailScreen() {
           </Pressable>
         </View>
       ) : (
-        <FlatList
-          ref={listRef}
-          data={detail?.posts || []}
-          keyExtractor={(item, idx) => `${item.pid}_${item.lou}_${idx}`}
-          contentContainerStyle={[
-            styles.listContent,
-            { paddingBottom: Math.max(88, insets.bottom + 72) },
-          ]}
-          scrollEventThrottle={16}
-          onScroll={handleListScroll}
-          onScrollEndDrag={handleScrollSettle}
-          onMomentumScrollEnd={handleScrollSettle}
-          onScrollToIndexFailed={() => undefined}
-          refreshControl={
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={async () => {
-                setRefreshing(true);
-                await loadThread({ targetPage: page, opFilter: onlyOp });
-                setRefreshing(false);
-              }}
-              tintColor={palette.accent}
-            />
-          }
+        <GestureDetector gesture={swipeGesture}>
+          <Animated.View
+            style={[
+              styles.container,
+              { transform: [{ translateX: swipeOffsetAnim }] },
+            ]}
+          >
+            <GHFlatList
+              ref={listRef}
+              simultaneousWith={swipeGesture}
+              data={detail?.posts || []}
+              keyExtractor={(item, idx) => `${item.pid}_${item.lou}_${idx}`}
+              contentContainerStyle={[
+                styles.listContent,
+                { paddingBottom: Math.max(88, insets.bottom + 72) },
+              ]}
+              scrollEventThrottle={16}
+              onScroll={handleListScroll}
+              onScrollEndDrag={handleScrollSettle}
+              onMomentumScrollEnd={handleScrollSettle}
+              onScrollToIndexFailed={() => undefined}
+              refreshControl={
+                <GHRefreshControl
+                  refreshing={refreshing}
+                  onRefresh={async () => {
+                    setRefreshing(true);
+                    await loadThread({ targetPage: page, opFilter: onlyOp });
+                    setRefreshing(false);
+                  }}
+                  tintColor={palette.accent}
+                />
+              }
           ListHeaderComponent={
             detail ? (
               <Pressable
@@ -689,6 +729,8 @@ export default function ThreadDetailScreen() {
             );
           }}
         />
+          </Animated.View>
+        </GestureDetector>
       )}
 
       {/* Live Horizontal Swipe Paging Feedback Pill */}
