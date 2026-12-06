@@ -515,6 +515,244 @@ export function parseAppApiThreadDetailPayload(
   };
 }
 
+function extractBalancedJsonObject(source: string, startIdx: number): string | null {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = startIdx; i < source.length; i++) {
+    const ch = source[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return source.slice(startIdx, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+export function parseReadHtmlThreadDetail(
+  html: string,
+  fallbackTid = 0
+): NgaThreadDetailResult {
+  const attachBaseUrl = 'img.nga.cn/attachments';
+
+  // 1. Pagination: var __PAGE = {0:'/read.php?tid=...',1:totalPages,2:currentPage,3:perPage}
+  let totalPages = 1;
+  let currentPage = 1;
+  let perPage = 20;
+  const pageMatch = html.match(/var\s+__PAGE\s*=\s*\{([^}]+)\}/);
+  if (pageMatch) {
+    const m1 = pageMatch[1].match(/\b1\s*:\s*(\d+)/);
+    const m2 = pageMatch[1].match(/\b2\s*:\s*(\d+)/);
+    const m3 = pageMatch[1].match(/\b3\s*:\s*(\d+)/);
+    if (m1) totalPages = Math.max(1, Number(m1[1]) || 1);
+    if (m2) currentPage = Math.max(1, Number(m2[1]) || 1);
+    if (m3) perPage = Math.max(1, Number(m3[1]) || 20);
+  }
+
+  // 2. Defaults: commonui.postArg.setDefault(fid, stid, tid, opAuthorId, ...)
+  let fid = 0;
+  let tid = fallbackTid;
+  let opAuthorId = 0;
+  const defMatch = html.match(
+    /commonui\.postArg\.setDefault\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(-?\d+)/
+  );
+  if (defMatch) {
+    fid = Number(defMatch[1]) || 0;
+    tid = Number(defMatch[3]) || fallbackTid;
+    opAuthorId = Number(defMatch[4]) || 0;
+  }
+
+  // 3. Forum name & subject from nav_link / title / postsubject0
+  let forumName = '论坛主题';
+  let subject = '';
+  const navLinks = [...html.matchAll(/class=['"]nav_link['"][^>]*>([^<]+)/g)].map((m) =>
+    unescapeNgaHtml(m[1]).trim()
+  );
+  if (navLinks.length >= 2) {
+    // Pattern: [forum or index, ..., forumName, subject] (repeated twice in top/bottom nav)
+    const half = navLinks.length >= 4 && navLinks.length % 2 === 0
+      ? navLinks.slice(0, navLinks.length / 2)
+      : navLinks;
+    if (half.length >= 2) {
+      forumName = half[half.length - 2] || forumName;
+      subject = half[half.length - 1] || subject;
+    }
+  }
+  if (!subject) {
+    const subj0 = html.match(/id=['"]postsubject0['"][^>]*>([\s\S]*?)<\/h\d>/i);
+    if (subj0) subject = unescapeNgaHtml(subj0[1]).trim();
+  }
+  if (!subject) {
+    const titleM = html.match(/<title>([\s\S]*?)<\/title>/i);
+    if (titleM) {
+      subject = unescapeNgaHtml(titleM[1]).replace(/\s*NGA玩家社区\s*$/, '').trim();
+    }
+  }
+
+  // 4. User map: commonui.userInfo.setAll( { ... } )
+  let usersMap: Record<string, Record<string, unknown>> = {};
+  const userCallIdx = html.indexOf('commonui.userInfo.setAll(');
+  if (userCallIdx !== -1) {
+    const braceIdx = html.indexOf('{', userCallIdx);
+    if (braceIdx !== -1) {
+      const jsonStr = extractBalancedJsonObject(html, braceIdx);
+      if (jsonStr) {
+        try {
+          usersMap = parseNgaJson<Record<string, Record<string, unknown>>>(jsonStr);
+        } catch {
+          // ignore malformed user map
+        }
+      }
+    }
+  }
+
+  // 5. Extract per-floor content, date, and attachments keyed by floor index
+  const contentByIdx = new Map<number, string>();
+  const contentRe =
+    /<(p|span)\s+id=['"]postcontent(\d+)['"][^>]*>([\s\S]*?)<\/\1>/gi;
+  let cm: RegExpExecArray | null;
+  while ((cm = contentRe.exec(html)) !== null) {
+    contentByIdx.set(Number(cm[2]), cm[3]);
+  }
+
+  const dateByIdx = new Map<number, string>();
+  const dateRe = /id=['"]postdate(\d+)['"][^>]*>([^<]+)</gi;
+  let dm: RegExpExecArray | null;
+  while ((dm = dateRe.exec(html)) !== null) {
+    dateByIdx.set(Number(dm[1]), dm[2].trim());
+  }
+
+  const attachsByIdx = new Map<number, NgaPostAttachment[]>();
+  const attachRe =
+    /ubbcode\.attach\.load\(\s*['"]postattach(\d+)['"]\s*,\s*['"]postcontent\d+['"]\s*,\s*\[([\s\S]*?)\]\s*,/gi;
+  let am: RegExpExecArray | null;
+  while ((am = attachRe.exec(html)) !== null) {
+    const idx = Number(am[1]);
+    const list: NgaPostAttachment[] = [];
+    const objRe = /\{([^}]+)\}/g;
+    let om: RegExpExecArray | null;
+    while ((om = objRe.exec(am[2])) !== null) {
+      const urlM = om[1].match(/url\s*:\s*['"]([^'"]+)['"]/);
+      const nameM = om[1].match(/name\s*:\s*['"]([^'"]*)['"]/);
+      const typeM = om[1].match(/type\s*:\s*['"]([^'"]*)['"]/);
+      const sizeM = om[1].match(/size\s*:\s*['"]?(\d+)['"]?/);
+      if (urlM?.[1]) {
+        const attachurl = urlM[1];
+        list.push({
+          attachurl,
+          name: nameM?.[1] || '',
+          type: typeM?.[1] || 'img',
+          size: Number(sizeM?.[1] || 0),
+          url: resolveImageUrl(`./${attachurl.replace(/^\.\//, '')}`, attachBaseUrl),
+        });
+      }
+    }
+    if (list.length > 0) attachsByIdx.set(idx, list);
+  }
+
+  // 6. Infer nicknames from quoted [uid=...]Name[/uid] tags
+  const inferredNames = new Map<number, string>();
+  for (const body of contentByIdx.values()) {
+    for (const m of body.matchAll(/\[uid=(-?\d+)\]([^\[]+?)\[\/uid\]/gi)) {
+      const uid = Number(m[1]);
+      const name = unescapeNgaHtml(m[2]).trim();
+      if (uid && name && !/^UID:?\d+$/.test(name) && !inferredNames.has(uid)) {
+        inferredNames.set(uid, name);
+      }
+    }
+  }
+
+  // 7. Parse numeric commonui.postArg.proc( lou, $('...'), ..., pid, type, null, 'authorid', ts, 'rec,s1,s2', ..., 'fromClient', ... )
+  const posts: NgaPostItem[] = [];
+  const procRe =
+    /commonui\.postArg\.proc\(\s*(\d+)\s*,[\s\S]*?,\s*null\s*,\s*null\s*,\s*(\d+)\s*,\s*(-?\d+)\s*,\s*[^,]*,\s*['"]?(-?\d+)['"]?\s*,\s*(\d+)\s*,\s*['"]([^'"]*)['"]\s*,\s*['"]?\d*['"]?\s*,\s*['"][^'"]*['"]\s*,\s*['"][^'"]*['"]\s*,\s*['"]([^'"]*)['"]/g;
+  let pm: RegExpExecArray | null;
+  while ((pm = procRe.exec(html)) !== null) {
+    const lou = Number(pm[1]);
+    const pid = Number(pm[2]);
+    const authorid = Number(pm[4]);
+    const postTimestamp = Number(pm[5]) || 0;
+    const scoreParts = (pm[6] || '').split(',');
+    const recommend = Number(scoreParts[0] || 0) || 0;
+    const fromClient = pm[7] || undefined;
+
+    const u = usersMap[String(authorid)];
+    const uName = u && typeof u.username === 'string' ? u.username : '';
+    const isRealUName = Boolean(uName && !/^UID:?\d+$/.test(uName));
+    const rawName = (isRealUName ? uName : '') || inferredNames.get(authorid) || uName || `UID:${authorid}`;
+    const { displayName, isAnonymous } = getAnonyName(rawName);
+
+    posts.push({
+      pid,
+      tid,
+      fid,
+      lou,
+      authorid,
+      author: displayName,
+      authorGroup: u?.honor ? unescapeNgaHtml(String(u.honor)) : undefined,
+      avatar: resolveAvatarUrl(u?.avatar),
+      reputation: typeof u?.reputation === 'string' ? u.reputation : undefined,
+      subject: lou === 0 ? subject : '',
+      content: contentByIdx.get(lou) || '',
+      postdate: dateByIdx.get(lou) || '',
+      postTimestamp,
+      fromClient,
+      recommend,
+      score: 0,
+      attachs: attachsByIdx.get(lou) || [],
+      comments: [],
+      isAnonymous: isAnonymous || authorid < 0,
+    });
+  }
+
+  if (posts.length === 0) {
+    throw new NgaApiError('未能从网页内容中解析出楼层数据，可能需要登录或刷新重试');
+  }
+
+  const opPost = posts.find((p) => p.lou === 0) || posts[0];
+  const opUser = usersMap[String(opAuthorId || opPost.authorid)];
+  const opAuthorRaw =
+    (opUser && typeof opUser.username === 'string' && !/^UID:?\d+$/.test(opUser.username)
+      ? opUser.username
+      : '') ||
+    inferredNames.get(opAuthorId || opPost.authorid) ||
+    opPost.author;
+
+  return {
+    tid,
+    fid,
+    forumName,
+    subject: subject || '无标题',
+    author: getAnonyName(opAuthorRaw).displayName,
+    authorid: opAuthorId || opPost.authorid,
+    replies: Math.max(posts.length - 1, (totalPages - 1) * perPage),
+    locked: false,
+    digest: false,
+    currentPage,
+    totalRows: Math.max(posts.length, totalPages * perPage),
+    perPage,
+    totalPages,
+    attachBaseUrl,
+    posts,
+  };
+}
+
 export function parseNotificationsPayload(payload: Record<string, unknown>): NgaNotificationsResult {
   const data = (payload.data || payload) as Record<string, unknown>;
   const root = (data['0'] || data) as Record<string, unknown>;
@@ -746,13 +984,13 @@ export const ngaApi = {
     session?: NgaSession | null;
   }): Promise<NgaThreadDetailResult> {
     const fetchViaAppApi = async (): Promise<NgaThreadDetailResult> => {
+      // NOTE: Do NOT send access_uid / access_token without official app HMAC sign,
+      // otherwise app_api.php rejects with code:5 "签名错误". Authenticate via Cookie header.
       const form: Record<string, string | number | undefined> = {
         tid: params.pid ? undefined : params.tid,
         pid: params.pid,
         page: params.pid ? undefined : params.page || 1,
         authorid: params.authorid || undefined,
-        access_uid: params.session?.uid,
-        access_token: params.session?.cid,
       };
       const payload = await requestNga('/app_api.php', {
         method: 'POST',
@@ -780,22 +1018,73 @@ export const ngaApi = {
       return parseThreadDetailPayload(payload);
     };
 
-    // For normal thread reading, official app_api.php avoids NGA's read.php mid-JSON truncation bug.
-    // For pid deep-links, try read.php first for full page context and fall back to app_api.php on parse/truncation failure.
-    if (params.pid) {
+    const fetchViaReadHtml = async (): Promise<NgaThreadDetailResult> => {
+      const query: Record<string, string | number | undefined> = {
+        tid: params.pid ? undefined : params.tid,
+        pid: params.pid,
+        page: params.pid ? undefined : params.page || 1,
+        authorid: params.authorid || undefined,
+      };
+      const qs = encodeFormBody(query);
+      const url = `${NGA_BASE_URL}/read.php${qs ? `?${qs}` : ''}`;
+      const doHtmlFetch = async (): Promise<string> => {
+        const cookie = buildCookieHeader(params.session ?? null, cachedGuestJs);
+        const headers: Record<string, string> = {
+          'User-Agent': NGA_USER_AGENT,
+          Referer: `${NGA_BASE_URL}/`,
+        };
+        if (cookie) headers.Cookie = cookie;
+        const res = await fetch(url, { method: 'GET', headers });
+        const buf = await res.arrayBuffer();
+        return decodeNgaBuffer(buf, res.headers.get('content-type'));
+      };
+      let html = await doHtmlFetch();
+      if (!params.session && html.includes('guestJs=')) {
+        const match = html.match(/guestJs=([^;'"]+)/);
+        if (match?.[1]) {
+          cachedGuestJs = match[1];
+          html = await doHtmlFetch();
+        }
+      }
+      if (html.includes('你必须先登录') || html.includes('请先登录')) {
+        throw new NgaApiError('需要登录 NGA 账号才能查看该版面帖子', {
+          code: 2048,
+          isAuthError: true,
+        });
+      }
+      return parseReadHtmlThreadDetail(html, params.tid || 0);
+    };
+
+    const fetchReadWithHtmlFallback = async (): Promise<NgaThreadDetailResult> => {
       try {
         return await fetchViaReadPhp();
+      } catch (readErr) {
+        if (readErr instanceof NgaApiError && readErr.isAuthError) throw readErr;
+        // NGA's read.php JSON serializer truncates some threads mid-response;
+        // fall back to full read.php HTML which is never truncated.
+        return await fetchViaReadHtml();
+      }
+    };
+
+    if (params.pid) {
+      try {
+        return await fetchReadWithHtmlFallback();
       } catch (err) {
         if (err instanceof NgaApiError && err.isAuthError) throw err;
         return await fetchViaAppApi();
       }
     }
 
+    // Try official app_api.php first (zero JSON truncation on public boards);
+    // if a login-only board (e.g. fid=843) rejects cookie-only app_api with 2048,
+    // automatically fall back to cookie-authenticated read.php + HTML fallback!
     try {
       return await fetchViaAppApi();
     } catch (err) {
-      if (err instanceof NgaApiError && err.isAuthError) throw err;
-      return await fetchViaReadPhp();
+      if (!params.session && err instanceof NgaApiError && err.isAuthError) {
+        throw err;
+      }
+      return await fetchReadWithHtmlFallback();
     }
   },
 

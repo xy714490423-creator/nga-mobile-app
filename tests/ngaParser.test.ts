@@ -15,6 +15,7 @@ import {
   parseFavoriteBoardsPayload,
   parseFavorFoldersPayload,
   parseNotificationsPayload,
+  parseReadHtmlThreadDetail,
   parseThreadDetailPayload,
   parseThreadListPayload,
 } from '../src/services/ngaApi';
@@ -427,4 +428,43 @@ test('computeDialedPage parses dial-pad input and clamps safely to totalPages', 
   assert.equal(computeDialedPage('120', 1, 120), 120);
   assert.equal(computeDialedPage('999', 1, 120), 120);
   assert.equal(computeDialedPage('0', 2, 120), 1);
+});
+
+test('parseReadHtmlThreadDetail recovers full thread floors, pagination, and attachments from read.php HTML', () => {
+  const sampleHtml = `
+    <html><head><title>国际热点讨论 NGA玩家社区</title></head><body>
+    <a class='nav_link' data-fb='1'>国际新闻</a>
+    <a class='nav_link' data-fb=''>国际热点讨论</a>
+    <script>
+      var __PAGE = {0:'/read.php?tid=48099999',1:6,2:1,3:20};
+      commonui.userInfo.setAll( {"100":{"uid":100,"username":"楼主甲","avatar":"http://img.nga.cn/u1.jpg"},"200":{"uid":200,"username":"坛友乙"}} );
+      commonui.postArg.setDefault(843,0,48099999,100,0,"","");
+    </script>
+    <h3 id='postsubject0'>国际热点讨论</h3>
+    <span id='postdate0'>2026-12-06 12:00</span>
+    <p id='postcontent0' class='postcontent ubbcode'>一楼正文</p>
+    <span id='postattach0'></span><script>ubbcode.attach.load('postattach0','postcontent0',[ {aid:'',url:'mon_202612/06/pic.jpg',name:'pic.jpg',type:'img',size:'88'}],'0')</script>
+    <script>
+      commonui.postArg.proc( 0, $('postcontainer0'),$('postsubject0'),$('postcontent0'),$('postsign0'),$('posterinfo0'),$('postInfo0'),$('postBtnPos0'), null,null,0,0, null,'100',1796520000,'15,0,0','10', '','','8 Android','',null,0 )
+    </script>
+    <span id='postdate1'>2026-12-06 12:05</span>
+    <span id='postcontent1' class='postcontent ubbcode'>二楼回复</span>
+    <script>
+      commonui.postArg.proc( 1, $('postcontainer1'),$('postsubject1'),$('postcontent1'),$('postsign1'),$('posterinfo1'),$('postInfo1'),$('postBtnPos1'), null,null,890012345,0, null,'200',1796520300,'3,0,0','8', '','','7 iOS','',null,0 )
+    </script>
+    </body></html>
+  `;
+  const res = parseReadHtmlThreadDetail(sampleHtml, 48099999);
+  assert.equal(res.tid, 48099999);
+  assert.equal(res.fid, 843);
+  assert.equal(res.forumName, '国际新闻');
+  assert.equal(res.subject, '国际热点讨论');
+  assert.equal(res.totalPages, 6);
+  assert.equal(res.posts.length, 2);
+  assert.equal(res.posts[0].author, '楼主甲');
+  assert.equal(res.posts[0].recommend, 15);
+  assert.equal(res.posts[0].attachs[0].url, 'https://img.nga.cn/attachments/mon_202612/06/pic.jpg');
+  assert.equal(res.posts[1].author, '坛友乙');
+  assert.equal(res.posts[1].pid, 890012345);
+  assert.equal(res.posts[1].content, '二楼回复');
 });
