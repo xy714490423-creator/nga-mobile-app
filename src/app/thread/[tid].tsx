@@ -35,6 +35,18 @@ import { ngaApi } from '@/services/ngaApi';
 import { formatNgaTime, resolveSwipePageTarget } from '@/services/ngaJson';
 import type { NgaPostItem, NgaThreadDetailResult } from '@/types/nga';
 
+function formatClientLabel(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed || /^\d+\s*\/?$/.test(trimmed)) return '';
+  return trimmed.replace(/^\d+\s+/, '').trim();
+}
+
+function cleanHonorLabel(raw?: string): string {
+  if (!raw) return '';
+  return raw.replace(/^\d{6,}\s+/, '').trim();
+}
+
 export default function ThreadDetailScreen() {
   const params = useLocalSearchParams<{
     tid: string;
@@ -576,9 +588,10 @@ export default function ThreadDetailScreen() {
                 <View style={styles.floorHeader}>
                   {item.avatar ? (
                     <ExpoImage
-                      source={{ uri: item.avatar }}
+                      source={{ uri: item.avatar, headers: { Referer: 'https://bbs.nga.cn/' } }}
                       style={styles.avatar}
                       contentFit="cover"
+                      cachePolicy="memory-disk"
                     />
                   ) : (
                     <View
@@ -600,15 +613,17 @@ export default function ThreadDetailScreen() {
                           <Text style={styles.opBadgeText}>楼主</Text>
                         </View>
                       ) : null}
-                      {item.authorGroup ? (
+                      {cleanHonorLabel(item.authorGroup) ? (
                         <Text style={[styles.groupTag, { color: palette.textMuted }]} numberOfLines={1}>
-                          {item.authorGroup}
+                          {cleanHonorLabel(item.authorGroup)}
                         </Text>
                       ) : null}
                     </View>
                     <Text style={[styles.floorSub, { color: palette.textMuted }]}>
                       {item.postdate || formatNgaTime(item.postTimestamp)}
-                      {item.fromClient ? ` · ${item.fromClient}` : ''}
+                      {formatClientLabel(item.fromClient)
+                        ? ` · ${formatClientLabel(item.fromClient)}`
+                        : ''}
                     </Text>
                   </View>
 
@@ -647,12 +662,20 @@ export default function ThreadDetailScreen() {
                     <Pressable
                       key={`att_${item.pid}_${ai}`}
                       onPress={() => handleImagePress(att.url)}
-                      style={[styles.extraImgWrap, { borderColor: palette.border }]}
+                      style={[
+                        styles.extraImgWrap,
+                        {
+                          borderColor: palette.border,
+                          backgroundColor: palette.isDark ? '#2B2621' : 'rgba(0,0,0,0.03)',
+                        },
+                      ]}
                     >
                       <ExpoImage
-                        source={{ uri: att.url }}
+                        source={{ uri: att.url, headers: { Referer: 'https://bbs.nga.cn/' } }}
                         style={styles.extraImg}
                         contentFit="contain"
+                        cachePolicy="memory-disk"
+                        transition={120}
                       />
                     </Pressable>
                   ))}

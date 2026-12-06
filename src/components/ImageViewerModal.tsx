@@ -54,9 +54,10 @@ export function ImageViewerModal({
         <Pressable style={styles.imageArea} onPress={onClose}>
           {currentUrl ? (
             <ExpoImage
-              source={{ uri: currentUrl }}
+              source={{ uri: currentUrl, headers: { Referer: 'https://bbs.nga.cn/' } }}
               style={styles.fullImage}
               contentFit="contain"
+              cachePolicy="memory-disk"
             />
           ) : null}
         </Pressable>

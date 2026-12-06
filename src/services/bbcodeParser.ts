@@ -1,6 +1,12 @@
 import { resolveNgaSmileUrl } from '../constants/smiles';
 import { resolveImageUrl, unescapeNgaHtml } from './ngaJson';
 
+export interface BbTableCell {
+  colspan: number;
+  widthWeight?: number;
+  children: BbNode[];
+}
+
 export type BbNode =
   | { type: 'text'; text: string }
   | { type: 'br' }
@@ -30,7 +36,8 @@ export type BbNode =
   | { type: 'pid'; pid: number; tid?: number; label: string }
   | { type: 'uid'; uid: number; label: string }
   | { type: 'code'; code: string }
-  | { type: 'list'; items: BbNode[][] };
+  | { type: 'list'; items: BbNode[][] }
+  | { type: 'table'; rows: BbTableCell[][] };
 
 const MAX_DEPTH = 10;
 
@@ -111,6 +118,11 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
   let text = raw
     .replace(/\r\n/g, '\n')
     .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<b>([\s\S]*?)<\/b>/gi, '[b]$1[/b]')
+    .replace(/<i>([\s\S]*?)<\/i>/gi, '[i]$1[/i]')
+    .replace(/<u>([\s\S]*?)<\/u>/gi, '[u]$1[/u]')
+    .replace(/<(?:del|s)>([\s\S]*?)<\/(?:del|s)>/gi, '[del]$1[/del]')
+    .replace(/<img[^>]+src=["']([^"']+)["'][^>]*\/?>/gi, '[img]$1[/img]')
     .replace(/\[h\]([\s\S]*?)\[\/h\]/gi, (_, inner) => `[heading]${inner}[/heading]`)
     .replace(/^====+\s*$/gm, '[hr]')
     .replace(/^===(.+?)===\s*$/gm, '[heading]$1[/heading]');
@@ -222,6 +234,7 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
       'uid',
       'code',
       'list',
+      'table',
       'flash',
     ]);
 
@@ -371,6 +384,40 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
         });
         break;
       }
+      case 'table': {
+        const rows: BbTableCell[][] = [];
+        const trRe = /\[tr[^\]]*\]([\s\S]*?)\[\/tr\]/gi;
+        let trMatch: RegExpExecArray | null;
+        while ((trMatch = trRe.exec(inner)) !== null) {
+          const rowInner = trMatch[1];
+          const cells: BbTableCell[] = [];
+          const tdRe = /\[td([^\]]*)\]([\s\S]*?)\[\/td\]/gi;
+          let tdMatch: RegExpExecArray | null;
+          while ((tdMatch = tdRe.exec(rowInner)) !== null) {
+            const tdAttr = (tdMatch[1] || '').trim();
+            const cellBody = tdMatch[2].replace(/^\n+|\n+$/g, '');
+            const colspanM = tdAttr.match(/colspan\s*=\s*(\d+)/i);
+            const widthM =
+              tdAttr.match(/width\s*=\s*(\d+)/i) || tdAttr.match(/^=?(\d{1,3})$/);
+            const colspan = colspanM ? Math.max(1, Math.min(8, Number(colspanM[1]) || 1)) : 1;
+            const widthWeight = widthM ? Math.max(5, Math.min(100, Number(widthM[1]) || 0)) : undefined;
+            cells.push({
+              colspan,
+              widthWeight,
+              children: parseBbCode(cellBody, attachBase, depth + 1),
+            });
+          }
+          if (cells.length > 0) {
+            rows.push(cells);
+          }
+        }
+        if (rows.length > 0) {
+          nodes.push({ type: 'table', rows });
+        } else {
+          nodes.push(...parseBbCode(inner, attachBase, depth + 1));
+        }
+        break;
+      }
       case 'flash': {
         const href = unescapeNgaHtml(inner.trim());
         nodes.push({
@@ -406,6 +453,7 @@ export function extractImagesFromBbNodes(nodes: BbNode[]): string[] {
       if (n.type === 'img') urls.push(n.url);
       else if ('children' in n && Array.isArray(n.children)) walk(n.children);
       else if (n.type === 'list') n.items.forEach(walk);
+      else if (n.type === 'table') n.rows.forEach((row) => row.forEach((cell) => walk(cell.children)));
     }
   };
   walk(nodes);
@@ -415,8 +463,10 @@ export function extractImagesFromBbNodes(nodes: BbNode[]): string[] {
 export function bbCodeToPlainPreview(raw: string, maxLen = 120): string {
   const cleaned = unescapeNgaHtml(raw)
     .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<(?:b|\/b)>/gi, '')
     .replace(/\[quote\][\s\S]*?\[\/quote\]/gi, '')
     .replace(/\[b\]Reply to \[pid=[^\]]+\](?:Reply|Topic)\[\/pid\][\s\S]*?\[\/b\]/gi, '')
+    .replace(/Reply to \[pid=[^\]]+\](?:Reply|Topic)\[\/pid\] Post by \[uid=-?\d+\][^\[]*\[\/uid\](?:\s*\([^)]+\))?/gi, '')
     .replace(/\[s:([^\]]+)\]/gi, '[$1]')
     .replace(/\[img\][\s\S]*?\[\/img\]/gi, '[图片]')
     .replace(/\[\/?[a-zA-Z0-9_]+(?:=[^\]]*)?\]/g, '')

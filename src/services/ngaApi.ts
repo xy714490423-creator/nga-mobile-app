@@ -27,6 +27,7 @@ import {
 
 const NGA_BASE_URL = 'https://bbs.nga.cn';
 const NGA_USER_AGENT = 'NGA_WP_JW';
+const NGA_OFFICIAL_UA = 'Nga_Official/90900';
 
 export class NgaApiError extends Error {
   readonly code?: number;
@@ -74,6 +75,13 @@ export function extractApiError(payload: Record<string, unknown>): NgaApiError |
     }
   }
 
+  if (!rawMessage && typeof payload.code === 'number' && payload.code !== 0) {
+    code = payload.code;
+    rawMessage = typeof payload.msg === 'string' && payload.msg.trim()
+      ? payload.msg.trim()
+      : `NGA 接口返回错误 (${payload.code})`;
+  }
+
   if (!rawMessage) return null;
 
   const isAuthError =
@@ -94,6 +102,7 @@ async function requestNga(
     query?: Record<string, string | number | undefined>;
     form?: Record<string, string | number | undefined>;
     session?: NgaSession | null;
+    userAgent?: string;
   } = {}
 ): Promise<Record<string, unknown>> {
   const method = options.method || 'GET';
@@ -103,7 +112,7 @@ async function requestNga(
   const doFetch = async (): Promise<{ text: string; status: number }> => {
     const cookie = buildCookieHeader(options.session ?? null, cachedGuestJs);
     const headers: Record<string, string> = {
-      'User-Agent': NGA_USER_AGENT,
+      'User-Agent': options.userAgent || NGA_USER_AGENT,
       Referer: `${NGA_BASE_URL}/`,
     };
     if (cookie) {
@@ -366,6 +375,146 @@ export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaT
   };
 }
 
+export function parseAppApiThreadDetailPayload(
+  payload: Record<string, unknown>
+): NgaThreadDetailResult {
+  const rawPosts = Array.isArray(payload.result)
+    ? (payload.result as Record<string, unknown>[])
+    : [];
+  const attachBaseUrl = String(payload.attachPrefix || 'https://img.nga.cn/attachments/')
+    .replace(/^https?:\/\//, '')
+    .replace(/\/+$/, '');
+  const tAuthorId = Number(payload.tauthorid || 0);
+  const tAuthorStr = String(payload.tauthor || '');
+
+  const inferredNames = new Map<number, string>();
+  if (tAuthorId && tAuthorStr && !/^UID:?\d+$/.test(tAuthorStr)) {
+    inferredNames.set(tAuthorId, tAuthorStr);
+  }
+  for (const r of rawPosts) {
+    const contentStr = String(r.content || '');
+    for (const m of contentStr.matchAll(/\[uid=(-?\d+)\]([^\[]+?)\[\/uid\]/gi)) {
+      const uid = Number(m[1]);
+      const name = unescapeNgaHtml(m[2]).trim();
+      if (uid && name && !/^UID:?\d+$/.test(name) && !inferredNames.has(uid)) {
+        inferredNames.set(uid, name);
+      }
+    }
+  }
+
+  const resolveAuthorObj = (authorRaw: unknown, fallbackUid = 0) => {
+    const aObj =
+      authorRaw && typeof authorRaw === 'object'
+        ? (authorRaw as Record<string, unknown>)
+        : undefined;
+    const uidNum = Number(aObj?.uid ?? fallbackUid ?? 0);
+    const uName = typeof aObj?.username === 'string' ? aObj.username : '';
+    const isRealUName = Boolean(uName && !/^UID:?\d+$/.test(uName));
+    const rawName =
+      (isRealUName ? uName : '') ||
+      inferredNames.get(uidNum) ||
+      (uidNum && uidNum === tAuthorId ? tAuthorStr : '') ||
+      uName ||
+      `UID:${uidNum}`;
+
+    const { displayName, isAnonymous } = getAnonyName(rawName);
+    const groupText =
+      (typeof aObj?.honor === 'string' && aObj.honor.trim()) ||
+      (typeof aObj?.member === 'string' && aObj.member.trim()) ||
+      undefined;
+
+    return {
+      uid: uidNum,
+      name: displayName,
+      isAnonymous: isAnonymous || uidNum < 0,
+      avatar: resolveAvatarUrl(aObj?.avatar),
+      group: groupText ? unescapeNgaHtml(groupText) : undefined,
+      reputation: typeof aObj?.reputation === 'string' ? aObj.reputation : undefined,
+    };
+  };
+
+  const posts: NgaPostItem[] = rawPosts.map((r, index) => {
+    const author = resolveAuthorObj(r.author, Number(r.authorid || 0));
+    const rawAttachs = normalizeObjectList<Record<string, unknown>>(r.attches ?? r.attachs);
+    const attachs: NgaPostAttachment[] = rawAttachs
+      .map((a) => ({
+        attachurl: String(a.attachurl || ''),
+        name: String(a.name || ''),
+        type: String(a.type || 'img'),
+        size: Number(a.size || 0),
+        url: resolveImageUrl(`./${String(a.attachurl || '').replace(/^\.\//, '')}`, attachBaseUrl),
+      }))
+      .filter((a) => Boolean(a.attachurl));
+
+    const rawComments = normalizeObjectList<Record<string, unknown>>(r.comments ?? r.comment);
+    const comments: NgaPostComment[] = rawComments.map((c) => {
+      const cAuthor = resolveAuthorObj(c.author, Number(c.authorid || 0));
+      return {
+        pid: Number(c.pid || 0),
+        tid: Number(c.tid || r.tid || 0),
+        author: cAuthor.name,
+        authorid: cAuthor.uid,
+        avatar: cAuthor.avatar,
+        content: String(c.content || ''),
+        postdate: String(c.postdate || ''),
+      };
+    });
+
+    return {
+      pid: Number(r.pid || 0),
+      tid: Number(r.tid || 0),
+      fid: Number(r.fid || payload.fid || 0),
+      lou: r.lou !== undefined ? Number(r.lou) : index,
+      authorid: author.uid,
+      author: author.name,
+      authorGroup: author.group,
+      avatar: author.avatar,
+      reputation: author.reputation,
+      subject: unescapeNgaHtml(String(r.subject || '')),
+      content: String(r.content || ''),
+      postdate: String(r.postdate || ''),
+      postTimestamp: Number(r.postdatetimestamp || 0),
+      fromClient: typeof r.from_client === 'string' ? r.from_client : undefined,
+      recommend: Number(r.vote_good ?? r.recommend ?? 0),
+      score: Number(r.score || 0),
+      alterinfo:
+        typeof r.alterinfo === 'string' && r.alterinfo
+          ? unescapeNgaHtml(r.alterinfo)
+          : undefined,
+      attachs,
+      comments,
+      isAnonymous: author.isAnonymous,
+    };
+  });
+
+  const currentPage = Math.max(1, Number(payload.currentPage || 1) || 1);
+  const perPage = Math.max(1, Number(payload.perPage || 20) || 20);
+  const totalRows = Math.max(posts.length, Number(payload.vrows || posts.length) || posts.length);
+  const totalPages = Math.max(
+    1,
+    Number(payload.totalPage || Math.ceil(totalRows / perPage)) || 1
+  );
+  const opAuthor = getAnonyName(tAuthorStr).displayName;
+
+  return {
+    tid: Number(posts[0]?.tid || 0),
+    fid: Number(payload.fid || posts[0]?.fid || 0),
+    forumName: unescapeNgaHtml(String(payload.forum_name || '论坛主题')),
+    subject: unescapeNgaHtml(String(payload.tsubject || posts[0]?.subject || '无标题')),
+    author: opAuthor || (tAuthorId ? String(tAuthorId) : posts[0]?.author || ''),
+    authorid: tAuthorId || posts[0]?.authorid || 0,
+    replies: Math.max(0, totalRows - 1),
+    locked: false,
+    digest: false,
+    currentPage,
+    totalRows,
+    perPage,
+    totalPages,
+    attachBaseUrl,
+    posts,
+  };
+}
+
 export function parseNotificationsPayload(payload: Record<string, unknown>): NgaNotificationsResult {
   const data = (payload.data || payload) as Record<string, unknown>;
   const root = (data['0'] || data) as Record<string, unknown>;
@@ -596,19 +745,58 @@ export const ngaApi = {
     authorid?: number;
     session?: NgaSession | null;
   }): Promise<NgaThreadDetailResult> {
-    const query: Record<string, string | number | undefined> = {
-      tid: params.pid ? undefined : params.tid,
-      pid: params.pid,
-      page: params.pid ? undefined : params.page || 1,
-      authorid: params.authorid || undefined,
-      __output: 11,
+    const fetchViaAppApi = async (): Promise<NgaThreadDetailResult> => {
+      const form: Record<string, string | number | undefined> = {
+        tid: params.pid ? undefined : params.tid,
+        pid: params.pid,
+        page: params.pid ? undefined : params.page || 1,
+        authorid: params.authorid || undefined,
+        access_uid: params.session?.uid,
+        access_token: params.session?.cid,
+      };
+      const payload = await requestNga('/app_api.php', {
+        method: 'POST',
+        query: { __lib: 'post', __act: 'list' },
+        form,
+        session: params.session,
+        userAgent: NGA_OFFICIAL_UA,
+      });
+      return parseAppApiThreadDetailPayload(payload);
     };
-    const payload = await requestNga('/read.php', {
-      method: 'GET',
-      query,
-      session: params.session,
-    });
-    return parseThreadDetailPayload(payload);
+
+    const fetchViaReadPhp = async (): Promise<NgaThreadDetailResult> => {
+      const query: Record<string, string | number | undefined> = {
+        tid: params.pid ? undefined : params.tid,
+        pid: params.pid,
+        page: params.pid ? undefined : params.page || 1,
+        authorid: params.authorid || undefined,
+        __output: 11,
+      };
+      const payload = await requestNga('/read.php', {
+        method: 'GET',
+        query,
+        session: params.session,
+      });
+      return parseThreadDetailPayload(payload);
+    };
+
+    // For normal thread reading, official app_api.php avoids NGA's read.php mid-JSON truncation bug.
+    // For pid deep-links, try read.php first for full page context and fall back to app_api.php on parse/truncation failure.
+    if (params.pid) {
+      try {
+        return await fetchViaReadPhp();
+      } catch (err) {
+        if (err instanceof NgaApiError && err.isAuthError) throw err;
+        return await fetchViaAppApi();
+      }
+    }
+
+    try {
+      return await fetchViaAppApi();
+    } catch (err) {
+      if (err instanceof NgaApiError && err.isAuthError) throw err;
+      return await fetchViaReadPhp();
+    }
   },
 
   async fetchFavoriteFolders(session: NgaSession): Promise<NgaFavorFolder[]> {

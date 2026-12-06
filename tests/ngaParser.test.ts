@@ -11,6 +11,7 @@ import {
 } from '../src/services/bbcodeParser';
 import {
   extractApiError,
+  parseAppApiThreadDetailPayload,
   parseFavoriteBoardsPayload,
   parseFavorFoldersPayload,
   parseNotificationsPayload,
@@ -350,4 +351,70 @@ test('resolveSwipePageTarget handles left/right swipe paging and bounds safely',
   assert.equal(resolveSwipePageTarget(40, 0.6, 2, 3), 1);
   assert.equal(resolveSwipePageTarget(90, 0.8, 1, 3), null);
   assert.equal(resolveSwipePageTarget(-20, -0.1, 2, 3), null);
+});
+
+test('parseBbCode parses NGA [table][tr][td] and app_api HTML bold reply headers', () => {
+  const sample =
+    '<b>Reply to [pid=890027872,48049806,1]Reply[/pid] Post by [uid=67400398]别说了你[/uid] (2026-12-06 10:04)</b><br/>' +
+    '[table][tr][td][b]接入方式[/b][/td][td25]主要优点[/td][/tr]' +
+    '[tr][td colspan=2]合并单元格[img]./mon_202612/06/tbl.png[/img][/td][/tr][/table]';
+
+  const nodes = parseBbCode(sample);
+  assert.equal(nodes[0]?.type, 'replyHeader');
+  const tbl = nodes.find((n) => n.type === 'table');
+  if (!tbl || tbl.type !== 'table') assert.fail('Expected table node');
+  assert.equal(tbl.rows.length, 2);
+  assert.equal(tbl.rows[0].length, 2);
+  assert.equal(tbl.rows[0][1].widthWeight, 25);
+  assert.equal(tbl.rows[1][0].colspan, 2);
+  assert.deepEqual(extractImagesFromBbNodes(nodes), [
+    'https://img.nga.cn/attachments/mon_202612/06/tbl.png',
+  ]);
+});
+
+test('parseAppApiThreadDetailPayload parses app_api.php post list with attches, comments, and OP name', () => {
+  const detail = parseAppApiThreadDetailPayload({
+    code: 0,
+    msg: '操作成功',
+    totalPage: 2,
+    currentPage: 1,
+    perPage: 20,
+    vrows: 25,
+    attachPrefix: 'https://img.nga.cn/attachments/',
+    tsubject: '测试帖标题',
+    tauthor: '别说了你',
+    tauthorid: 67400398,
+    fid: 7,
+    forum_name: '艾泽拉斯议事厅',
+    result: [
+      {
+        pid: 0,
+        fid: 7,
+        tid: 48049806,
+        lou: 0,
+        content: '正文内容',
+        postdate: '2026-12-06 09:27',
+        postdatetimestamp: 1796520459,
+        from_client: '8 Android',
+        vote_good: 12,
+        attches: [{ attachurl: 'mon_202612/06/a.jpg', name: 'a.jpg', type: 'img', size: 51 }],
+        comments: [
+          {
+            pid: 901,
+            tid: 48049806,
+            content: '贴条内容',
+            postdate: '2026-12-06 09:30',
+            author: { uid: 1002, username: '坛友B' },
+          },
+        ],
+        author: { uid: 67400398, username: 'UID:67400398', member: '学徒' },
+      },
+    ],
+  });
+  assert.equal(detail.tid, 48049806);
+  assert.equal(detail.totalPages, 2);
+  assert.equal(detail.posts[0].author, '别说了你');
+  assert.equal(detail.posts[0].recommend, 12);
+  assert.equal(detail.posts[0].attachs[0].url, 'https://img.nga.cn/attachments/mon_202612/06/a.jpg');
+  assert.equal(detail.posts[0].comments[0].author, '坛友B');
 });

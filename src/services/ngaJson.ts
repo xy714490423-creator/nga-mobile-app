@@ -83,9 +83,10 @@ export function sanitizeNgaJsonText(raw: string): string {
         i += 1;
       }
       out += ws;
-      // Check if followed by digits or identifier + optional whitespace + ':'
-      const rest = text.slice(i);
-      const keyMatch = rest.match(/^([a-zA-Z_$][a-zA-Z0-9_$]*|\d+)(\s*:)/);
+      // Check if followed by digits or identifier + optional whitespace + ':' (O(1) sticky regex)
+      const keyRe = /([a-zA-Z_$][a-zA-Z0-9_$]*|-?\d+)(\s*:)/y;
+      keyRe.lastIndex = i;
+      const keyMatch = keyRe.exec(text);
       if (keyMatch) {
         out += `"${keyMatch[1]}"${keyMatch[2]}`;
         i += keyMatch[0].length;

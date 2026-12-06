@@ -5,6 +5,7 @@ import {
   Image as RNImage,
   Linking,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -31,6 +32,7 @@ const BLOCK_NODE_TYPES = new Set<BbNode['type']>([
   'img',
   'code',
   'list',
+  'table',
   'align',
 ]);
 
@@ -49,7 +51,7 @@ function SmileInline({
   }
   return (
     <RNImage
-      source={{ uri: url }}
+      source={{ uri: url, headers: { Referer: 'https://bbs.nga.cn/' } }}
       style={styles.smileImg}
       resizeMode="contain"
       onError={() => setFailed(true)}
@@ -114,33 +116,53 @@ function PostImageBlock({
   const { palette } = useApp();
   const [ratio, setRatio] = useState(1.5);
   const [failed, setFailed] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
 
   if (failed) {
     return (
-      <Pressable
-        onPress={() => Linking.openURL(url).catch(() => undefined)}
+      <View
         style={[
           styles.imgFallback,
           { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
         ]}
       >
         <Ionicons name="image-outline" size={18} color={palette.textMuted} />
-        <Text style={[styles.imgFallbackText, { color: palette.link }]} numberOfLines={1}>
-          图片加载失败，点击查看原链接
-        </Text>
-      </Pressable>
+        <Pressable
+          onPress={() => {
+            setFailed(false);
+            setRetryTick((n) => n + 1);
+          }}
+          style={{ flex: 1 }}
+        >
+          <Text style={[styles.imgFallbackText, { color: palette.accent }]} numberOfLines={1}>
+            图片加载失败，点此重试
+          </Text>
+        </Pressable>
+        <Pressable onPress={() => Linking.openURL(url).catch(() => undefined)} hitSlop={8}>
+          <Text style={{ color: palette.link, fontSize: 12, fontWeight: '600' }}>原图</Text>
+        </Pressable>
+      </View>
     );
   }
 
   return (
     <Pressable
       onPress={() => onPress?.(url)}
-      style={[styles.imgWrapper, { borderColor: palette.border }]}
+      style={[
+        styles.imgWrapper,
+        {
+          borderColor: palette.border,
+          backgroundColor: palette.isDark ? '#2B2621' : 'rgba(0,0,0,0.03)',
+        },
+      ]}
     >
       <ExpoImage
-        source={{ uri: url }}
+        key={`${url}_${retryTick}`}
+        source={{ uri: url, headers: { Referer: 'https://bbs.nga.cn/' } }}
         style={[styles.postImg, { aspectRatio: Math.max(0.5, Math.min(2.6, ratio)) }]}
         contentFit="contain"
+        cachePolicy="memory-disk"
+        transition={120}
         onLoad={(e) => {
           const w = e.source?.width;
           const h = e.source?.height;
@@ -508,6 +530,84 @@ function BbNodeList({
           </View>
         );
         break;
+      case 'table': {
+        const maxCols = node.rows.reduce(
+          (max, row) => Math.max(max, row.reduce((s, c) => s + c.colspan, 0)),
+          1
+        );
+        const wide = maxCols > 4;
+        const tableInner = (
+          <View
+            style={[
+              styles.tableBox,
+              {
+                borderColor: palette.border,
+                minWidth: wide ? maxCols * 96 : undefined,
+              },
+            ]}
+          >
+            {node.rows.map((row, ri) => {
+              const isHeader = ri === 0 && node.rows.length > 1;
+              return (
+                <View
+                  key={`tr_${idx}_${ri}`}
+                  style={[
+                    styles.tableRow,
+                    {
+                      borderTopWidth: ri === 0 ? 0 : StyleSheet.hairlineWidth,
+                      borderTopColor: palette.border,
+                      backgroundColor: isHeader
+                        ? palette.surfaceAlt
+                        : ri % 2 === 1
+                          ? palette.card
+                          : palette.surface,
+                    },
+                  ]}
+                >
+                  {row.map((cell, ci) => (
+                    <View
+                      key={`td_${idx}_${ri}_${ci}`}
+                      style={[
+                        styles.tableCell,
+                        {
+                          flex: cell.widthWeight ?? cell.colspan,
+                          borderLeftWidth: ci === 0 ? 0 : StyleSheet.hairlineWidth,
+                          borderLeftColor: palette.border,
+                        },
+                      ]}
+                    >
+                      <BbNodeList
+                        nodes={cell.children}
+                        onImagePress={onImagePress}
+                        onThreadPress={onThreadPress}
+                        compact
+                      />
+                    </View>
+                  ))}
+                </View>
+              );
+            })}
+          </View>
+        );
+
+        elements.push(
+          wide ? (
+            <ScrollView
+              key={`tbl_${idx}`}
+              horizontal
+              showsHorizontalScrollIndicator
+              style={styles.tableScroll}
+            >
+              {tableInner}
+            </ScrollView>
+          ) : (
+            <View key={`tbl_${idx}`} style={styles.tableWrap}>
+              {tableInner}
+            </View>
+          )
+        );
+        break;
+      }
     }
   });
 
@@ -539,6 +639,7 @@ export function BBCodeRenderer({
 
 const styles = StyleSheet.create({
   root: {
+    width: '100%',
     gap: 8,
   },
   smileImg: {
@@ -600,10 +701,11 @@ const styles = StyleSheet.create({
     padding: 12,
   },
   imgWrapper: {
+    width: '100%',
+    alignSelf: 'stretch',
     borderRadius: 10,
     borderWidth: 1,
     overflow: 'hidden',
-    backgroundColor: 'rgba(0,0,0,0.03)',
   },
   postImg: {
     width: '100%',
@@ -642,5 +744,26 @@ const styles = StyleSheet.create({
   },
   listItemBody: {
     flex: 1,
+  },
+  tableWrap: {
+    width: '100%',
+  },
+  tableScroll: {
+    width: '100%',
+  },
+  tableBox: {
+    width: '100%',
+    borderRadius: 10,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  tableRow: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+  },
+  tableCell: {
+    paddingHorizontal: 7,
+    paddingVertical: 7,
+    justifyContent: 'center',
   },
 });
