@@ -3,9 +3,9 @@
   "versionCode": 17,
   "tag": "v1.1.7",
   "apkName": "nga-mobile-app-v1.1.7.apk",
-  "apkSize": 0,
-  "sha256": "",
+  "apkSize": 41488546,
+  "sha256": "C1AC019EA017CB9A2434C20F063032E889E9A163BFDA259640DB6F35C53790F8",
   "githubUrl": "https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.1.7/nga-mobile-app-v1.1.7.apk",
-  "publishedAt": "",
+  "publishedAt": "2026-12-06T16:58:32.208Z",
   "notes": "• 修复「检查应用更新」弹窗打开时反复闪烁问题，并提高弹窗底色可读性\n• 帖子详情页右上角按钮改为原生系统分享（支持微信/QQ/复制链接，长按仍可浏览器打开）\n• 修复 NGA 双重转义实体字符（如 &#174;、&#8203;）在帖子正文里原样暴露的问题"
 }
