@@ -564,7 +564,9 @@ export default function ThreadDetailScreen() {
                     await loadThread({ targetPage: page, opFilter: onlyOp });
                     setRefreshing(false);
                   }}
-                  tintColor={palette.accent}
+                  colors={[palette.accent]}
+                progressBackgroundColor={palette.surface}
+                tintColor={palette.accent}
                 />
               }
           ListHeaderComponent={

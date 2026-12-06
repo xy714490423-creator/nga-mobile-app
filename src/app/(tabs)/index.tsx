@@ -736,6 +736,8 @@ export default function ForumHomeScreen() {
               <RefreshControl
                 refreshing={refreshing}
                 onRefresh={onRefresh}
+                colors={[palette.accent]}
+                progressBackgroundColor={palette.surface}
                 tintColor={palette.accent}
               />
             }

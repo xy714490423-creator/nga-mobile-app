@@ -1,13 +1,54 @@
 import { Ionicons } from '@expo/vector-icons';
-import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Image as ExpoImage } from 'expo-image';
+import React, { useMemo, useState } from 'react';
+import { Pressable, StyleSheet, Text, View, type ImageStyle, type StyleProp } from 'react-native';
 
 import { getCardShadow, getTextOutlineStyle } from '../constants/ngaTheme';
 import { ANDROID_SAFE_TEXT_PROPS } from '../constants/textSafety';
 import { useApp } from '../context/AppContext';
 import { bbCodeToPlainPreview } from '../services/bbcodeParser';
-import { formatNgaTime } from '../services/ngaJson';
+import { formatNgaTime, resolveImageCandidates } from '../services/ngaJson';
 import type { NgaThreadItem } from '../types/nga';
+
+function ThreadPreviewThumb({
+  url,
+  style,
+}: {
+  url: string;
+  style: StyleProp<ImageStyle>;
+}) {
+  const candidates = useMemo(() => {
+    const base = resolveImageCandidates(url);
+    // Prefer lightweight NGA .thumb_s.jpg (~10KB) first, falling back to full image
+    if (
+      /^https:\/\/img\.nga\.cn\/attachments\/.+\.(?:jpe?g|png)$/i.test(url) &&
+      !url.endsWith('.thumb_s.jpg')
+    ) {
+      return [
+        { uri: `${url}.thumb_s.jpg`, headers: { Referer: 'https://bbs.nga.cn/' } },
+        ...base,
+      ];
+    }
+    return base;
+  }, [url]);
+  const [idx, setIdx] = useState(0);
+  const current = candidates[idx];
+  if (!current) return null;
+  return (
+    <ExpoImage
+      source={current}
+      style={style}
+      contentFit="cover"
+      cachePolicy="memory-disk"
+      transition={100}
+      onError={() => {
+        if (idx + 1 < candidates.length) {
+          setIdx((n) => n + 1);
+        }
+      }}
+    />
+  );
+}
 
 interface ThreadRowProps {
   item: NgaThreadItem;
@@ -82,6 +123,41 @@ export function ThreadRow({
       >
         {item.subject}
       </Text>
+
+      {item.previewImages && item.previewImages.length > 0 ? (
+        <View style={styles.previewRow}>
+          {item.previewImages.slice(0, 3).map((imgUrl, idx, arr) => {
+            const count = arr.length;
+            const extraCount =
+              idx === 2 && (item.totalImageCount || count) > 3
+                ? (item.totalImageCount || count) - 3
+                : 0;
+            return (
+              <View
+                key={`${item.tid}_img_${idx}`}
+                style={[
+                  count === 1
+                    ? styles.previewSingleWrap
+                    : count === 2
+                      ? styles.previewDoubleWrap
+                      : styles.previewTripleWrap,
+                  {
+                    backgroundColor: palette.surfaceAlt,
+                    borderColor: palette.glassBorder,
+                  },
+                ]}
+              >
+                <ThreadPreviewThumb url={imgUrl} style={styles.previewImg} />
+                {extraCount > 0 ? (
+                  <View style={styles.previewMoreBadge}>
+                    <Text style={styles.previewMoreText}>+{extraCount}</Text>
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
 
       {item.replySnippet?.content ? (
         <View
@@ -195,6 +271,53 @@ const styles = StyleSheet.create({
     fontSize: 15.5,
     lineHeight: 22.5,
     letterSpacing: 0.1,
+  },
+  previewRow: {
+    flexDirection: 'row',
+    gap: 6,
+    marginTop: 2,
+  },
+  previewSingleWrap: {
+    width: '62%',
+    height: 142,
+    borderRadius: 11,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  previewDoubleWrap: {
+    flex: 1,
+    height: 114,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  previewTripleWrap: {
+    flex: 1,
+    height: 92,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  previewImg: {
+    width: '100%',
+    height: '100%',
+  },
+  previewMoreBadge: {
+    position: 'absolute',
+    right: 6,
+    bottom: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 8,
+    backgroundColor: 'rgba(15, 13, 18, 0.72)',
+  },
+  previewMoreText: {
+    color: '#FFFFFF',
+    fontSize: 10.5,
+    fontWeight: '700',
   },
   snippetBox: {
     borderLeftWidth: 3,

@@ -5,16 +5,18 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
-  FlatList,
   Modal,
   Pressable,
-  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import {
+  FlatList as GHFlatList,
+  RefreshControl as GHRefreshControl,
+} from 'react-native-gesture-handler';
 
 import { BoardIcon } from '@/components/BoardIcon';
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
@@ -23,7 +25,7 @@ import { ThreadRow } from '@/components/ThreadRow';
 import { getTextOutlineStyle } from '@/constants/ngaTheme';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
-import { ngaApi } from '@/services/ngaApi';
+import { computeHasMorePages, ngaApi } from '@/services/ngaApi';
 import { ngaStorage } from '@/services/storage';
 import type { NgaSubForum, NgaThreadItem } from '@/types/nga';
 
@@ -65,7 +67,9 @@ export default function BoardScreen() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const listRef = useRef<FlatList<NgaThreadItem>>(null);
+  const listRef = useRef<React.ComponentRef<typeof GHFlatList<NgaThreadItem>>>(null);
+  const loadingMoreRef = useRef(false);
+  const loadedTidsRef = useRef<Set<number>>(new Set());
 
   // Spring-animated sliding indicator for 最新回复 / 最新发布 / 只看精华 + list switch transition
   const filterMode: FilterMode = recommendOnly
@@ -139,10 +143,19 @@ export default function BoardScreen() {
   }, [boardFilterKey]);
 
   const loadThreads = useCallback(
-    async (targetPage: number, append: boolean, qOverride?: string) => {
+    async (
+      targetPage: number,
+      append: boolean,
+      qOverride?: string,
+      isRefresh = false
+    ) => {
+      if (append && loadingMoreRef.current) return;
       const q = qOverride !== undefined ? qOverride : activeQuery;
-      if (targetPage === 1 && !append) setLoading(true);
-      else if (append) setLoadingMore(true);
+      if (targetPage === 1 && !append && !isRefresh) setLoading(true);
+      else if (append) {
+        loadingMoreRef.current = true;
+        setLoadingMore(true);
+      }
       setErrorMsg(null);
 
       try {
@@ -176,20 +189,38 @@ export default function BoardScreen() {
             .map((sf) => sf.key);
           setHiddenSubKeys(new Set(defaultHidden));
         }
+
+        let addedUniqueCount: number | undefined;
+        if (!append) {
+          loadedTidsRef.current = new Set(res.threads.map((x) => x.tid));
+          setThreads(res.threads);
+        } else {
+          const seen = loadedTidsRef.current;
+          const fresh = res.threads.filter((x) => !seen.has(x.tid));
+          for (const item of fresh) seen.add(item.tid);
+          addedUniqueCount = fresh.length;
+          if (fresh.length > 0) {
+            setThreads((prev) => [...prev, ...fresh]);
+          }
+        }
         setPage(targetPage);
-        setHasMore(res.threads.length >= Math.min(20, res.perPage));
-        setThreads((prev) => {
-          if (!append) return res.threads;
-          const existing = new Set(prev.map((x) => x.tid));
-          return [...prev, ...res.threads.filter((x) => !existing.has(x.tid))];
-        });
-        if (targetPage === 1 && !append) {
+        setHasMore(
+          computeHasMorePages(
+            res.threads.length,
+            res.perPage,
+            targetPage,
+            res.totalRows,
+            addedUniqueCount
+          )
+        );
+        if (targetPage === 1 && !append && !isRefresh) {
           listRef.current?.scrollToOffset({ offset: 0, animated: false });
         }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : '加载版面失败');
       } finally {
         setLoading(false);
+        loadingMoreRef.current = false;
         setLoadingMore(false);
       }
     },
@@ -268,6 +299,32 @@ export default function BoardScreen() {
     () => subForums.filter((sf) => !hiddenSubKeys.has(sf.key)),
     [subForums, hiddenSubKeys]
   );
+
+  // If sub-forum filtering hides most rows on the initial page(s), auto-prefetch so list stays scrollable
+  useEffect(() => {
+    if (
+      hiddenSubKeys.size > 0 &&
+      visibleThreads.length < 10 &&
+      hasMore &&
+      !loading &&
+      !loadingMore &&
+      !refreshing &&
+      !errorMsg &&
+      page < 5
+    ) {
+      loadThreads(page + 1, true);
+    }
+  }, [
+    hiddenSubKeys.size,
+    visibleThreads.length,
+    hasMore,
+    loading,
+    loadingMore,
+    refreshing,
+    errorMsg,
+    page,
+    loadThreads,
+  ]);
 
   const pinned = isBoardPinned(fid, stid || undefined);
 
@@ -557,19 +614,22 @@ export default function BoardScreen() {
             </View>
           </View>
         ) : (
-          <FlatList
+          <GHFlatList
             ref={listRef}
             data={visibleThreads}
             keyExtractor={(item, idx) => `${item.tid}_${idx}`}
             contentContainerStyle={visibleThreads.length === 0 ? styles.emptyList : styles.listContent}
+            overScrollMode="always"
             refreshControl={
-              <RefreshControl
+              <GHRefreshControl
                 refreshing={refreshing}
                 onRefresh={async () => {
                   setRefreshing(true);
-                  await loadThreads(1, false);
+                  await loadThreads(1, false, undefined, true);
                   setRefreshing(false);
                 }}
+                colors={[palette.accent]}
+                progressBackgroundColor={palette.surface}
                 tintColor={palette.accent}
               />
             }
@@ -621,8 +681,26 @@ export default function BoardScreen() {
               loadingMore ? (
                 <View style={styles.footerLoader}>
                   <ActivityIndicator size="small" color={palette.accent} />
-                  <Text style={[styles.hintText, subtleOutline, { color: palette.textSecondary }]}>
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.hintText, subtleOutline, { color: palette.textSecondary }]}>
                     加载下一页…
+                  </Text>
+                </View>
+              ) : hasMore && visibleThreads.length > 0 ? (
+                <Pressable
+                  onPress={() => loadThreads(page + 1, true)}
+                  style={[
+                    styles.loadMoreBtn,
+                    { backgroundColor: palette.card, borderColor: palette.glassBorder },
+                  ]}
+                >
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.loadMoreText, { color: palette.accent }]}>
+                    点击加载第 {page + 1} 页
+                  </Text>
+                </Pressable>
+              ) : visibleThreads.length > 0 ? (
+                <View style={styles.footerLoader}>
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.footerEndText, { color: palette.textMuted }]}>
+                    — 已加载全部可见帖子 —
                   </Text>
                 </View>
               ) : undefined
@@ -881,6 +959,21 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     gap: 8,
+  },
+  loadMoreBtn: {
+    marginHorizontal: 14,
+    marginVertical: 12,
+    paddingVertical: 11,
+    borderRadius: 18,
+    borderWidth: 1,
+    alignItems: 'center',
+  },
+  loadMoreText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  footerEndText: {
+    fontSize: 12,
   },
   sheetBackdrop: {
     flex: 1,

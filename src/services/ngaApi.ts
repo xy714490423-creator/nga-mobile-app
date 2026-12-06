@@ -186,12 +186,14 @@ async function requestNga(
     const headers: Record<string, string> = {
       'User-Agent': options.userAgent || NGA_USER_AGENT,
       Referer: `${NGA_BASE_URL}/`,
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Pragma: 'no-cache',
     };
     if (cookie) {
       headers.Cookie = cookie;
     }
 
-    const fetchInit: RequestInit = { method, headers };
+    const fetchInit: RequestInit = { method, headers, cache: 'no-store' };
     if (method === 'POST') {
       headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
       fetchInit.body = encodeFormBody(options.form || {});
@@ -231,6 +233,61 @@ async function requestNga(
     throw apiErr;
   }
   return parsed;
+}
+
+export function computeHasMorePages(
+  receivedCount: number,
+  perPage: number,
+  currentPage: number,
+  totalRows: number,
+  addedUniqueCount?: number
+): boolean {
+  if (receivedCount <= 0) return false;
+  if (addedUniqueCount !== undefined && addedUniqueCount <= 0) return false;
+  const safePerPage = Math.max(1, perPage || 35);
+  if (totalRows > currentPage * safePerPage) {
+    return true;
+  }
+  return receivedCount >= Math.max(10, Math.floor(safePerPage * 0.5));
+}
+
+const PREVIEW_IMAGE_EXT_RE = /\.(jpe?g|png|gif|webp|bmp)(?:$|\?)/i;
+
+export function extractAppApiThreadThumbnails(
+  payload: Record<string, unknown>
+): Map<number, { urls: string[]; total: number }> {
+  const map = new Map<number, { urls: string[]; total: number }>();
+  const result = (payload.result || payload.data || payload) as Record<string, unknown>;
+  const attachPrefix = String(result.attachPrefix || 'https://img.nga.cn/attachments/');
+  const rawList = Array.isArray(result.data)
+    ? result.data
+    : normalizeObjectList<Record<string, unknown>>(result.data);
+
+  for (const row of rawList) {
+    if (!row || typeof row !== 'object') continue;
+    const tid = Number((row as Record<string, unknown>).tid || 0);
+    if (!Number.isFinite(tid) || tid <= 0) continue;
+    const rawAttachs = normalizeObjectList<Record<string, unknown>>(
+      (row as Record<string, unknown>).attachs
+    );
+    if (rawAttachs.length === 0) continue;
+
+    const seen = new Set<string>();
+    const allUrls: string[] = [];
+    for (const att of rawAttachs) {
+      const rawUrl = String(att?.attachurl || att?.url || '').trim();
+      if (!rawUrl || !PREVIEW_IMAGE_EXT_RE.test(rawUrl)) continue;
+      const resolved = resolveImageUrl(rawUrl, attachPrefix);
+      if (resolved && !seen.has(resolved)) {
+        seen.add(resolved);
+        allUrls.push(resolved);
+      }
+    }
+    if (allUrls.length > 0) {
+      map.set(tid, { urls: allUrls.slice(0, 3), total: allUrls.length });
+    }
+  }
+  return map;
 }
 
 export function parseThreadListPayload(
@@ -1273,13 +1330,53 @@ export const ngaApi = {
       content: params.key?.trim() && params.content ? 1 : undefined,
       __output: 11,
       __inchst: 'UTF8',
+      _t: Date.now(),
     };
-    const payload = await requestNga('/thread.php', {
+
+    const threadReq = requestNga('/thread.php', {
       method: 'GET',
       query,
       session: params.session,
     });
-    return parseThreadListPayload(payload, Number(params.fid || 0));
+
+    // Fetch official app_api subject/list in parallel to enrich threads with preview thumbnails
+    const thumbReq =
+      !params.key?.trim()
+        ? requestNga('/app_api.php', {
+            method: 'POST',
+            query: { __lib: 'subject', __act: 'list' },
+            form: {
+              __lib: 'subject',
+              __act: 'list',
+              fid: params.fid !== undefined && params.fid !== '' ? params.fid : undefined,
+              stid: params.stid !== undefined && params.stid !== '' ? params.stid : undefined,
+              page: params.page || 1,
+              order_by: params.orderBy,
+              recommend: params.recommend ? 1 : undefined,
+            },
+            session: params.session,
+            userAgent: NGA_OFFICIAL_UA,
+          }).catch(() => null)
+        : Promise.resolve(null);
+
+    const [payload, appListPayload] = await Promise.all([threadReq, thumbReq]);
+    const listRes = parseThreadListPayload(payload, Number(params.fid || 0));
+
+    if (appListPayload && typeof appListPayload === 'object') {
+      const thumbMap = extractAppApiThreadThumbnails(appListPayload);
+      if (thumbMap.size > 0) {
+        listRes.threads = listRes.threads.map((item) => {
+          const hit = thumbMap.get(item.tid);
+          if (!hit) return item;
+          return {
+            ...item,
+            previewImages: hit.urls,
+            totalImageCount: hit.total,
+          };
+        });
+      }
+    }
+    return listRes;
   },
 
   async fetchThreadDetail(params: {

@@ -24,7 +24,7 @@ import { ThreadRow } from '@/components/ThreadRow';
 import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
-import { NgaApiError, ngaApi } from '@/services/ngaApi';
+import { computeHasMorePages, NgaApiError, ngaApi } from '@/services/ngaApi';
 import { resolveCyclicSwipeIndex } from '@/services/ngaJson';
 import type { NgaFavorFolder, NgaThreadItem } from '@/types/nga';
 
@@ -126,7 +126,7 @@ export default function FavoritesScreen() {
         }
         const res = await ngaApi.fetchFavoriteThreads(session, folderId, targetPage);
         setPage(targetPage);
-        setHasMore(res.threads.length >= res.perPage);
+        setHasMore(computeHasMorePages(res.threads.length, res.perPage, targetPage, res.totalRows));
         setThreads((prev) => {
           if (!append) return res.threads;
           const existing = new Set(prev.map((x) => x.tid));
@@ -402,6 +402,8 @@ export default function FavoritesScreen() {
                   await loadFavorites(selectedFolder, 1, false);
                   setRefreshing(false);
                 }}
+                colors={[palette.accent]}
+                progressBackgroundColor={palette.surface}
                 tintColor={palette.accent}
               />
             }

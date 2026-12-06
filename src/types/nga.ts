@@ -58,6 +58,8 @@ export interface NgaThreadItem {
     content: string;
     postdate: number;
   };
+  previewImages?: string[];
+  totalImageCount?: number;
 }
 
 export interface NgaThreadListResult {

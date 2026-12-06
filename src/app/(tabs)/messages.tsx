@@ -26,7 +26,7 @@ import { ThreadRow } from '@/components/ThreadRow';
 import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
-import { NgaApiError, ngaApi } from '@/services/ngaApi';
+import { computeHasMorePages, NgaApiError, ngaApi } from '@/services/ngaApi';
 import { formatNgaTime, resolveCyclicSwipeIndex } from '@/services/ngaJson';
 import type { NgaPmThread, NgaReplyNotification, NgaThreadItem } from '@/types/nga';
 
@@ -145,7 +145,7 @@ export default function MessagesScreen() {
         } else if (tab === 'myReplies') {
           const res = await ngaApi.fetchMyReplies(session, targetPage);
           setPage(targetPage);
-          setHasMore(res.threads.length >= res.perPage);
+          setHasMore(computeHasMorePages(res.threads.length, res.perPage, targetPage, res.totalRows));
           setMyThreads((prev) => {
             if (!append) return res.threads;
             const seen = new Set(prev.map((x) => `${x.tid}_${x.replySnippet?.pid || 0}`));
@@ -157,7 +157,7 @@ export default function MessagesScreen() {
         } else {
           const res = await ngaApi.fetchMyThreads(session, targetPage);
           setPage(targetPage);
-          setHasMore(res.threads.length >= res.perPage);
+          setHasMore(computeHasMorePages(res.threads.length, res.perPage, targetPage, res.totalRows));
           setMyThreads((prev) => {
             if (!append) return res.threads;
             const seen = new Set(prev.map((x) => x.tid));
@@ -498,6 +498,8 @@ export default function MessagesScreen() {
                   await loadData('repliesToMe', 1, false);
                   setRefreshing(false);
                 }}
+                colors={[palette.accent]}
+                progressBackgroundColor={palette.surface}
                 tintColor={palette.accent}
               />
             }
@@ -598,6 +600,8 @@ export default function MessagesScreen() {
                   await loadData('pms', 1, false);
                   setRefreshing(false);
                 }}
+                colors={[palette.accent]}
+                progressBackgroundColor={palette.surface}
                 tintColor={palette.accent}
               />
             }
@@ -685,6 +689,8 @@ export default function MessagesScreen() {
                   await loadData(activeTab, 1, false);
                   setRefreshing(false);
                 }}
+                colors={[palette.accent]}
+                progressBackgroundColor={palette.surface}
                 tintColor={palette.accent}
               />
             }

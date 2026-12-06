@@ -12,7 +12,9 @@ import {
 } from '../src/services/bbcodeParser';
 import {
   buildMultipartUploadBody,
+  computeHasMorePages,
   extractApiError,
+  extractAppApiThreadThumbnails,
   parseAppApiThreadDetailPayload,
   parseCheckInStatPayload,
   parseFavoriteBoardsPayload,
@@ -683,4 +685,43 @@ test('resolveCyclicSwipeIndex wraps cleanly at both ends for Messages and Favori
   // Small drag ignored; single-item list ignored
   assert.equal(resolveCyclicSwipeIndex(-20, -0.1, 0, 4), null);
   assert.equal(resolveCyclicSwipeIndex(-80, -0.5, 0, 1), null);
+});
+
+test('extractAppApiThreadThumbnails extracts up to 3 image previews + total count per tid', () => {
+  const map = extractAppApiThreadThumbnails({
+    code: 0,
+    result: {
+      attachPrefix: 'https://img.nga.cn/attachments/',
+      data: [
+        {
+          tid: 48051532,
+          attachs: [
+            { attachurl: 'mon_202612/06/a.jpg' },
+            { attachurl: 'mon_202612/06/b.png' },
+            { attachurl: 'mon_202612/06/c.webp' },
+            { attachurl: 'mon_202612/06/d.jpg' },
+            { attachurl: 'mon_202612/06/readme.zip' },
+          ],
+        },
+        { tid: 48051533, attachs: [] },
+      ],
+    },
+  });
+  const hit = map.get(48051532);
+  assert.ok(hit);
+  assert.equal(hit.urls.length, 3);
+  assert.equal(hit.total, 4);
+  assert.equal(hit.urls[0], 'https://img.nga.cn/attachments/mon_202612/06/a.jpg');
+  assert.equal(map.has(48051533), false);
+});
+
+test('computeHasMorePages keeps pagination alive on boards with <20 rows when totalRows exceeds page', () => {
+  // fid=428 order_by=postdatedesc returned 19 rows on page 1 with totalRows=210040
+  assert.equal(computeHasMorePages(19, 35, 1, 210040), true);
+  // Favorites page returning 34 of 35 due to deleted post
+  assert.equal(computeHasMorePages(34, 35, 1, 34), true);
+  // No new unique items added -> stop
+  assert.equal(computeHasMorePages(10, 35, 2, 210040, 0), false);
+  // Empty page -> stop
+  assert.equal(computeHasMorePages(0, 35, 1, 100), false);
 });
