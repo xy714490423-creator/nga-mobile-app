@@ -14,6 +14,7 @@ import {
   Modal,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   View,
@@ -549,14 +550,23 @@ export default function ThreadDetailScreen() {
               </Pressable>
 
               <Pressable
-                onPress={() =>
+                onPress={() => {
+                  const threadUrl = `https://bbs.nga.cn/read.php?tid=${tid}${page > 1 ? `&page=${page}` : ''}`;
+                  const threadTitle = (detail?.subject || params.subject || `NGA 帖子 #${tid}`).trim();
+                  Share.share({
+                    title: threadTitle,
+                    message: `${threadTitle}\n${threadUrl}`,
+                    url: threadUrl,
+                  }).catch(() => undefined);
+                }}
+                onLongPress={() =>
                   WebBrowser.openBrowserAsync(
                     `https://bbs.nga.cn/read.php?tid=${tid}&page=${page}`
                   ).catch(() => undefined)
                 }
                 hitSlop={8}
               >
-                <Ionicons name="open-outline" size={20} color={palette.text} />
+                <Ionicons name="share-social-outline" size={20} color={palette.text} />
               </Pressable>
             </View>
           ),

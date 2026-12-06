@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import Constants from 'expo-constants';
 import * as WebBrowser from 'expo-web-browser';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -69,6 +69,10 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
   const [verifiedSha, setVerifiedSha] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
+  const onCheckedRef = useRef(onChecked);
+  onCheckedRef.current = onChecked;
+  const wasVisibleRef = useRef(false);
+
   const runCheck = useCallback(
     async (mirrorOverride?: string) => {
       setChecking(true);
@@ -87,18 +91,20 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
           customMirror: savedMirror,
         });
         setCheckResult(res);
-        onChecked?.(res);
+        onCheckedRef.current?.(res);
       } catch (err) {
         setCheckError(err instanceof Error ? err.message : '检查更新失败');
       } finally {
         setChecking(false);
       }
     },
-    [currentVersion, currentVersionCode, onChecked]
+    [currentVersion, currentVersionCode]
   );
 
   useEffect(() => {
-    if (!visible) return;
+    const opening = visible && !wasVisibleRef.current;
+    wasVisibleRef.current = visible;
+    if (!opening) return;
     setDownloadError(null);
     runCheck();
   }, [visible, runCheck]);
@@ -217,7 +223,18 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
         }}
       >
         <Pressable onPress={() => undefined} style={styles.dialogHost}>
-          <GlassSurface variant="floating" borderRadius={24} contentStyle={styles.dialogInner}>
+          <GlassSurface
+            variant="floating"
+            borderRadius={24}
+            contentStyle={[
+              styles.dialogInner,
+              {
+                backgroundColor: palette.isDark
+                  ? 'rgba(26, 23, 32, 0.94)'
+                  : 'rgba(255, 252, 245, 0.95)',
+              },
+            ]}
+          >
             {/* Header */}
             <View style={styles.headerRow}>
               <View style={styles.headerLeft}>

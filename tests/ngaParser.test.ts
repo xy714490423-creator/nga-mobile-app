@@ -894,3 +894,12 @@ test('updater version comparison, manifest parser, and China mirror URL builder 
   assert.equal(clampAppBrightness(0), 0.02);
   assert.equal(clampAppBrightness(1.5), 1.0);
 });
+
+test('parseBbCode decodes NGA double-escaped numeric HTML entities like &amp;#174; and &amp;#8203;', () => {
+  const sample =
+    '《魔兽世界&amp;#174;》正式服。如果&amp;#8203;角色&amp;#8203;的&amp;#8203;等级&#8203;不足&#174;。';
+  const nodes = parseBbCode(sample);
+  const text = nodes.map((n) => (n.type === 'text' ? n.text : '')).join('');
+  assert.equal(text, '《魔兽世界®》正式服。如果角色的等级不足®。');
+  assert.equal(text.includes('&#'), false);
+});

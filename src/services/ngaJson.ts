@@ -128,23 +128,46 @@ export function normalizeObjectList<T>(input: unknown): T[] {
 
 export function unescapeNgaHtml(input: string): string {
   if (!input) return '';
-  return input
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#0*39;/gi, "'")
-    .replace(/&#0*92;/gi, '\\')
-    .replace(/&#0*36;/gi, '$')
-    .replace(/&#(\d+);/g, (_, num) => {
-      const code = Number(num);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
-    })
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
-      const code = parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
-    })
-    .replace(/&amp;/gi, '&');
+  let text = input;
+  // NGA frequently double-encodes non-GBK Unicode entities (e.g. "&amp;#174;" -> "&#174;", "&amp;#8203;")
+  for (let pass = 0; pass < 2; pass++) {
+    const next = text
+      .replace(/&amp;/gi, '&')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&apos;/gi, "'")
+      .replace(/&reg;/gi, '®')
+      .replace(/&copy;/gi, '©')
+      .replace(/&trade;/gi, '™')
+      .replace(/&mdash;/gi, '—')
+      .replace(/&ndash;/gi, '–')
+      .replace(/&hellip;/gi, '…')
+      .replace(/&ldquo;/gi, '“')
+      .replace(/&rdquo;/gi, '”')
+      .replace(/&lsquo;/gi, '‘')
+      .replace(/&rsquo;/gi, '’')
+      .replace(/&#0*39;/gi, "'")
+      .replace(/&#0*92;/gi, '\\')
+      .replace(/&#0*36;/gi, '$')
+      .replace(/&#(\d+);/g, (_, num) => {
+        const code = Number(num);
+        if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return _;
+        // Strip zero-width space / BOM noise commonly pasted from game news portals
+        if (code === 8203 || code === 65279) return '';
+        return String.fromCodePoint(code);
+      })
+      .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+        const code = parseInt(hex, 16);
+        if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return _;
+        if (code === 0x200b || code === 0xfeff) return '';
+        return String.fromCodePoint(code);
+      });
+    if (next === text) break;
+    text = next;
+  }
+  return text;
 }
 
 export function getAnonyName(rawName: string): { displayName: string; isAnonymous: boolean } {

@@ -1,11 +1,11 @@
 {
-  "version": "1.1.6",
-  "versionCode": 16,
-  "tag": "v1.1.6",
-  "apkName": "nga-mobile-app-v1.1.6.apk",
-  "apkSize": 41487366,
-  "sha256": "C5A797DDF64ECD2DFC0FAB09FE7F9471282BB3BFF4CAD871298C0567827C3687",
-  "githubUrl": "https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.1.6/nga-mobile-app-v1.1.6.apk",
-  "publishedAt": "2026-12-06T16:11:41.811Z",
-  "notes": "• 修复需登录板块（如国际新闻）翻页掉登录、刷不出新帖的 Cookie 污染问题\n• 补齐需登录板块外层列表图片预览懒加载与翻页失败重试提示\n• 新增看帖页左下角滑块按钮：支持字体大小调节与 APP 独立硬件亮度控制\n• 新增国内多线路加速在线更新（SHA-256 防篡改校验 + 应用内覆盖安装）\n• 优化桌面 App 图标安全区构图，不再裁切猫耳与 NGA 标识"
+  "version": "1.1.7",
+  "versionCode": 17,
+  "tag": "v1.1.7",
+  "apkName": "nga-mobile-app-v1.1.7.apk",
+  "apkSize": 0,
+  "sha256": "",
+  "githubUrl": "https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.1.7/nga-mobile-app-v1.1.7.apk",
+  "publishedAt": "",
+  "notes": "• 修复「检查应用更新」弹窗打开时反复闪烁问题，并提高弹窗底色可读性\n• 帖子详情页右上角按钮改为原生系统分享（支持微信/QQ/复制链接，长按仍可浏览器打开）\n• 修复 NGA 双重转义实体字符（如 &#174;、&#8203;）在帖子正文里原样暴露的问题"
 }
