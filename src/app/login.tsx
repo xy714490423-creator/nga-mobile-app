@@ -1,9 +1,11 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useRouter } from 'expo-router';
+import * as WebBrowser from 'expo-web-browser';
 import React, { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Dimensions,
   Platform,
   Pressable,
   ScrollView,
@@ -59,6 +61,20 @@ const ANDROID_MOBILE_UA =
 
 const INJECTED_LOGIN_HOOK = `
 (function() {
+  try {
+    var iff = document.getElementById('iff');
+    if (iff) {
+      iff.style.width = '100%';
+      iff.style.minHeight = '520px';
+      iff.style.height = '100%';
+      document.documentElement.style.height = '100%';
+      document.body.style.height = '100%';
+      document.body.style.width = '100%';
+      document.body.style.margin = '0';
+      document.body.style.background = '#ffffff';
+    }
+  } catch (e) {}
+
   if (window.__ngaHookInstalled) return true;
   window.__ngaHookInstalled = true;
 
@@ -138,6 +154,12 @@ export default function LoginScreen() {
   const { palette, loginWithCredentials } = useApp();
   const webViewRef = useRef<WebViewHandle | null>(null);
 
+  const win = Dimensions.get('window');
+  const [webSize, setWebSize] = useState({
+    width: Math.floor(win.width),
+    height: Math.max(420, Math.floor(win.height - 200)),
+  });
+
   const [mode, setMode] = useState<'webview' | 'cookie'>(
     Platform.OS === 'web' ? 'cookie' : 'webview'
   );
@@ -147,6 +169,7 @@ export default function LoginScreen() {
   const [cidInput, setCidInput] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [webLoading, setWebLoading] = useState(true);
+  const [loadProgress, setLoadProgress] = useState(0);
   const [webError, setWebError] = useState<string | null>(null);
   const handledRef = useRef(false);
 
@@ -194,7 +217,7 @@ export default function LoginScreen() {
           } else {
             Alert.alert(
               '未检测到登录凭证',
-              '请先在网页内完成登录操作；如果网络无法打开登录页，可尝试切换“备用线路”或改用“Cookie / UID+CID 导入”。'
+              '请先在网页内完成登录操作；如果页面一直打不开，可切换“备用线路”或改用“Cookie / UID+CID 导入”。'
             );
           }
         }
@@ -308,6 +331,7 @@ export default function LoginScreen() {
                     onPress={() => {
                       setWebError(null);
                       setWebLoading(true);
+                      setLoadProgress(0);
                       setEndpointKey(ep.key);
                     }}
                     style={[
@@ -336,9 +360,13 @@ export default function LoginScreen() {
               onPress={() => {
                 setWebError(null);
                 setWebLoading(true);
+                setLoadProgress(0);
                 webViewRef.current?.reload();
               }}
-              style={[styles.iconActionBtn, { borderColor: palette.border, backgroundColor: palette.card }]}
+              style={[
+                styles.iconActionBtn,
+                { borderColor: palette.border, backgroundColor: palette.card },
+              ]}
               hitSlop={6}
             >
               <Ionicons name="refresh" size={16} color={palette.text} />
@@ -365,85 +393,118 @@ export default function LoginScreen() {
           </View>
 
           {webLoading ? (
-            <View style={styles.webLoader}>
+            <View style={[styles.webLoader, { backgroundColor: palette.surface }]}>
               <ActivityIndicator size="small" color={palette.accent} />
               <Text style={{ color: palette.textMuted, fontSize: 12 }}>
-                正在打开 NGA 通行证…
+                正在打开 NGA 通行证 ({Math.round(loadProgress * 100)}%)…
               </Text>
             </View>
           ) : null}
 
-          {webError ? (
-            <View style={styles.webErrorBox}>
-              <Ionicons name="cloud-offline-outline" size={36} color={palette.danger} />
-              <Text style={[styles.webErrorTitle, { color: palette.text }]}>
-                登录页加载失败
-              </Text>
-              <Text style={[styles.webErrorDesc, { color: palette.textSecondary }]}>
-                {webError}
-              </Text>
-              <View style={styles.webErrorActions}>
+          <View
+            style={styles.webStage}
+            onLayout={(e) => {
+              const { width, height } = e.nativeEvent.layout;
+              if (width > 0 && height > 0) {
+                setWebSize({ width: Math.floor(width), height: Math.floor(height) });
+              }
+            }}
+          >
+            {webError ? (
+              <View style={styles.webErrorBox}>
+                <Ionicons name="cloud-offline-outline" size={36} color={palette.danger} />
+                <Text style={[styles.webErrorTitle, { color: palette.text }]}>
+                  登录页加载失败
+                </Text>
+                <Text style={[styles.webErrorDesc, { color: palette.textSecondary }]}>
+                  {webError}
+                </Text>
+                <View style={styles.webErrorActions}>
+                  <Pressable
+                    onPress={() => {
+                      setWebError(null);
+                      setWebLoading(true);
+                      webViewRef.current?.reload();
+                    }}
+                    style={[styles.retryBtn, { backgroundColor: palette.accent }]}
+                  >
+                    <Text style={{ color: palette.accentText, fontWeight: '700', fontSize: 13 }}>
+                      刷新重试
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => {
+                      setWebError(null);
+                      setWebLoading(true);
+                      setEndpointKey('mirror');
+                    }}
+                    style={[styles.retryBtn, { backgroundColor: palette.surfaceAlt }]}
+                  >
+                    <Text style={{ color: palette.text, fontWeight: '600', fontSize: 13 }}>
+                      切换 ngabbs 线路
+                    </Text>
+                  </Pressable>
+                </View>
                 <Pressable
-                  onPress={() => {
-                    setWebError(null);
-                    setWebLoading(true);
-                    webViewRef.current?.reload();
-                  }}
-                  style={[styles.retryBtn, { backgroundColor: palette.accent }]}
+                  onPress={() => setMode('cookie')}
+                  style={[styles.retryBtn, { backgroundColor: palette.card, borderWidth: 1, borderColor: palette.border }]}
                 >
-                  <Text style={{ color: palette.accentText, fontWeight: '700', fontSize: 13 }}>
-                    刷新重试
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => {
-                    setWebError(null);
-                    setWebLoading(true);
-                    setEndpointKey('mirror');
-                  }}
-                  style={[styles.retryBtn, { backgroundColor: palette.surfaceAlt }]}
-                >
-                  <Text style={{ color: palette.text, fontWeight: '600', fontSize: 13 }}>
-                    切换 ngabbs 备用线路
+                  <Text style={{ color: palette.link, fontWeight: '600', fontSize: 13 }}>
+                    改用 Cookie / UID+CID 导入
                   </Text>
                 </Pressable>
               </View>
-            </View>
-          ) : (
-            <NativeWebView
-              key={endpointKey}
-              ref={webViewRef}
-              source={{ uri: currentUrl }}
-              userAgent={ANDROID_MOBILE_UA}
-              javaScriptEnabled
-              domStorageEnabled
-              thirdPartyCookiesEnabled
-              mixedContentMode="always"
-              originWhitelist={['*']}
-              setSupportMultipleWindows={false}
-              injectedJavaScript={INJECTED_LOGIN_HOOK}
-              onMessage={handleWebViewMessage}
-              onLoadStart={() => {
-                setWebLoading(true);
-                setWebError(null);
-              }}
-              onLoadEnd={() => {
-                setWebLoading(false);
-                webViewRef.current?.injectJavaScript(INJECTED_LOGIN_HOOK);
-              }}
-              onError={(e) => {
-                setWebLoading(false);
-                setWebError(e.nativeEvent.description || '网络连接失败，请检查网络或切换备用线路');
-              }}
-              onHttpError={(e) => {
-                if (e.nativeEvent.statusCode >= 400) {
+            ) : (
+              <NativeWebView
+                key={endpointKey}
+                ref={webViewRef}
+                source={{ uri: currentUrl }}
+                userAgent={ANDROID_MOBILE_UA}
+                javaScriptEnabled
+                domStorageEnabled
+                thirdPartyCookiesEnabled
+                mixedContentMode="always"
+                originWhitelist={['*']}
+                setSupportMultipleWindows={false}
+                injectedJavaScript={INJECTED_LOGIN_HOOK}
+                onMessage={handleWebViewMessage}
+                onLoadProgress={(e) => setLoadProgress(e.nativeEvent.progress)}
+                onLoadStart={() => {
+                  setWebLoading(true);
+                  setWebError(null);
+                }}
+                onLoadEnd={() => {
                   setWebLoading(false);
-                  setWebError(`服务器返回 HTTP ${e.nativeEvent.statusCode}，请切换备用线路或重试`);
-                }
-              }}
-              style={styles.webView}
-            />
-          )}
+                  setLoadProgress(1);
+                  webViewRef.current?.injectJavaScript(INJECTED_LOGIN_HOOK);
+                }}
+                onError={(e) => {
+                  setWebLoading(false);
+                  setWebError(
+                    e.nativeEvent.description || '网络连接失败，请检查网络或切换备用线路'
+                  );
+                }}
+                onHttpError={(e) => {
+                  if (e.nativeEvent.statusCode >= 400) {
+                    setWebLoading(false);
+                    setWebError(
+                      `服务器返回 HTTP ${e.nativeEvent.statusCode}，请切换备用线路或重试`
+                    );
+                  }
+                }}
+                containerStyle={{
+                  width: webSize.width,
+                  height: webSize.height,
+                  backgroundColor: '#ffffff',
+                }}
+                style={{
+                  width: webSize.width,
+                  height: webSize.height,
+                  backgroundColor: '#ffffff',
+                }}
+              />
+            )}
+          </View>
         </View>
       ) : (
         <ScrollView contentContainerStyle={styles.cookieContainer}>
@@ -454,11 +515,27 @@ export default function LoginScreen() {
             ]}
           >
             <Text style={[styles.cardTitle, { color: palette.text }]}>
-              方式一：粘贴完整 Cookie
+              方式一：粘贴完整 Cookie（100% 稳定可用）
             </Text>
             <Text style={[styles.cardDesc, { color: palette.textSecondary }]}>
-              在电脑或手机浏览器登录 bbs.nga.cn 后，复制包含 ngaPassportUid 与 ngaPassportCid 的 Cookie 字符串粘贴到此处。
+              如果在系统浏览器（手机 Via/Chrome/电脑浏览器）登录 NGA，可复制包含 ngaPassportUid 与 ngaPassportCid 的 Cookie 粘贴到此处。
             </Text>
+            <Pressable
+              onPress={() =>
+                WebBrowser.openBrowserAsync(
+                  'https://bbs.nga.cn/nuke.php?__lib=login&__act=account&login'
+                ).catch(() => undefined)
+              }
+              style={[
+                styles.browserOpenBtn,
+                { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
+              ]}
+            >
+              <Ionicons name="open-outline" size={16} color={palette.link} />
+              <Text style={{ color: palette.link, fontSize: 13, fontWeight: '600' }}>
+                在系统浏览器打开 NGA 登录页
+              </Text>
+            </Pressable>
             <TextInput
               value={cookieInput}
               onChangeText={setCookieInput}
@@ -603,6 +680,11 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingVertical: 8,
   },
+  webStage: {
+    flex: 1,
+    width: '100%',
+    backgroundColor: '#ffffff',
+  },
   webErrorBox: {
     flex: 1,
     alignItems: 'center',
@@ -629,10 +711,6 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
     borderRadius: 10,
   },
-  webView: {
-    flex: 1,
-    minHeight: 360,
-  },
   cookieContainer: {
     padding: 14,
     gap: 14,
@@ -650,6 +728,15 @@ const styles = StyleSheet.create({
   cardDesc: {
     fontSize: 12,
     lineHeight: 18,
+  },
+  browserOpenBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 9,
+    borderRadius: 8,
+    borderWidth: 1,
   },
   textarea: {
     borderWidth: 1,

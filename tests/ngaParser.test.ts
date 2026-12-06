@@ -160,7 +160,8 @@ test('parseThreadListPayload & parseThreadDetailPayload parse NGA __T, __P, __R,
       __F: { fid: 7, name: '议事厅' },
       __T: { tid: 100, fid: 7, subject: '测试帖', author: '楼主A', authorid: 1, replies: 1 },
       __U: {
-        '1': { uid: 1, username: '楼主A', avatar: 'http://img.nga.cn/a.jpg|.a', honor: '先锋' },
+        '1': { uid: 1, username: 'UID:1', avatar: 'http://img.nga.cn/a.jpg|.a', honor: '先锋' },
+        '2': { uid: 2, username: 'UID:2' },
         '-12': { uid: -12, username: '#anony_8905635a3dc3a79511fc6217423df746' },
       },
       __R: {
@@ -170,11 +171,20 @@ test('parseThreadListPayload & parseThreadDetailPayload parse NGA __T, __P, __R,
           fid: 7,
           lou: 0,
           authorid: 1,
-          content: '主楼正文',
+          content: '主楼正文 [uid=2]热心坛友[/uid]',
           postdate: '2026-12-06 08:00',
           recommend: 5,
           attachs: { '0': { attachurl: 'mon_202612/06/demo.png', name: 'demo.png', type: 'img', size: 10 } },
           comment: [{ pid: 222, tid: 100, authorid: -12, content: '贴条!', postdate: '2026-12-06 08:05' }],
+        },
+        '1': {
+          pid: 101,
+          tid: 100,
+          fid: 7,
+          lou: 1,
+          authorid: 2,
+          content: '回复内容',
+          postdate: '2026-12-06 08:02',
         },
       },
       __PAGE: 1,
@@ -183,7 +193,9 @@ test('parseThreadListPayload & parseThreadDetailPayload parse NGA __T, __P, __R,
     },
   });
 
-  assert.equal(detailRes.posts.length, 1);
+  assert.equal(detailRes.posts.length, 2);
+  assert.equal(detailRes.posts[0].author, '楼主A');
+  assert.equal(detailRes.posts[1].author, '热心坛友');
   assert.equal(detailRes.posts[0].avatar, 'https://img.nga.cn/a.jpg');
   assert.equal(detailRes.posts[0].attachs[0].url, 'https://img.nga.cn/attachments/mon_202612/06/demo.png');
   assert.equal(detailRes.posts[0].comments[0].author, '壬柯顾己蓝应 (匿名)');

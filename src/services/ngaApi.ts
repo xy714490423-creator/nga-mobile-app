@@ -248,13 +248,33 @@ export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaT
   const usersMap = (data.__U || {}) as Record<string, Record<string, unknown>>;
   const rawPosts = normalizeObjectList<Record<string, unknown>>(data.__R);
 
+  const inferredNames = new Map<number, string>();
+  if (tObj.authorid && tObj.author && !/^UID:?\d+$/.test(String(tObj.author))) {
+    inferredNames.set(Number(tObj.authorid), String(tObj.author));
+  }
+  for (const r of rawPosts) {
+    const contentStr = String(r.content || '');
+    for (const m of contentStr.matchAll(/\[uid=(-?\d+)\]([^\[]+?)\[\/uid\]/gi)) {
+      const uid = Number(m[1]);
+      const name = unescapeNgaHtml(m[2]).trim();
+      if (uid && name && !/^UID:?\d+$/.test(name) && !inferredNames.has(uid)) {
+        inferredNames.set(uid, name);
+      }
+    }
+  }
+
   const resolveUser = (uidNum: number, fallbackName?: string) => {
     const u = usersMap[String(uidNum)];
+    const uName = u && typeof u.username === 'string' ? u.username : '';
+    const isRealUName = Boolean(uName && !/^UID:?\d+$/.test(uName));
+    const isRealFallback = Boolean(fallbackName && !/^UID:?\d+$/.test(fallbackName));
     const rawName =
-      (u && typeof u.username === 'string' && !/^UID:?\d+$/.test(u.username) ? u.username : '') ||
-      fallbackName ||
-      (u && typeof u.username === 'string' ? u.username : '') ||
+      (isRealUName ? uName : '') ||
+      (isRealFallback ? fallbackName : '') ||
+      inferredNames.get(uidNum) ||
       (uidNum === Number(tObj.authorid) ? String(tObj.author || '') : '') ||
+      uName ||
+      fallbackName ||
       `UID:${uidNum}`;
 
     const { displayName, isAnonymous } = getAnonyName(rawName);
