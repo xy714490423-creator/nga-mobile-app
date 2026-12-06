@@ -45,3 +45,6 @@ example
 # local checks
 .test-dist/
 .bundle-check/
+
+*.apk
+*.aab
