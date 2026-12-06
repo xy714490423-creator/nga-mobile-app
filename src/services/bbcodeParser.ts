@@ -152,6 +152,46 @@ export function parseNgaInternalLink(rawHref: string): NgaInternalLink | null {
   return null;
 }
 
+function convertHtmlListsToBbCode(input: string): string {
+  if (!/<\/?(?:ul|ol|li)\b/i.test(input)) return input;
+  let depth = 0;
+  let out = '';
+  const tagRe = /<(\/?)(ul|ol|li)\b[^>]*>/gi;
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = tagRe.exec(input)) !== null) {
+    out += input.slice(lastIdx, m.index);
+    lastIdx = tagRe.lastIndex;
+    const isClose = m[1] === '/';
+    const tag = m[2].toLowerCase();
+
+    if (tag === 'ul' || tag === 'ol') {
+      if (!isClose) {
+        if (depth === 0) out += '\n[list]';
+        depth += 1;
+      } else if (depth > 0) {
+        depth -= 1;
+        if (depth === 0) out += '[/list]\n';
+      }
+    } else if (tag === 'li') {
+      if (!isClose) {
+        if (depth === 0) {
+          out += '\n• ';
+        } else {
+          out += '[*]';
+        }
+      }
+    }
+  }
+
+  out += input.slice(lastIdx);
+  if (depth > 0) {
+    out += '[/list]\n';
+  }
+  return out;
+}
+
 function normalizeNgaHtmlToBbCode(input: string): string {
   // Protect [code]...[/code] blocks so literal HTML pasted inside code stays untouched
   const codeBlocks: string[] = [];
@@ -160,6 +200,8 @@ function normalizeNgaHtmlToBbCode(input: string): string {
     codeBlocks.push(match);
     return `__NGA_CODE_SLOT_${idx}__`;
   });
+
+  text = convertHtmlListsToBbCode(text);
 
   text = text
     .replace(/\r\n/g, '\n')
@@ -187,7 +229,11 @@ function normalizeNgaHtmlToBbCode(input: string): string {
       const trimmed = inner.trim();
       return trimmed ? `\n[heading]${trimmed}[/heading]\n` : '';
     })
-    // Convert basic inline formatting & links
+    // Convert basic inline formatting, quotes, code blocks & links
+    .replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, '\n[quote]$1[/quote]\n')
+    .replace(/<center\b[^>]*>([\s\S]*?)<\/center>/gi, '\n[align=center]$1[/align]\n')
+    .replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, '\n[code]$1[/code]\n')
+    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, '[code]$1[/code]')
     .replace(/<(?:b|strong)\b[^>]*>([\s\S]*?)<\/(?:b|strong)>/gi, '[b]$1[/b]')
     .replace(/<(?:i|em)\b[^>]*>([\s\S]*?)<\/(?:i|em)>/gi, '[i]$1[/i]')
     .replace(/<u\b[^>]*>([\s\S]*?)<\/u>/gi, '[u]$1[/u]')
@@ -226,9 +272,9 @@ function normalizeNgaHtmlToBbCode(input: string): string {
     if (!changed) break;
   }
 
-  // Strip stray block wrapper tags emitted by app_api.php (<div ...>, <p ...>)
+  // Strip stray block/inline wrapper tags emitted by app_api.php
   text = text
-    .replace(/<\/?(?:div|p|span)\b[^>]*>/gi, '')
+    .replace(/<\/?(?:div|p|span|sub|sup|dl|dt|dd)\b[^>]*>/gi, '')
     .replace(/\[h\]([\s\S]*?)\[\/h\]/gi, (_, inner: string) => {
       const trimmed = inner.trim();
       return trimmed ? `[heading]${trimmed}[/heading]` : '';

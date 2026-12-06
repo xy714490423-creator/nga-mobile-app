@@ -775,3 +775,26 @@ test('parseNgaInternalLink intercepts NGA board/sub-forum links and getCardShado
   assert.equal(getCardShadow(buildNgaPalette(false, 0.72), 'sm').elevation, 0);
   assert.equal(getCardShadow(buildNgaPalette(false, 1.0), 'sm').elevation, 1);
 });
+
+test('parseBbCode converts flat and nested HTML ul/ol/li lists into clean BBCode list nodes without leaking tags', () => {
+  const nestedHtml =
+    '[b][color=blue]特效中英文对照[/color][/b]<ul><li>[b]概率套装重合[/b]<ul><li>[color=deeppink]趁势收割[/color](Reaping)：对生命值低于35%的目标造成伤害</li><li>[color=deeppink]坚毅不屈[/color](Grit)：生命值低于35%时减少所受伤害。</li></ul></li><li>[b]必定套装重合[/b]<ul><li>[color=deeppink]强效爆击[/color](Critical Overpower)：额外50%。</li></ul></li></ul>';
+  const nodes = parseBbCode(nestedHtml);
+  const serialized = JSON.stringify(nodes);
+  assert.equal(serialized.includes('<ul'), false);
+  assert.equal(serialized.includes('</ul'), false);
+  assert.equal(serialized.includes('<li'), false);
+  assert.equal(serialized.includes('</li'), false);
+
+  const listNode = nodes.find((n) => n.type === 'list');
+  assert.ok(listNode && listNode.type === 'list');
+  assert.equal(listNode.items.length, 5);
+  assert.equal(listNode.items[0][0]?.type, 'bold');
+  assert.equal(listNode.items[1][0]?.type, 'color');
+
+  // Ordered lists and blockquotes also convert cleanly
+  const extraHtml = '<ol><li>第一项</li><li>第二项</li></ol><blockquote>引用内容</blockquote>';
+  const extraNodes = parseBbCode(extraHtml);
+  assert.equal(extraNodes.some((n) => n.type === 'list'), true);
+  assert.equal(extraNodes.some((n) => n.type === 'quote'), true);
+});
