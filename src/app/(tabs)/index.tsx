@@ -47,6 +47,8 @@ export default function ForumHomeScreen() {
     moveFavoriteBoard,
     isBoardPinned,
     clearVisitedBoards,
+    checkInStat,
+    performCheckInNow,
   } = useApp();
 
   const [categories, setCategories] = useState<BoardCategory[]>(FALLBACK_CATEGORIES);
@@ -61,8 +63,8 @@ export default function ForumHomeScreen() {
   const [showAllRecent, setShowAllRecent] = useState(false);
   const [addModalVisible, setAddModalVisible] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [checkedInToday, setCheckedInToday] = useState(false);
   const [checkingIn, setCheckingIn] = useState(false);
+  const checkedInToday = Boolean(checkInStat?.checkedInToday);
 
   const loadRemoteData = useCallback(async () => {
     try {
@@ -77,12 +79,6 @@ export default function ForumHomeScreen() {
       } catch {
         // ignore optional sync error
       }
-      ngaApi
-        .fetchCheckInStat(session)
-        .then((stat) => setCheckedInToday(stat.checkedInToday))
-        .catch(() => undefined);
-    } else {
-      setCheckedInToday(false);
     }
   }, [session, refreshFavoriteBoards]);
 
@@ -94,18 +90,19 @@ export default function ForumHomeScreen() {
     if (checkingIn) return;
     setCheckingIn(true);
     try {
-      const res = await ngaApi.performCheckIn(session);
-      setCheckedInToday(true);
-      const detailText = res.stat
-        ? `${res.message}\n累计签到 ${res.stat.sum} 天 · 连续 ${res.stat.continued} 天`
-        : res.message;
-      Alert.alert(res.alreadyCheckedIn ? '今日已签到' : '签到成功', detailText);
+      const res = await performCheckInNow();
+      if (res) {
+        const detailText = res.stat
+          ? `${res.message}\n累计签到 ${res.stat.sum} 天 · 连续 ${res.stat.continued} 天`
+          : res.message;
+        Alert.alert(res.alreadyCheckedIn ? '今日已签到' : '签到成功', detailText);
+      }
     } catch (err) {
       Alert.alert('签到失败', err instanceof Error ? err.message : '请稍后重试');
     } finally {
       setCheckingIn(false);
     }
-  }, [session, checkingIn, router]);
+  }, [session, checkingIn, router, performCheckInNow]);
 
   useEffect(() => {
     loadRemoteData();
@@ -1248,7 +1245,7 @@ const styles = StyleSheet.create({
     borderRightWidth: StyleSheet.hairlineWidth,
   },
   leftRailContent: {
-    paddingBottom: 98,
+    paddingBottom: 20,
   },
   railItem: {
     minHeight: 54,
@@ -1292,7 +1289,7 @@ const styles = StyleSheet.create({
   rightPaneContent: {
     paddingHorizontal: 10,
     paddingTop: 14,
-    paddingBottom: 102,
+    paddingBottom: 20,
     gap: 14,
   },
   paneSection: {
@@ -1584,7 +1581,7 @@ const styles = StyleSheet.create({
   },
   searchScrollContent: {
     padding: 12,
-    paddingBottom: 102,
+    paddingBottom: 20,
     gap: 12,
   },
   directRowWrap: {

@@ -1,5 +1,5 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { useColorScheme } from 'react-native';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { AppState, useColorScheme } from 'react-native';
 
 import {
   boardMatches,
@@ -7,10 +7,17 @@ import {
   getBoardKey,
   type BoardEntry,
 } from '../constants/boards';
-import { getNgaPalette, type NgaPalette } from '../constants/ngaTheme';
-import { ngaApi } from '../services/ngaApi';
+import {
+  clampCardOpacity,
+  DEFAULT_BACKGROUND_PREF,
+  DEFAULT_CARD_OPACITY,
+  getNgaPalette,
+  type BackgroundPreference,
+  type NgaPalette,
+} from '../constants/ngaTheme';
+import { ngaApi, type NgaCheckInStat } from '../services/ngaApi';
 import { ngaStorage } from '../services/storage';
-import { applyBoardOrder } from '../services/storageCore';
+import { applyBoardOrder, getBjtDayKey } from '../services/storageCore';
 import type {
   NgaHistoryItem,
   NgaSession,
@@ -35,11 +42,24 @@ interface AppContextValue {
   visitedBoards: BoardEntry[];
   isAccountBoardsSynced: boolean;
   themePref: ThemePreference;
+  backgroundPref: BackgroundPreference;
+  cardOpacity: number;
   isDark: boolean;
   palette: NgaPalette;
   notiReadTs: number;
+  autoCheckIn: boolean;
+  checkInStat: NgaCheckInStat | null;
   postMutationSignal: PostMutationSignal | null;
   notifyPostCreated: (signal: Omit<PostMutationSignal, 'ts'>) => void;
+  setBackgroundPref: (pref: BackgroundPreference) => Promise<void>;
+  setCardOpacity: (opacity: number) => Promise<void>;
+  setAutoCheckIn: (enabled: boolean) => Promise<void>;
+  refreshCheckInStat: () => Promise<NgaCheckInStat | null>;
+  performCheckInNow: () => Promise<{
+    message: string;
+    alreadyCheckedIn: boolean;
+    stat: NgaCheckInStat | null;
+  } | null>;
   loginWithCredentials: (uid: string, cid: string, extraCookie?: string) => Promise<NgaUserProfile | null>;
   refreshProfile: () => Promise<void>;
   refreshFavoriteBoards: () => Promise<void>;
@@ -70,17 +90,62 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [boardOrder, setBoardOrder] = useState<string[]>([]);
   const [visitedBoards, setVisitedBoards] = useState<BoardEntry[]>([]);
   const [themePref, setThemePrefState] = useState<ThemePreference>('auto');
+  const [backgroundPref, setBackgroundPrefState] = useState<BackgroundPreference>(
+    DEFAULT_BACKGROUND_PREF
+  );
+  const [cardOpacity, setCardOpacityState] = useState<number>(DEFAULT_CARD_OPACITY);
   const [notiReadTs, setNotiReadTs] = useState<number>(0);
+  const [autoCheckIn, setAutoCheckInState] = useState<boolean>(true);
+  const [checkInStat, setCheckInStat] = useState<NgaCheckInStat | null>(null);
   const [postMutationSignal, setPostMutationSignal] = useState<PostMutationSignal | null>(null);
+  const lastAutoCheckInKeyRef = useRef<string>('');
+  const autoCheckInRunningRef = useRef<boolean>(false);
 
   const notifyPostCreated = useCallback((signal: Omit<PostMutationSignal, 'ts'>) => {
     setPostMutationSignal({ ...signal, ts: Date.now() });
   }, []);
 
+  const runAutoCheckInIfNeeded = useCallback(
+    async (activeSession: NgaSession | null, enabled: boolean) => {
+      if (!activeSession?.uid || !enabled || autoCheckInRunningRef.current) return;
+      const todayKey = `${activeSession.uid}:${getBjtDayKey()}`;
+      if (lastAutoCheckInKeyRef.current === todayKey) return;
+
+      autoCheckInRunningRef.current = true;
+      try {
+        const stat = await ngaApi.fetchCheckInStat(activeSession);
+        setCheckInStat(stat);
+        if (stat.checkedInToday) {
+          lastAutoCheckInKeyRef.current = todayKey;
+          await ngaStorage.saveLastAutoCheckIn(todayKey);
+          return;
+        }
+        const res = await ngaApi.performCheckIn(activeSession);
+        if (res.stat) {
+          setCheckInStat(res.stat);
+        } else {
+          setCheckInStat({
+            ...stat,
+            checkedInToday: true,
+            sum: res.alreadyCheckedIn ? stat.sum : stat.sum + 1,
+            continued: res.alreadyCheckedIn ? stat.continued : stat.continued + 1,
+          });
+        }
+        lastAutoCheckInKeyRef.current = todayKey;
+        await ngaStorage.saveLastAutoCheckIn(todayKey);
+      } catch {
+        // Silent failure on background auto check-in; user can still manually tap
+      } finally {
+        autoCheckInRunningRef.current = false;
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     let active = true;
     (async () => {
-      const [s, h, b, vb, bo, t, n] = await Promise.all([
+      const [s, h, b, vb, bo, t, n, ac, lastAc, bgPref, opacityVal] = await Promise.all([
         ngaStorage.loadSession(),
         ngaStorage.loadHistory(),
         ngaStorage.loadPinnedBoards(),
@@ -88,6 +153,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ngaStorage.loadBoardOrder(),
         ngaStorage.loadThemePref(),
         ngaStorage.loadNotiReadTs(),
+        ngaStorage.loadAutoCheckIn(),
+        ngaStorage.loadLastAutoCheckIn(),
+        ngaStorage.loadBackgroundPref(),
+        ngaStorage.loadCardOpacity(),
       ]);
       if (!active) return;
       setSession(s);
@@ -97,6 +166,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setBoardOrder(bo);
       setThemePrefState(t);
       setNotiReadTs(n);
+      setAutoCheckInState(ac);
+      lastAutoCheckInKeyRef.current = lastAc;
+      setBackgroundPrefState(bgPref);
+      setCardOpacityState(opacityVal);
       setIsHydrated(true);
 
       if (s?.uid) {
@@ -109,6 +182,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (active && favBoards) setAccountBoards(favBoards);
         } catch {
           // ignore transient network errors on cold start
+        }
+        if (active) {
+          if (ac) {
+            runAutoCheckInIfNeeded(s, true).catch(() => undefined);
+          } else {
+            ngaApi.fetchCheckInStat(s).then((st) => active && setCheckInStat(st)).catch(() => undefined);
+          }
         }
       }
     })();
@@ -170,17 +250,86 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setProfile(fetchedProfile);
       if (favBoards) setAccountBoards(favBoards);
       await ngaStorage.saveSession(finalSession);
+      if (autoCheckIn) {
+        runAutoCheckInIfNeeded(finalSession, true).catch(() => undefined);
+      }
       return fetchedProfile;
     },
-    []
+    [autoCheckIn, runAutoCheckInIfNeeded]
   );
 
   const logout = useCallback(async () => {
     setSession(null);
     setProfile(null);
     setAccountBoards(null);
+    setCheckInStat(null);
     await ngaStorage.saveSession(null);
   }, []);
+
+  const setAutoCheckIn = useCallback(
+    async (enabled: boolean) => {
+      setAutoCheckInState(enabled);
+      await ngaStorage.saveAutoCheckIn(enabled);
+      if (enabled && session) {
+        runAutoCheckInIfNeeded(session, true).catch(() => undefined);
+      }
+    },
+    [session, runAutoCheckInIfNeeded]
+  );
+
+  const refreshCheckInStat = useCallback(async (): Promise<NgaCheckInStat | null> => {
+    if (!session) {
+      setCheckInStat(null);
+      return null;
+    }
+    const stat = await ngaApi.fetchCheckInStat(session);
+    setCheckInStat(stat);
+    if (stat.checkedInToday) {
+      const todayKey = `${session.uid}:${getBjtDayKey()}`;
+      lastAutoCheckInKeyRef.current = todayKey;
+      await ngaStorage.saveLastAutoCheckIn(todayKey);
+    }
+    return stat;
+  }, [session]);
+
+  const performCheckInNow = useCallback(async () => {
+    if (!session) return null;
+    const res = await ngaApi.performCheckIn(session);
+    if (res.stat) {
+      setCheckInStat(res.stat);
+    } else {
+      setCheckInStat((prev) =>
+        prev
+          ? {
+              ...prev,
+              checkedInToday: true,
+              sum: res.alreadyCheckedIn ? prev.sum : prev.sum + 1,
+              continued: res.alreadyCheckedIn ? prev.continued : prev.continued + 1,
+            }
+          : {
+              continued: 1,
+              sum: 1,
+              lastTime: Math.floor(Date.now() / 1000),
+              checkedInToday: true,
+            }
+      );
+    }
+    const todayKey = `${session.uid}:${getBjtDayKey()}`;
+    lastAutoCheckInKeyRef.current = todayKey;
+    await ngaStorage.saveLastAutoCheckIn(todayKey);
+    return res;
+  }, [session]);
+
+  // Also check on returning to foreground (handles crossing Beijing midnight while app stays open)
+  useEffect(() => {
+    if (!isHydrated || !session || !autoCheckIn) return;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        runAutoCheckInIfNeeded(session, autoCheckIn).catch(() => undefined);
+      }
+    });
+    return () => sub.remove();
+  }, [isHydrated, session, autoCheckIn, runAutoCheckInIfNeeded]);
 
   const recordHistory = useCallback(async (item: NgaHistoryItem) => {
     const next = await ngaStorage.upsertHistory(item);
@@ -318,6 +467,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await ngaStorage.saveThemePref(pref);
   }, []);
 
+  const setBackgroundPref = useCallback(async (pref: BackgroundPreference) => {
+    setBackgroundPrefState(pref);
+    await ngaStorage.saveBackgroundPref(pref);
+  }, []);
+
+  const setCardOpacity = useCallback(async (opacity: number) => {
+    const safe = clampCardOpacity(opacity);
+    setCardOpacityState(safe);
+    await ngaStorage.saveCardOpacity(safe);
+  }, []);
+
   const markNotificationsRead = useCallback(async (ts?: number) => {
     const val = ts ?? Math.floor(Date.now() / 1000);
     setNotiReadTs(val);
@@ -325,7 +485,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const isDark = themePref === 'dark' || (themePref === 'auto' && systemScheme === 'dark');
-  const palette = useMemo(() => getNgaPalette(isDark), [isDark]);
+  const palette = useMemo(() => getNgaPalette(isDark, cardOpacity), [isDark, cardOpacity]);
 
   const value = useMemo<AppContextValue>(
     () => ({
@@ -338,11 +498,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       visitedBoards,
       isAccountBoardsSynced,
       themePref,
+      backgroundPref,
+      cardOpacity,
       isDark,
       palette,
       notiReadTs,
+      autoCheckIn,
+      checkInStat,
       postMutationSignal,
       notifyPostCreated,
+      setBackgroundPref,
+      setCardOpacity,
+      setAutoCheckIn,
+      refreshCheckInStat,
+      performCheckInNow,
       loginWithCredentials,
       refreshProfile,
       refreshFavoriteBoards,
@@ -368,11 +537,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       visitedBoards,
       isAccountBoardsSynced,
       themePref,
+      backgroundPref,
+      cardOpacity,
       isDark,
       palette,
       notiReadTs,
+      autoCheckIn,
+      checkInStat,
       postMutationSignal,
       notifyPostCreated,
+      setBackgroundPref,
+      setCardOpacity,
+      setAutoCheckIn,
+      refreshCheckInStat,
+      performCheckInNow,
       loginWithCredentials,
       refreshProfile,
       refreshFavoriteBoards,

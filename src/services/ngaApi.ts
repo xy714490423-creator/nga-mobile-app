@@ -1,3 +1,5 @@
+import { Buffer } from 'buffer';
+
 import { FALLBACK_CATEGORIES, getBoardKey, type BoardCategory, type BoardEntry } from '../constants/boards';
 import type {
   NgaFavorFolder,
@@ -644,6 +646,42 @@ function normalizeAttachType(rawType: unknown, attachurl: string): string {
     return 'img';
   }
   return t || 'img';
+}
+
+export function buildMultipartUploadBody(
+  fields: Record<string, string>,
+  file: {
+    fieldName: string;
+    fileName: string;
+    mimeType: string;
+    bytes: Uint8Array;
+  },
+  boundary = `----NgaBoundary${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`
+): { body: Uint8Array; contentType: string; boundary: string } {
+  const chunks: Buffer[] = [];
+  for (const [k, v] of Object.entries(fields)) {
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`,
+        'utf8'
+      )
+    );
+  }
+  const safeFileName = file.fileName.replace(/["\r\n\\]/g, '_');
+  chunks.push(
+    Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${file.fieldName}"; filename="${safeFileName}"\r\nContent-Type: ${file.mimeType || 'image/jpeg'}\r\n\r\n`,
+      'utf8'
+    )
+  );
+  chunks.push(Buffer.from(file.bytes));
+  chunks.push(Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'));
+  const combined = Buffer.concat(chunks);
+  return {
+    body: new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    boundary,
+  };
 }
 
 export function parseUploadAttachmentResponse(rawText: string): NgaUploadedAttachment {
@@ -1517,38 +1555,58 @@ export const ngaApi = {
     fileUri: string;
     fileName: string;
     mimeType?: string;
+    base64Data?: string | null;
     autoSize?: boolean;
   }): Promise<NgaUploadedAttachment> {
     const cookie = buildCookieHeader(params.session, cachedGuestJs);
-    const formData = new FormData();
-    formData.append('v2', '1');
-    formData.append('func', 'upload');
-    formData.append('fid', params.fid || '0');
-    formData.append('auth', params.auth);
-    formData.append('origin_domain', 'bbs.nga.cn');
-    formData.append('lite', 'js');
-    formData.append('__output', '8');
-    formData.append('attachment_file1_url_utf8_name', encodeURIComponent(params.fileName));
-    formData.append('attachment_file1_dscp', '');
-    formData.append('attachment_file1_img', '1');
-    formData.append('attachment_file1_auto_size', params.autoSize === false ? '' : '1');
-    formData.append('attachment_file1_watermark', '');
-    formData.append('attachment_file1', {
-      uri: params.fileUri,
-      name: params.fileName,
-      type: params.mimeType || 'image/jpeg',
-    } as unknown as Blob);
+    let fileBytes: Uint8Array;
+    if (params.base64Data) {
+      const buf = Buffer.from(params.base64Data, 'base64');
+      fileBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    } else {
+      const localResp = await fetch(params.fileUri);
+      const ab = await localResp.arrayBuffer();
+      fileBytes = new Uint8Array(ab);
+    }
+
+    if (fileBytes.byteLength === 0) {
+      throw new NgaApiError('未能读取到图片数据，请重新选择图片');
+    }
+
+    const multipart = buildMultipartUploadBody(
+      {
+        v2: '1',
+        func: 'upload',
+        fid: params.fid || '0',
+        auth: params.auth,
+        origin_domain: 'bbs.nga.cn',
+        lite: 'js',
+        __output: '8',
+        attachment_file1_url_utf8_name: encodeURIComponent(params.fileName),
+        attachment_file1_dscp: '',
+        attachment_file1_img: '1',
+        attachment_file1_auto_size: params.autoSize === false ? '' : '1',
+        attachment_file1_watermark: '',
+      },
+      {
+        fieldName: 'attachment_file1',
+        fileName: params.fileName,
+        mimeType: params.mimeType || 'image/jpeg',
+        bytes: fileBytes,
+      }
+    );
 
     const headers: Record<string, string> = {
       'User-Agent': NGA_USER_AGENT,
       Referer: `${NGA_BASE_URL}/`,
+      'Content-Type': multipart.contentType,
     };
     if (cookie) headers.Cookie = cookie;
 
     const res = await fetch(params.attachUrl, {
       method: 'POST',
       headers,
-      body: formData,
+      body: multipart.body as unknown as BodyInit,
     });
     const buffer = await res.arrayBuffer();
     const rawText = decodeNgaBuffer(buffer, res.headers.get('content-type'));

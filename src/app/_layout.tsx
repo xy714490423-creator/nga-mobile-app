@@ -27,6 +27,7 @@ function RootNavigator() {
       <StatusBar style={isDark ? 'light' : 'dark'} />
       <Stack
         screenOptions={{
+          animation: 'slide_from_right',
           headerStyle: { backgroundColor: palette.surface },
           headerTintColor: palette.text,
           headerTitleStyle: { fontWeight: '800', ...getTextOutlineStyle(palette, 'subtle') },

@@ -86,8 +86,9 @@ export default function ComposeScreen() {
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
         allowsMultipleSelection: true,
-        selectionLimit: 5,
-        quality: 0.88,
+        selectionLimit: Math.max(1, 10 - uploadedAttachments.length),
+        quality: 0.85,
+        base64: true,
       });
 
       if (result.canceled || !result.assets || result.assets.length === 0) {
@@ -129,6 +130,7 @@ export default function ComposeScreen() {
           fileUri: asset.uri,
           fileName,
           mimeType: asset.mimeType || 'image/jpeg',
+          base64Data: asset.base64,
           autoSize: true,
         });
 
@@ -330,7 +332,7 @@ export default function ComposeScreen() {
           ]}
         />
 
-        {/* Uploaded Images Preview Strip */}
+        {/* Uploaded Images Preview Strip (with official-style + add slot & 1/10 counter) */}
         {uploadedAttachments.length > 0 ? (
           <View
             style={[
@@ -338,9 +340,14 @@ export default function ComposeScreen() {
               { backgroundColor: palette.card, borderColor: palette.glassBorder },
             ]}
           >
-            <Text style={[styles.attachStripTitle, subtleOutline, { color: palette.textSecondary }]}>
-              已上传图片 ({uploadedAttachments.length}) · 点击可再次插入标签
-            </Text>
+            <View style={styles.attachStripHeader}>
+              <Text style={[styles.attachStripTitle, subtleOutline, { color: palette.textSecondary }]}>
+                已添加图片（点击缩略图可再插标签）
+              </Text>
+              <Text style={[styles.attachStripCount, subtleOutline, { color: palette.accent }]}>
+                {uploadedAttachments.length} / 10
+              </Text>
+            </View>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.attachRow}>
               {uploadedAttachments.map((att) => (
                 <View key={att.id} style={styles.attachThumbWrap}>
@@ -364,6 +371,25 @@ export default function ComposeScreen() {
                   </Pressable>
                 </View>
               ))}
+              {uploadedAttachments.length < 10 ? (
+                <Pressable
+                  disabled={uploading}
+                  onPress={handlePickAndUploadImages}
+                  style={[
+                    styles.attachAddSlot,
+                    {
+                      borderColor: palette.accent,
+                      backgroundColor: palette.surfaceAlt,
+                    },
+                  ]}
+                >
+                  {uploading ? (
+                    <ActivityIndicator size="small" color={palette.accent} />
+                  ) : (
+                    <Ionicons name="add" size={24} color={palette.accent} />
+                  )}
+                </Pressable>
+              ) : null}
             </ScrollView>
           </View>
         ) : null}
@@ -523,9 +549,19 @@ const styles = StyleSheet.create({
     padding: 10,
     gap: 8,
   },
+  attachStripHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
   attachStripTitle: {
     fontSize: 11.5,
     fontWeight: '700',
+  },
+  attachStripCount: {
+    fontSize: 11.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
   },
   attachRow: {
     gap: 10,
@@ -535,10 +571,19 @@ const styles = StyleSheet.create({
     position: 'relative',
   },
   attachThumb: {
-    width: 68,
-    height: 68,
+    width: 72,
+    height: 86,
     borderRadius: 10,
     borderWidth: 1,
+  },
+  attachAddSlot: {
+    width: 72,
+    height: 86,
+    borderRadius: 10,
+    borderWidth: 1.2,
+    borderStyle: 'dashed',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   attachRemoveBtn: {
     position: 'absolute',

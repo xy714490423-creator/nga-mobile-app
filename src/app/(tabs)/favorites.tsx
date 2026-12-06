@@ -235,7 +235,7 @@ const styles = StyleSheet.create({
   },
   listContent: {
     paddingVertical: 8,
-    paddingBottom: 98,
+    paddingBottom: 20,
   },
   emptyList: {
     flexGrow: 1,

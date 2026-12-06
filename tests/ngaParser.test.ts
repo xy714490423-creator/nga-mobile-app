@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { encodeGb18030 } from '../src/services/gb18030';
 
+import { buildNgaPalette, clampCardOpacity } from '../src/constants/ngaTheme';
 import { resolveNgaSmileUrl } from '../src/constants/smiles';
 import {
   bbCodeToPlainPreview,
@@ -10,6 +11,7 @@ import {
   parseBbCode,
 } from '../src/services/bbcodeParser';
 import {
+  buildMultipartUploadBody,
   extractApiError,
   parseAppApiThreadDetailPayload,
   parseCheckInStatPayload,
@@ -35,7 +37,7 @@ import {
   resolveSwipePageTarget,
   sanitizeNgaJsonText,
 } from '../src/services/ngaJson';
-import { applyBoardOrder, createNgaStorage, type KeyValueStorage } from '../src/services/storageCore';
+import { applyBoardOrder, createNgaStorage, getBjtDayKey, type KeyValueStorage } from '../src/services/storageCore';
 
 function createMemoryAdapter(): KeyValueStorage {
   const map = new Map<string, string>();
@@ -549,4 +551,47 @@ test('parseCheckInStatPayload parses continued/sum days, coins, and BJT today st
     nowMs
   );
   assert.equal(statYesterday.checkedInToday, false);
+
+  // Verify BJT day key flips cleanly at Beijing midnight (16:00 UTC)
+  assert.equal(getBjtDayKey(Date.UTC(2026, 11, 6, 15, 59, 59)), '2026-12-06');
+  assert.equal(getBjtDayKey(Date.UTC(2026, 11, 6, 16, 0, 1)), '2026-12-07');
+});
+
+test('buildMultipartUploadBody constructs valid RFC 7578 multipart binary payload without FormData', () => {
+  const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  const res = buildMultipartUploadBody(
+    { func: 'upload', auth: 'abc123', fid: '843' },
+    { fieldName: 'attachment_file1', fileName: 'pic.jpg', mimeType: 'image/jpeg', bytes },
+    '----TestBoundary'
+  );
+  assert.equal(res.contentType, 'multipart/form-data; boundary=----TestBoundary');
+  const text = Buffer.from(res.body).toString('latin1');
+  assert.ok(text.includes('name="func"\r\n\r\nupload\r\n'));
+  assert.ok(text.includes('name="auth"\r\n\r\nabc123\r\n'));
+  assert.ok(text.includes('name="attachment_file1"; filename="pic.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'));
+  assert.ok(text.endsWith('\r\n------TestBoundary--\r\n'));
+});
+
+test('clampCardOpacity, buildNgaPalette, and background/opacity storage persist cleanly', async () => {
+  assert.equal(clampCardOpacity(0.1), 0.4);
+  assert.equal(clampCardOpacity(1.5), 0.95);
+  assert.equal(clampCardOpacity(0.72), 0.72);
+  const p = buildNgaPalette(false, 0.8);
+  assert.equal(p.cardOpacity, 0.8);
+  assert.ok(p.card.includes('0.8'));
+
+  const map = new Map<string, string>();
+  const adapter: KeyValueStorage = {
+    async getItem(k) { return map.get(k) ?? null; },
+    async setItem(k, v) { map.set(k, v); },
+    async removeItem(k) { map.delete(k); },
+  };
+  const storage = createNgaStorage(adapter);
+  assert.deepEqual(await storage.loadBackgroundPref(), { kind: 'preset', id: 'catgirl-street' });
+  await storage.saveBackgroundPref({ kind: 'preset', id: 'catgirl-cyber' });
+  assert.deepEqual(await storage.loadBackgroundPref(), { kind: 'preset', id: 'catgirl-cyber' });
+  await storage.saveBackgroundPref({ kind: 'custom', uri: 'file:///custom.jpg' });
+  assert.deepEqual(await storage.loadBackgroundPref(), { kind: 'custom', uri: 'file:///custom.jpg' });
+  await storage.saveCardOpacity(0.84);
+  assert.equal(await storage.loadCardOpacity(), 0.84);
 });

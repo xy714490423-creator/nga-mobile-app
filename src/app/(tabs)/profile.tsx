@@ -1,21 +1,33 @@
 import { Ionicons } from '@expo/vector-icons';
+import { File, Paths } from 'expo-file-system';
 import { Image as ExpoImage } from 'expo-image';
+import * as ImagePicker from 'expo-image-picker';
 import { useFocusEffect, useRouter } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  PanResponder,
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   View,
 } from 'react-native';
 
-import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
+import {
+  clampCardOpacity,
+  DEFAULT_CARD_OPACITY,
+  getCardShadow,
+  getTextOutlineStyle,
+  MAX_CARD_OPACITY,
+  MIN_CARD_OPACITY,
+  SOLID_WALLPAPER_PRESETS,
+} from '@/constants/ngaTheme';
+import { CATGIRL_WALLPAPER_PRESETS } from '@/constants/wallpapers';
 import { useApp } from '@/context/AppContext';
-import { ngaApi, type NgaCheckInStat } from '@/services/ngaApi';
 import type { ThemePreference } from '@/types/nga';
 
 export default function ProfileScreen() {
@@ -27,32 +39,72 @@ export default function ProfileScreen() {
     pinnedBoards,
     themePref,
     setThemePref,
+    backgroundPref,
+    setBackgroundPref,
+    cardOpacity,
+    setCardOpacity,
+    isDark,
     logout,
     refreshProfile,
     palette,
+    autoCheckIn,
+    setAutoCheckIn,
+    checkInStat,
+    refreshCheckInStat,
+    performCheckInNow,
   } = useApp();
+
+  const [pickingWallpaper, setPickingWallpaper] = useState(false);
+
+  const handlePickCustomWallpaper = async () => {
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert('需要相册权限', '请在系统设置中允许访问相册以选择自定义背景图片。');
+        return;
+      }
+      setPickingWallpaper(true);
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: true,
+        aspect: [9, 16],
+        quality: 0.88,
+      });
+      if (res.canceled || !res.assets?.[0]?.uri) return;
+
+      let finalUri = res.assets[0].uri;
+      try {
+        const src = new File(finalUri);
+        const dest = new File(Paths.document, `nga_custom_bg_${Date.now()}.jpg`);
+        src.copy(dest);
+        finalUri = dest.uri;
+      } catch {
+        // Fallback to original URI if copy fails on current platform
+      }
+      await setBackgroundPref({ kind: 'custom', uri: finalUri });
+    } catch (err) {
+      Alert.alert('设置背景失败', err instanceof Error ? err.message : '请稍后重试');
+    } finally {
+      setPickingWallpaper(false);
+    }
+  };
 
   const textOutline = getTextOutlineStyle(palette, 'normal');
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
-  const [checkInStat, setCheckInStat] = useState<NgaCheckInStat | null>(null);
   const [loadingCheckIn, setLoadingCheckIn] = useState(false);
   const [checkingIn, setCheckingIn] = useState(false);
 
   const loadCheckInStat = useCallback(async () => {
-    if (!session) {
-      setCheckInStat(null);
-      return;
-    }
+    if (!session) return;
     setLoadingCheckIn(true);
     try {
-      const stat = await ngaApi.fetchCheckInStat(session);
-      setCheckInStat(stat);
+      await refreshCheckInStat();
     } catch {
       // ignore transient errors
     } finally {
       setLoadingCheckIn(false);
     }
-  }, [session]);
+  }, [session, refreshCheckInStat]);
 
   useFocusEffect(
     useCallback(() => {
@@ -70,22 +122,10 @@ export default function ProfileScreen() {
     }
     setCheckingIn(true);
     try {
-      const res = await ngaApi.performCheckIn(session);
-      if (res.stat) {
-        setCheckInStat(res.stat);
-      } else {
-        setCheckInStat((prev) =>
-          prev
-            ? {
-                ...prev,
-                checkedInToday: true,
-                sum: res.alreadyCheckedIn ? prev.sum : prev.sum + 1,
-                continued: res.alreadyCheckedIn ? prev.continued : prev.continued + 1,
-              }
-            : { continued: 1, sum: 1, lastTime: Math.floor(Date.now() / 1000), checkedInToday: true }
-        );
+      const res = await performCheckInNow();
+      if (res) {
+        Alert.alert(res.alreadyCheckedIn ? '今日已签到' : '签到成功', res.message);
       }
-      Alert.alert(res.alreadyCheckedIn ? '今日已签到' : '签到成功', res.message);
     } catch (err) {
       Alert.alert('签到失败', err instanceof Error ? err.message : '请稍后重试');
     } finally {
@@ -303,10 +343,27 @@ export default function ProfileScreen() {
               )}
             </Pressable>
           </View>
+
+          <View style={[styles.autoCheckInRow, { borderTopColor: palette.divider }]}>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={[styles.autoCheckInTitle, subtleOutline, { color: palette.text }]}>
+                打开 App 自动签到
+              </Text>
+              <Text style={[styles.autoCheckInSub, subtleOutline, { color: palette.textMuted }]}>
+                每日首次进入或跨天切回前台时自动静默签到
+              </Text>
+            </View>
+            <Switch
+              value={autoCheckIn}
+              onValueChange={(v) => setAutoCheckIn(v)}
+              trackColor={{ false: palette.surfaceAlt, true: palette.accentSoft }}
+              thumbColor={autoCheckIn ? palette.accent : palette.textMuted}
+            />
+          </View>
         </View>
       ) : null}
 
-      {/* Theme Selector */}
+      {/* Theme, Wallpapers & Glass Opacity Studio */}
       <View
         style={[
           styles.card,
@@ -314,12 +371,16 @@ export default function ProfileScreen() {
           { backgroundColor: palette.card, borderColor: palette.glassBorder },
         ]}
       >
-        <Text style={[styles.sectionTitle, textOutline, { color: palette.text }]}>阅读配色主题</Text>
+        <Text style={[styles.sectionTitle, textOutline, { color: palette.text }]}>
+          主题模式与背景壁纸
+        </Text>
+
+        {/* Light / Dark / Auto */}
         <View style={styles.themeRow}>
           {(
             [
               { key: 'auto', label: '跟随系统', icon: 'phone-portrait-outline' },
-              { key: 'light', label: '浅色猫娘', icon: 'sunny-outline' },
+              { key: 'light', label: '浅色模式', icon: 'sunny-outline' },
               { key: 'dark', label: '夜间模式', icon: 'moon-outline' },
             ] as { key: ThemePreference; label: string; icon: keyof typeof Ionicons.glyphMap }[]
           ).map((opt) => {
@@ -352,6 +413,202 @@ export default function ProfileScreen() {
               </Pressable>
             );
           })}
+        </View>
+
+        {/* Catgirl Wallpapers + Custom Upload */}
+        <View style={styles.subBlock}>
+          <View style={styles.subHeaderRow}>
+            <Text style={[styles.subLabel, subtleOutline, { color: palette.textSecondary }]}>
+              猫娘立绘 & 自定义壁纸
+            </Text>
+            <Pressable
+              disabled={pickingWallpaper}
+              onPress={handlePickCustomWallpaper}
+              style={[
+                styles.uploadBgBtn,
+                { backgroundColor: palette.accentSoft, borderColor: palette.accent },
+              ]}
+            >
+              {pickingWallpaper ? (
+                <ActivityIndicator size="small" color={palette.accent} />
+              ) : (
+                <Ionicons name="image-outline" size={13} color={palette.accent} />
+              )}
+              <Text style={[styles.uploadBgText, { color: palette.accent }]}>
+                {backgroundPref.kind === 'custom' ? '更换自定义图' : '上传自定义图'}
+              </Text>
+            </Pressable>
+          </View>
+
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.wallpaperStrip}
+          >
+            {CATGIRL_WALLPAPER_PRESETS.map((wp) => {
+              const selected =
+                backgroundPref.kind === 'preset' && backgroundPref.id === wp.id;
+              return (
+                <Pressable
+                  key={wp.id}
+                  onPress={() => setBackgroundPref({ kind: 'preset', id: wp.id })}
+                  style={styles.wallpaperItem}
+                >
+                  <View
+                    style={[
+                      styles.wallpaperThumbWrap,
+                      {
+                        borderColor: selected ? palette.accent : palette.glassBorder,
+                        borderWidth: selected ? 2.5 : 1,
+                      },
+                    ]}
+                  >
+                    <ExpoImage
+                      source={wp.source}
+                      style={styles.wallpaperThumb}
+                      contentFit="cover"
+                      cachePolicy="memory-disk"
+                    />
+                    {selected ? (
+                      <View style={[styles.wallpaperCheck, { backgroundColor: palette.accent }]}>
+                        <Ionicons name="checkmark" size={11} color="#FFFFFF" />
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text
+                    style={[
+                      styles.wallpaperName,
+                      subtleOutline,
+                      {
+                        color: selected ? palette.accent : palette.textSecondary,
+                        fontWeight: selected ? '800' : '600',
+                      },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {wp.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+
+            {backgroundPref.kind === 'custom' ? (
+              <Pressable onPress={handlePickCustomWallpaper} style={styles.wallpaperItem}>
+                <View
+                  style={[
+                    styles.wallpaperThumbWrap,
+                    { borderColor: palette.accent, borderWidth: 2.5 },
+                  ]}
+                >
+                  <ExpoImage
+                    source={{ uri: backgroundPref.uri }}
+                    style={styles.wallpaperThumb}
+                    contentFit="cover"
+                  />
+                  <View style={[styles.wallpaperCheck, { backgroundColor: palette.accent }]}>
+                    <Ionicons name="checkmark" size={11} color="#FFFFFF" />
+                  </View>
+                </View>
+                <Text
+                  style={[
+                    styles.wallpaperName,
+                    subtleOutline,
+                    { color: palette.accent, fontWeight: '800' },
+                  ]}
+                  numberOfLines={1}
+                >
+                  自定义图
+                </Text>
+              </Pressable>
+            ) : null}
+          </ScrollView>
+        </View>
+
+        {/* Solid Color Backgrounds */}
+        <View style={styles.subBlock}>
+          <Text style={[styles.subLabel, subtleOutline, { color: palette.textSecondary }]}>
+            默认纯色底图
+          </Text>
+          <View style={styles.solidRow}>
+            {SOLID_WALLPAPER_PRESETS.map((solid) => {
+              const selected =
+                backgroundPref.kind === 'preset' && backgroundPref.id === solid.id;
+              return (
+                <Pressable
+                  key={solid.id}
+                  onPress={() => setBackgroundPref({ kind: 'preset', id: solid.id })}
+                  style={[
+                    styles.solidChip,
+                    {
+                      backgroundColor: palette.surfaceAlt,
+                      borderColor: selected ? palette.accent : palette.glassBorder,
+                      borderWidth: selected ? 1.8 : 1,
+                    },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.solidSwatch,
+                      {
+                        backgroundColor: isDark ? solid.darkColor : solid.lightColor,
+                        borderColor: palette.border,
+                      },
+                    ]}
+                  />
+                  <Text
+                    style={[
+                      styles.solidLabel,
+                      subtleOutline,
+                      {
+                        color: selected ? palette.accent : palette.textSecondary,
+                        fontWeight: selected ? '800' : '600',
+                      },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {solid.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
+        {/* Interactive Liquid Glass Opacity Slider */}
+        <View style={[styles.subBlock, styles.opacityBlock, { borderTopColor: palette.divider }]}>
+          <View style={styles.subHeaderRow}>
+            <Text style={[styles.subLabel, subtleOutline, { color: palette.textSecondary }]}>
+              玻璃卡片不透明度（实时预览）
+            </Text>
+            <View style={styles.opacityValueRow}>
+              <Text style={[styles.opacityPct, textOutline, { color: palette.accent }]}>
+                {Math.round(cardOpacity * 100)}%
+              </Text>
+              {Math.abs(cardOpacity - DEFAULT_CARD_OPACITY) > 0.01 ? (
+                <Pressable onPress={() => setCardOpacity(DEFAULT_CARD_OPACITY)} hitSlop={6}>
+                  <Text style={[styles.resetLink, subtleOutline, { color: palette.textMuted }]}>
+                    重置
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </View>
+
+          <GlassOpacitySlider
+            value={cardOpacity}
+            onChange={(next) => {
+              setCardOpacity(next);
+            }}
+          />
+
+          <View style={styles.sliderHintRow}>
+            <Text style={[styles.sliderHintText, subtleOutline, { color: palette.textMuted }]}>
+              更通透 ({Math.round(MIN_CARD_OPACITY * 100)}%)
+            </Text>
+            <Text style={[styles.sliderHintText, subtleOutline, { color: palette.textMuted }]}>
+              更清晰 ({Math.round(MAX_CARD_OPACITY * 100)}%)
+            </Text>
+          </View>
         </View>
       </View>
 
@@ -386,11 +643,103 @@ export default function ProfileScreen() {
         <MenuRow
           icon="globe-outline"
           title="打开 NGA 网页原站"
-          subtitle="https://bbs.nga.cn · 客户端 v1.0.9"
+          subtitle="https://bbs.nga.cn · 客户端 v1.1.0"
           onPress={() => WebBrowser.openBrowserAsync('https://bbs.nga.cn').catch(() => undefined)}
         />
       </View>
     </ScrollView>
+  );
+}
+
+function GlassOpacitySlider({
+  value,
+  onChange,
+}: {
+  value: number;
+  onChange: (next: number) => void;
+}) {
+  const { palette } = useApp();
+  const trackWidthRef = useRef(0);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  const updateFromX = useCallback((locationX: number) => {
+    const w = trackWidthRef.current;
+    if (w <= 0) return;
+    const ratio = Math.max(0, Math.min(1, locationX / w));
+    const raw = MIN_CARD_OPACITY + ratio * (MAX_CARD_OPACITY - MIN_CARD_OPACITY);
+    onChangeRef.current(clampCardOpacity(raw));
+  }, []);
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderGrant: (e) => updateFromX(e.nativeEvent.locationX),
+      onPanResponderMove: (e) => updateFromX(e.nativeEvent.locationX),
+    })
+  ).current;
+
+  const progress = Math.max(
+    0,
+    Math.min(1, (value - MIN_CARD_OPACITY) / (MAX_CARD_OPACITY - MIN_CARD_OPACITY))
+  );
+
+  return (
+    <View style={styles.sliderRow}>
+      <Pressable
+        onPress={() => onChange(clampCardOpacity(value - 0.05))}
+        hitSlop={8}
+        style={[
+          styles.sliderStepBtn,
+          { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
+        ]}
+      >
+        <Ionicons name="remove" size={15} color={palette.textSecondary} />
+      </Pressable>
+
+      <View
+        style={styles.sliderTouchArea}
+        onLayout={(e) => {
+          trackWidthRef.current = e.nativeEvent.layout.width;
+        }}
+        {...panResponder.panHandlers}
+      >
+        <View style={[styles.sliderTrack, { backgroundColor: palette.surfaceAlt }]}>
+          <View
+            style={[
+              styles.sliderFill,
+              {
+                width: `${Math.round(progress * 100)}%`,
+                backgroundColor: palette.accent,
+              },
+            ]}
+          />
+        </View>
+        <View
+          pointerEvents="none"
+          style={[
+            styles.sliderThumb,
+            {
+              left: `${Math.round(progress * 100)}%`,
+              backgroundColor: palette.accent,
+              borderColor: '#FFFFFF',
+            },
+          ]}
+        />
+      </View>
+
+      <Pressable
+        onPress={() => onChange(clampCardOpacity(value + 0.05))}
+        hitSlop={8}
+        style={[
+          styles.sliderStepBtn,
+          { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder },
+        ]}
+      >
+        <Ionicons name="add" size={15} color={palette.textSecondary} />
+      </Pressable>
+    </View>
   );
 }
 
@@ -433,7 +782,7 @@ const styles = StyleSheet.create({
   container: { flex: 1 },
   content: {
     padding: 12,
-    paddingBottom: 102,
+    paddingBottom: 20,
     gap: 12,
   },
   card: {
@@ -585,6 +934,168 @@ const styles = StyleSheet.create({
   checkInBtnText: {
     fontSize: 13.5,
     fontWeight: '800',
+  },
+  autoCheckInRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 10,
+  },
+  autoCheckInTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  autoCheckInSub: {
+    fontSize: 11,
+  },
+  subBlock: {
+    gap: 8,
+    marginTop: 2,
+  },
+  subHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  subLabel: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  uploadBgBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  uploadBgText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  wallpaperStrip: {
+    gap: 10,
+    paddingVertical: 2,
+  },
+  wallpaperItem: {
+    width: 68,
+    alignItems: 'center',
+    gap: 4,
+  },
+  wallpaperThumbWrap: {
+    width: 64,
+    height: 98,
+    borderRadius: 12,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  wallpaperThumb: {
+    width: '100%',
+    height: '100%',
+  },
+  wallpaperCheck: {
+    position: 'absolute',
+    right: 4,
+    bottom: 4,
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  wallpaperName: {
+    fontSize: 11,
+    textAlign: 'center',
+  },
+  solidRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  solidChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 12,
+  },
+  solidSwatch: {
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  solidLabel: {
+    fontSize: 12,
+  },
+  opacityBlock: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 10,
+  },
+  opacityValueRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  opacityPct: {
+    fontSize: 13.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  resetLink: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    textDecorationLine: 'underline',
+  },
+  sliderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  sliderStepBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sliderTouchArea: {
+    flex: 1,
+    height: 32,
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  sliderTrack: {
+    height: 6,
+    borderRadius: 3,
+    overflow: 'hidden',
+  },
+  sliderFill: {
+    height: '100%',
+    borderRadius: 3,
+  },
+  sliderThumb: {
+    position: 'absolute',
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 2.5,
+    marginLeft: -10,
+    top: 6,
+  },
+  sliderHintRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginTop: -4,
+  },
+  sliderHintText: {
+    fontSize: 10.5,
   },
   themeRow: {
     flexDirection: 'row',

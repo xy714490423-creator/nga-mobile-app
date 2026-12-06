@@ -1,4 +1,10 @@
 import { DEFAULT_PINNED_BOARDS, getBoardKey, type BoardEntry } from '../constants/boards';
+import {
+  clampCardOpacity,
+  DEFAULT_BACKGROUND_PREF,
+  DEFAULT_CARD_OPACITY,
+  type BackgroundPreference,
+} from '../constants/ngaTheme';
 import type { NgaHistoryItem, NgaSession, ThemePreference } from '../types/nga';
 
 export interface KeyValueStorage {
@@ -15,7 +21,19 @@ const KEYS = {
   BOARD_ORDER: 'nga_app_board_order_v1',
   THEME: 'nga_app_theme_v1',
   NOTI_READ_TS: 'nga_app_noti_read_ts_v1',
+  AUTO_CHECKIN: 'nga_app_auto_checkin_v1',
+  LAST_AUTO_CHECKIN: 'nga_app_last_auto_checkin_v1',
+  BACKGROUND_PREF: 'nga_app_background_pref_v1',
+  CARD_OPACITY: 'nga_app_card_opacity_v1',
 } as const;
+
+export function getBjtDayKey(nowMs = Date.now()): string {
+  const bjt = new Date(nowMs + 8 * 3600 * 1000);
+  const y = bjt.getUTCFullYear();
+  const m = String(bjt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(bjt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
 
 const MAX_HISTORY_ITEMS = 300;
 const MAX_VISITED_BOARDS = 16;
@@ -161,6 +179,56 @@ export function createNgaStorage(adapter: KeyValueStorage) {
 
     async saveNotiReadTs(ts: number): Promise<void> {
       await adapter.setItem(KEYS.NOTI_READ_TS, String(ts));
+    },
+
+    async loadAutoCheckIn(): Promise<boolean> {
+      const raw = await adapter.getItem(KEYS.AUTO_CHECKIN);
+      if (raw === '0' || raw === 'false') return false;
+      return true;
+    },
+
+    async saveAutoCheckIn(enabled: boolean): Promise<void> {
+      await adapter.setItem(KEYS.AUTO_CHECKIN, enabled ? '1' : '0');
+    },
+
+    async loadLastAutoCheckIn(): Promise<string> {
+      return (await adapter.getItem(KEYS.LAST_AUTO_CHECKIN)) || '';
+    },
+
+    async saveLastAutoCheckIn(val: string): Promise<void> {
+      await adapter.setItem(KEYS.LAST_AUTO_CHECKIN, val);
+    },
+
+    async loadBackgroundPref(): Promise<BackgroundPreference> {
+      const raw = await adapter.getItem(KEYS.BACKGROUND_PREF);
+      if (!raw) return DEFAULT_BACKGROUND_PREF;
+      try {
+        const parsed = JSON.parse(raw) as BackgroundPreference;
+        if (parsed && parsed.kind === 'preset' && typeof parsed.id === 'string') {
+          return parsed;
+        }
+        if (parsed && parsed.kind === 'custom' && typeof parsed.uri === 'string' && parsed.uri) {
+          return parsed;
+        }
+      } catch {
+        // ignore invalid stored JSON
+      }
+      return DEFAULT_BACKGROUND_PREF;
+    },
+
+    async saveBackgroundPref(pref: BackgroundPreference): Promise<void> {
+      await adapter.setItem(KEYS.BACKGROUND_PREF, JSON.stringify(pref));
+    },
+
+    async loadCardOpacity(): Promise<number> {
+      const raw = await adapter.getItem(KEYS.CARD_OPACITY);
+      if (!raw) return DEFAULT_CARD_OPACITY;
+      const num = Number(raw);
+      return Number.isFinite(num) ? clampCardOpacity(num) : DEFAULT_CARD_OPACITY;
+    },
+
+    async saveCardOpacity(opacity: number): Promise<void> {
+      await adapter.setItem(KEYS.CARD_OPACITY, String(clampCardOpacity(opacity)));
     },
   };
 }
