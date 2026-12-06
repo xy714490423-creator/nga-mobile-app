@@ -12,7 +12,8 @@ import {
 } from 'react-native';
 
 import { BoardIcon } from '@/components/BoardIcon';
-import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
+import { getCardShadow } from '@/constants/ngaTheme';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { formatNgaTime } from '@/services/ngaJson';
 
@@ -118,7 +119,7 @@ export default function HistoryScreen() {
             <View style={styles.cardTop}>
               <View style={[styles.boardTag, { backgroundColor: palette.surfaceAlt }]}>
                 <BoardIcon fid={item.fid} size={17} borderRadius={5} />
-                <Text style={[styles.boardTagText, { color: palette.textSecondary }]}>
+                <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.boardTagText, { color: palette.textSecondary }]}>
                   {item.forumName || `版面 ${item.fid}`}
                 </Text>
               </View>
@@ -127,7 +128,7 @@ export default function HistoryScreen() {
               </Text>
             </View>
 
-            <Text style={[styles.subject, { color: palette.text }]} numberOfLines={2}>
+            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.subject, { color: palette.text }]} numberOfLines={2}>
               {item.subject}
             </Text>
 
@@ -234,14 +235,15 @@ const styles = StyleSheet.create({
   },
   boardTagText: {
     fontSize: 11,
-    fontWeight: '600',
+    fontWeight: '500',
+    paddingRight: 2,
   },
   timeText: {
     fontSize: 11,
   },
   subject: {
     fontSize: 15,
-    fontWeight: '600',
+    fontWeight: '500',
     lineHeight: 22,
   },
   cardBottom: {

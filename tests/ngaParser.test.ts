@@ -34,6 +34,7 @@ import {
   parseCookieString,
   parseNgaJson,
   resolveBoardIconCandidates,
+  resolveCyclicSwipeIndex,
   resolveImageCandidates,
   resolveImageUrl,
   resolveSwipePageTarget,
@@ -668,4 +669,18 @@ test('parsePmListPayload, parsePmDetailPayload, and subForum defaultSelected bit
   );
   assert.equal(board.subForums.find((s) => s.key === '310')?.defaultSelected, true);
   assert.equal(board.subForums.find((s) => s.key === '533')?.defaultSelected, false);
+});
+
+test('resolveCyclicSwipeIndex wraps cleanly at both ends for Messages and Favorites tabs', () => {
+  // 4 tabs: 0=回复我, 1=私信, 2=我回复的, 3=我发布的
+  assert.deepEqual(resolveCyclicSwipeIndex(-70, 0, 0, 4), { nextIndex: 1, direction: 1 });
+  assert.deepEqual(resolveCyclicSwipeIndex(-70, 0, 3, 4), { nextIndex: 0, direction: 1 });
+  assert.deepEqual(resolveCyclicSwipeIndex(70, 0, 0, 4), { nextIndex: 3, direction: -1 });
+  assert.deepEqual(resolveCyclicSwipeIndex(70, 0, 2, 4), { nextIndex: 1, direction: -1 });
+  // Fast flick with shorter drag
+  assert.deepEqual(resolveCyclicSwipeIndex(-30, -0.5, 3, 4), { nextIndex: 0, direction: 1 });
+  assert.deepEqual(resolveCyclicSwipeIndex(30, 0.5, 0, 4), { nextIndex: 3, direction: -1 });
+  // Small drag ignored; single-item list ignored
+  assert.equal(resolveCyclicSwipeIndex(-20, -0.1, 0, 4), null);
+  assert.equal(resolveCyclicSwipeIndex(-80, -0.5, 0, 1), null);
 });

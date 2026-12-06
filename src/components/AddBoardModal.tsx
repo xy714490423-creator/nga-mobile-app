@@ -18,6 +18,7 @@ import { getBoardKey, type BoardCategory, type BoardEntry } from '@/constants/bo
 import { useApp } from '@/context/AppContext';
 import { ngaApi } from '@/services/ngaApi';
 import { BoardIcon } from './BoardIcon';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 
 interface AddBoardModalProps {
   visible: boolean;
@@ -229,10 +230,10 @@ export function AddBoardModal({ visible, categories, onClose }: AddBoardModalPro
                     tilePadding={3}
                   />
                   <View style={styles.rowText}>
-                    <Text style={[styles.rowName, { color: palette.text }]} numberOfLines={1}>
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowName, { color: palette.text }]} numberOfLines={1}>
                       {item.name}
                     </Text>
-                    <Text style={[styles.rowInfo, { color: palette.textMuted }]} numberOfLines={1}>
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.rowInfo, { color: palette.textMuted }]} numberOfLines={1}>
                       {item.info || (item.stid ? `合集 ${item.stid}` : `FID ${item.fid}`)}
                     </Text>
                   </View>

@@ -2,7 +2,7 @@
   "expo": {
     "name": "NGA玩家社区",
     "slug": "nga-mobile-app",
-    "version": "1.1.1",
+    "version": "1.1.2",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "ngamobileapp",
@@ -12,7 +12,7 @@
     },
     "android": {
       "package": "cn.nga.mobileclient",
-      "versionCode": 11,
+      "versionCode": 12,
       "adaptiveIcon": {
         "backgroundColor": "#F5EBD4",
         "foregroundImage": "./assets/images/android-icon-foreground.png",

@@ -24,7 +24,8 @@ import {
   type BoardCategory,
   type BoardEntry,
 } from '@/constants/boards';
-import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
+import { getCardShadow } from '@/constants/ngaTheme';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { ngaApi } from '@/services/ngaApi';
 import { NGA_DEFAULT_BOARD_ICON_URL } from '@/services/ngaJson';
@@ -495,7 +496,10 @@ export default function ForumHomeScreen() {
               ) : (
                 <>
                   <Ionicons name="cloud-outline" size={13} color={palette.accent} />
-                  <Text style={{ fontSize: 11.5, fontWeight: '600', color: palette.accent }}>
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent, paddingRight: 2 }}
+                  >
                     联网检索
                   </Text>
                 </>
@@ -593,15 +597,15 @@ export default function ForumHomeScreen() {
                 />
               </View>
               <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
                 style={[
                   styles.railText,
-                  getTextOutlineStyle(palette, 'subtle'),
                   {
                     color:
                       selectedRailId === FAVORITES_TAB_ID
                         ? palette.accent
                         : palette.textSecondary,
-                    fontWeight: selectedRailId === FAVORITES_TAB_ID ? '800' : '600',
+                    fontWeight: selectedRailId === FAVORITES_TAB_ID ? '700' : '400',
                   },
                 ]}
               >
@@ -632,13 +636,13 @@ export default function ForumHomeScreen() {
                   style={styles.railItem}
                 >
                   <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
                     numberOfLines={2}
                     style={[
                       styles.railText,
-                      getTextOutlineStyle(palette, 'subtle'),
                       {
                         color: active ? palette.accent : palette.textSecondary,
-                        fontWeight: active ? '800' : '600',
+                        fontWeight: active ? '700' : '400',
                       },
                     ]}
                   >
@@ -684,9 +688,18 @@ export default function ForumHomeScreen() {
                 {/* 最近访问 */}
                 {visitedBoards.length > 0 ? (
                   <View style={styles.paneSection}>
-                    <View style={styles.paneHeader}>
+                    <View
+                      style={[
+                        styles.paneHeader,
+                        styles.paneHeaderGlass,
+                        { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
+                      ]}
+                    >
                       <View style={styles.paneTitleGroup}>
-                        <Text style={[styles.sectionTitle, getTextOutlineStyle(palette, 'strong'), { color: palette.text }]}>
+                        <Text
+                          {...ANDROID_SAFE_TEXT_PROPS}
+                          style={[styles.sectionTitle, { color: palette.text }]}
+                        >
                           最近访问
                         </Text>
                         {visitedBoards.length > INITIAL_RECENT_LIMIT ? (
@@ -694,14 +707,20 @@ export default function ForumHomeScreen() {
                             onPress={() => setShowAllRecent((v) => !v)}
                             hitSlop={6}
                           >
-                            <Text style={[styles.tinyLink, { color: palette.textMuted }]}>
+                            <Text
+                              {...ANDROID_SAFE_TEXT_PROPS}
+                              style={[styles.tinyLink, { color: palette.textMuted }]}
+                            >
                               {showAllRecent ? '收起' : `全部(${visitedBoards.length})`}
                             </Text>
                           </Pressable>
                         ) : null}
                       </View>
                       <Pressable onPress={handleConfirmClearRecent} hitSlop={8}>
-                        <Text style={[styles.headerActionMuted, { color: palette.textMuted }]}>
+                        <Text
+                          {...ANDROID_SAFE_TEXT_PROPS}
+                          style={[styles.headerActionMuted, { color: palette.textMuted }]}
+                        >
                           清空
                         </Text>
                       </Pressable>
@@ -723,9 +742,18 @@ export default function ForumHomeScreen() {
 
                 {/* 我的收藏 */}
                 <View style={styles.paneSection}>
-                  <View style={styles.paneHeader}>
+                  <View
+                    style={[
+                      styles.paneHeader,
+                      styles.paneHeaderGlass,
+                      { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
+                    ]}
+                  >
                     <View style={styles.paneTitleGroup}>
-                      <Text style={[styles.sectionTitle, getTextOutlineStyle(palette, 'strong'), { color: palette.text }]}>
+                      <Text
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        style={[styles.sectionTitle, { color: palette.text }]}
+                      >
                         我的收藏
                       </Text>
                       {isAccountBoardsSynced ? (
@@ -908,7 +936,10 @@ export default function ForumHomeScreen() {
                               { borderColor: palette.border, backgroundColor: palette.surface },
                             ]}
                           >
-                            <Text style={{ fontSize: 12.5, fontWeight: '600', color: palette.text }}>
+                            <Text
+                              {...ANDROID_SAFE_TEXT_PROPS}
+                              style={{ fontSize: 12.5, fontWeight: '700', color: palette.text }}
+                            >
                               重新同步
                             </Text>
                           </Pressable>
@@ -943,31 +974,39 @@ export default function ForumHomeScreen() {
                       })}
 
                       {editingFavorites ? (
-                        <Pressable
-                          onPress={() => setAddModalVisible(true)}
-                          style={({ pressed }) => [
-                            styles.tileWrap,
-                            { opacity: pressed ? 0.65 : 1 },
-                          ]}
-                        >
-                          <View
-                            style={[
-                              styles.addTileBox,
+                        <View style={styles.tileSlot}>
+                          <Pressable
+                            onPress={() => setAddModalVisible(true)}
+                            style={({ pressed }) => [
+                              styles.tileCard,
+                              styles.addTileCard,
                               {
-                                borderColor: palette.border,
-                                backgroundColor: palette.surface,
+                                borderColor: palette.glassBorder,
+                                backgroundColor: palette.card,
+                                opacity: pressed ? 0.68 : 1,
                               },
                             ]}
                           >
-                            <Ionicons name="add" size={24} color={palette.textSecondary} />
-                          </View>
-                          <Text
-                            style={[styles.tileName, { color: palette.textSecondary }]}
-                            numberOfLines={1}
-                          >
-                            添加版面
-                          </Text>
-                        </Pressable>
+                            <View
+                              style={[
+                                styles.addTileIconBox,
+                                {
+                                  borderColor: palette.border,
+                                  backgroundColor: palette.surfaceAlt,
+                                },
+                              ]}
+                            >
+                              <Ionicons name="add" size={22} color={palette.textSecondary} />
+                            </View>
+                            <Text
+                              {...ANDROID_SAFE_TEXT_PROPS}
+                              style={[styles.tileName, { color: palette.textSecondary }]}
+                              numberOfLines={2}
+                            >
+                              添加版面
+                            </Text>
+                          </Pressable>
+                        </View>
                       ) : null}
                     </View>
                   )}
@@ -1004,11 +1043,23 @@ export default function ForumHomeScreen() {
               </>
             ) : activeCategory ? (
               <View style={styles.catContent}>
-                <View style={styles.catHeroRow}>
-                  <Text style={[styles.catHeroTitle, getTextOutlineStyle(palette, 'strong'), { color: palette.text }]}>
+                <View
+                  style={[
+                    styles.catHeroRow,
+                    styles.paneHeaderGlass,
+                    { backgroundColor: palette.glassBg, borderColor: palette.glassBorder },
+                  ]}
+                >
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={[styles.catHeroTitle, { color: palette.text }]}
+                  >
                     {activeCategory.name}
                   </Text>
-                  <Text style={[styles.catHeroCount, { color: palette.textMuted }]}>
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={[styles.catHeroCount, { color: palette.textMuted }]}
+                  >
                     {activeCategoryCount} 个版面
                   </Text>
                 </View>
@@ -1072,79 +1123,78 @@ function BoardIconTile({
 }) {
   const { palette } = useApp();
   return (
-    <Pressable
-      onPress={onPress}
-      onLongPress={onLongPress}
-      delayLongPress={280}
-      style={({ pressed }) => [
-        styles.tileWrap,
-        selected && {
-          backgroundColor: palette.accentSoft,
-          borderRadius: 12,
-        },
-        { opacity: pressed ? 0.72 : 1 },
-      ]}
-    >
-      <View style={styles.tileIconHolder}>
+    <View style={styles.tileSlot}>
+      <Pressable
+        onPress={onPress}
+        onLongPress={onLongPress}
+        delayLongPress={280}
+        style={({ pressed }) => [
+          styles.tileCard,
+          getCardShadow(palette, 'sm'),
+          {
+            backgroundColor: selected
+              ? palette.accentSoft
+              : pressed
+                ? palette.surfaceAlt
+                : palette.card,
+            borderColor: selected ? palette.accent : palette.glassBorder,
+            borderWidth: selected ? 1.8 : 1,
+            opacity: pressed ? 0.82 : 1,
+          },
+        ]}
+      >
+        {/* Subtle Liquid Glass top sheen inside the unified card */}
         <View
+          pointerEvents="none"
+          style={[styles.tileCardSheen, { backgroundColor: palette.glassSheen }]}
+        />
+        <BoardIcon
+          fid={board.fid}
+          stid={board.stid}
+          icon={board.icon}
+          size={40}
+          borderRadius={11}
+          variant="bare"
+        />
+        <Text
+          {...ANDROID_SAFE_TEXT_PROPS}
           style={[
-            styles.tileRing,
-            selected && {
-              borderColor: palette.accent,
-              borderWidth: 2,
-              borderRadius: 15,
+            styles.tileName,
+            {
+              color: selected ? palette.accent : palette.text,
+              fontWeight: selected ? '700' : '400',
+            },
+          ]}
+          numberOfLines={2}
+        >
+          {board.name}
+        </Text>
+      </Pressable>
+
+      {editing && onRemove ? (
+        <Pressable
+          onPress={(e) => {
+            e.stopPropagation();
+            onRemove();
+          }}
+          disabled={busy}
+          hitSlop={6}
+          style={[
+            styles.removeBadge,
+            {
+              backgroundColor: palette.danger,
+              borderColor: palette.surface,
             },
           ]}
         >
-          <BoardIcon
-            fid={board.fid}
-            stid={board.stid}
-            icon={board.icon}
-            size={48}
-            borderRadius={15}
-            variant="tile"
-            tilePadding={4}
-          />
-        </View>
-        {editing && onRemove ? (
-          <Pressable
-            onPress={(e) => {
-              e.stopPropagation();
-              onRemove();
-            }}
-            disabled={busy}
-            hitSlop={6}
-            style={[
-              styles.removeBadge,
-              {
-                backgroundColor: palette.danger,
-                borderColor: palette.railActiveBg,
-              },
-            ]}
-          >
-            {busy ? (
-              <ActivityIndicator size={9} color="#FFFFFF" />
-            ) : (
-              <Ionicons name="remove" size={12} color="#FFFFFF" />
-            )}
-          </Pressable>
-        ) : null}
-      </View>
-
-      <Text
-        style={[
-          styles.tileName,
-          getTextOutlineStyle(palette, 'strong'),
-          {
-            color: selected ? palette.accent : palette.text,
-            fontWeight: selected ? '700' : '600',
-          },
-        ]}
-        numberOfLines={2}
-      >
-        {board.name}
-      </Text>
-    </Pressable>
+          {busy ? (
+            <ActivityIndicator size={9} color="#FFFFFF" />
+          ) : (
+            <Ionicons name="remove" size={12} color="#FFFFFF" />
+          )}
+        </Pressable>
+      ) : null}
+    </View>
   );
 }
 
@@ -1185,10 +1235,18 @@ function BoardListRow({
         tilePadding={3}
       />
       <View style={styles.boardRowText}>
-        <Text style={[styles.boardRowName, { color: palette.text }]} numberOfLines={1}>
+        <Text
+          {...ANDROID_SAFE_TEXT_PROPS}
+          style={[styles.boardRowName, { color: palette.text }]}
+          numberOfLines={1}
+        >
           {board.name}
         </Text>
-        <Text style={[styles.boardRowInfo, { color: palette.textMuted }]} numberOfLines={1}>
+        <Text
+          {...ANDROID_SAFE_TEXT_PROPS}
+          style={[styles.boardRowInfo, { color: palette.textMuted }]}
+          numberOfLines={1}
+        >
           {board.info || (board.stid ? `合集 ${board.stid}` : `FID ${board.fid}`)}
         </Text>
       </View>
@@ -1326,7 +1384,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
   },
   leftRailWrap: {
-    width: 78,
+    width: 84,
     borderRightWidth: StyleSheet.hairlineWidth,
   },
   leftRailContent: {
@@ -1342,7 +1400,7 @@ const styles = StyleSheet.create({
   },
   railItem: {
     minHeight: 54,
-    paddingHorizontal: 8,
+    paddingHorizontal: 4,
     paddingVertical: 11,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1372,27 +1430,35 @@ const styles = StyleSheet.create({
     height: 22,
   },
   railText: {
-    fontSize: 12.5,
-    lineHeight: 16.5,
+    width: '100%',
+    fontSize: 12,
+    lineHeight: 16,
     textAlign: 'center',
   },
   rightPane: {
     flex: 1,
   },
   rightPaneContent: {
-    paddingHorizontal: 10,
-    paddingTop: 14,
+    paddingHorizontal: 8,
+    paddingTop: 12,
     paddingBottom: 94,
-    gap: 14,
+    gap: 12,
   },
   paneSection: {
-    gap: 10,
+    gap: 8,
   },
   paneHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 4,
+  },
+  paneHeaderGlass: {
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 13,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginHorizontal: 3,
   },
   paneTitleGroup: {
     flexDirection: 'row',
@@ -1468,7 +1534,7 @@ const styles = StyleSheet.create({
   },
   editSelectedPos: {
     fontSize: 11,
-    fontWeight: '600',
+    fontWeight: '500',
   },
   editActionRow: {
     flexDirection: 'row',
@@ -1492,43 +1558,61 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     flexWrap: 'wrap',
   },
-  tileWrap: {
-    width: '24.8%',
-    alignItems: 'center',
-    paddingHorizontal: 2,
-    paddingTop: 6,
-    paddingBottom: 10,
-  },
-  tileIconHolder: {
+  tileSlot: {
+    width: '25%',
+    padding: 3.5,
     position: 'relative',
   },
-  tileRing: {
-    padding: 1,
+  tileCard: {
+    width: '100%',
+    minHeight: 88,
+    borderRadius: 15,
+    paddingTop: 8,
+    paddingBottom: 6,
+    paddingHorizontal: 3,
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  tileCardSheen: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: '38%',
+  },
+  addTileCard: {
+    borderStyle: 'dashed',
+    borderWidth: 1.4,
+    justifyContent: 'center',
+  },
+  addTileIconBox: {
+    width: 40,
+    height: 40,
+    borderRadius: 11,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   removeBadge: {
     position: 'absolute',
-    top: -4,
-    right: -4,
+    top: 0,
+    right: 0,
     width: 19,
     height: 19,
     borderRadius: 9.5,
-    borderWidth: 2,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  addTileBox: {
-    width: 48,
-    height: 48,
-    borderRadius: 13,
     borderWidth: 1.5,
-    borderStyle: 'dashed',
     alignItems: 'center',
     justifyContent: 'center',
+    zIndex: 5,
   },
   tileName: {
+    width: '100%',
     marginTop: 5,
-    fontSize: 11,
-    lineHeight: 14.5,
+    paddingHorizontal: 1,
+    fontSize: 10.5,
+    lineHeight: 14,
     textAlign: 'center',
   },
   divider: {
@@ -1594,7 +1678,7 @@ const styles = StyleSheet.create({
   loginBannerText: {
     flex: 1,
     fontSize: 12.5,
-    fontWeight: '600',
+    fontWeight: '500',
   },
   catContent: {
     gap: 14,

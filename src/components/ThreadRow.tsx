@@ -3,6 +3,7 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { getCardShadow, getTextOutlineStyle } from '../constants/ngaTheme';
+import { ANDROID_SAFE_TEXT_PROPS } from '../constants/textSafety';
 import { useApp } from '../context/AppContext';
 import { bbCodeToPlainPreview } from '../services/bbcodeParser';
 import { formatNgaTime } from '../services/ngaJson';
@@ -66,12 +67,13 @@ export function ThreadRow({
       ) : null}
 
       <Text
+        {...ANDROID_SAFE_TEXT_PROPS}
         style={[
           styles.subject,
           textOutline,
           {
             color: item.titleColor || palette.text,
-            fontWeight: item.titleBold || item.isTopped ? '700' : '600',
+            fontWeight: item.titleBold || item.isTopped ? '700' : '500',
             fontStyle: item.titleItalic ? 'italic' : 'normal',
             textDecorationLine: item.titleStrike ? 'line-through' : 'none',
           },
@@ -88,7 +90,11 @@ export function ThreadRow({
             { backgroundColor: palette.quoteBg, borderLeftColor: palette.accent },
           ]}
         >
-          <Text style={[styles.snippetText, subtleOutline, { color: palette.textSecondary }]} numberOfLines={2}>
+          <Text
+            {...ANDROID_SAFE_TEXT_PROPS}
+            style={[styles.snippetText, subtleOutline, { color: palette.textSecondary }]}
+            numberOfLines={2}
+          >
             我的回复：{bbCodeToPlainPreview(item.replySnippet.content, 100)}
           </Text>
         </View>
@@ -99,7 +105,11 @@ export function ThreadRow({
           <View style={[styles.authorDot, { backgroundColor: palette.surfaceAlt }]}>
             <Ionicons name="person" size={9} color={palette.textMuted} />
           </View>
-          <Text style={[styles.metaText, subtleOutline, { color: palette.textSecondary }]} numberOfLines={1}>
+          <Text
+            {...ANDROID_SAFE_TEXT_PROPS}
+            style={[styles.metaText, subtleOutline, { color: palette.textSecondary }]}
+            numberOfLines={1}
+          >
             {item.author}
           </Text>
           <Text style={[styles.dot, subtleOutline, { color: palette.textMuted }]}>·</Text>
@@ -179,6 +189,7 @@ const styles = StyleSheet.create({
     fontSize: 10.5,
     fontWeight: '700',
     letterSpacing: 0.2,
+    paddingRight: 1,
   },
   subject: {
     fontSize: 15.5,
@@ -224,6 +235,7 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '500',
     flexShrink: 1,
+    paddingRight: 2,
   },
   metaTime: {
     fontSize: 11.5,

@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 
 type CustomTabBarProps = Parameters<NonNullable<React.ComponentProps<typeof Tabs>['tabBar']>>[0];
@@ -190,12 +191,12 @@ function LiquidGlassTabBar({
                     ) : null}
                   </View>
                   <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
                     style={[
                       styles.dockLabel,
-                      getTextOutlineStyle(palette, 'subtle'),
                       {
                         color: focused ? palette.accent : palette.textSecondary,
-                        fontWeight: focused ? '800' : '700',
+                        fontWeight: focused ? '700' : '500',
                       },
                     ]}
                     numberOfLines={1}
@@ -363,6 +364,7 @@ const styles = StyleSheet.create({
     zIndex: 2,
   },
   dockItemInner: {
+    width: '100%',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 2,
@@ -396,6 +398,8 @@ const styles = StyleSheet.create({
     lineHeight: 11,
   },
   dockLabel: {
+    width: '100%',
+    textAlign: 'center',
     fontSize: 10.5,
     letterSpacing: 0.1,
   },

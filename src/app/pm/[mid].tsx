@@ -21,6 +21,7 @@ import { BBCodeRenderer } from '@/components/BBCodeRenderer';
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { ImageViewerModal } from '@/components/ImageViewerModal';
 import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { ngaApi } from '@/services/ngaApi';
 import { formatNgaTime } from '@/services/ngaJson';
@@ -147,6 +148,7 @@ export default function PmDetailScreen() {
         >
           <Ionicons name="people-outline" size={14} color={palette.textSecondary} />
           <Text
+            {...ANDROID_SAFE_TEXT_PROPS}
             style={[styles.participantsText, subtleOutline, { color: palette.textSecondary }]}
             numberOfLines={1}
           >
@@ -246,6 +248,7 @@ export default function PmDetailScreen() {
                 >
                   <View style={styles.bubbleMeta}>
                     <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
                       style={[
                         styles.bubbleAuthor,
                         subtleOutline,

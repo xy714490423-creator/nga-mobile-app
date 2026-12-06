@@ -1,24 +1,31 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Animated,
-  FlatList,
+  Dimensions,
   Pressable,
-  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import {
+  FlatList as GHFlatList,
+  GestureDetector,
+  RefreshControl as GHRefreshControl,
+  usePanGesture,
+} from 'react-native-gesture-handler';
 
 import { AuthRequiredCard } from '@/components/AuthRequiredCard';
 import { ThreadRow } from '@/components/ThreadRow';
-import { getTextOutlineStyle } from '@/constants/ngaTheme';
+import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { NgaApiError, ngaApi } from '@/services/ngaApi';
+import { resolveCyclicSwipeIndex } from '@/services/ngaJson';
 import type { NgaFavorFolder, NgaThreadItem } from '@/types/nga';
 
 export default function FavoritesScreen() {
@@ -39,17 +46,35 @@ export default function FavoritesScreen() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [authExpired, setAuthExpired] = useState(false);
 
-  // Spring-animated sliding pill behind folder chips + content fade/slide transition
+  // Spring-animated sliding pill behind folder chips + directional cyclic swipe transition
+  const folderScrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
   const chipLayoutsRef = useRef<Record<string, { x: number; width: number }>>({});
   const [layoutTick, setLayoutTick] = useState(0);
   const pillX = useRef(new Animated.Value(0)).current;
   const pillW = useRef(new Animated.Value(0)).current;
   const pillReadyRef = useRef(false);
   const listAnim = useRef(new Animated.Value(1)).current;
+  const slideDirRef = useRef<1 | -1>(1);
+  const swipeOffsetAnim = useRef(new Animated.Value(0)).current;
+  const swipeStartXRef = useRef(0);
+  const [swipeHint, setSwipeHint] = useState<{
+    direction: 1 | -1;
+    targetLabel: string;
+    ready: boolean;
+  } | null>(null);
+  const swipeHintRef = useRef<{
+    direction: 1 | -1;
+    targetLabel: string;
+    ready: boolean;
+  } | null>(null);
 
   useEffect(() => {
     const rect = chipLayoutsRef.current[selectedFolder];
     if (!rect || rect.width <= 0) return;
+    folderScrollRef.current?.scrollTo({
+      x: Math.max(0, rect.x - 24),
+      animated: true,
+    });
     if (!pillReadyRef.current) {
       pillReadyRef.current = true;
       pillX.setValue(rect.x);
@@ -119,6 +144,115 @@ export default function FavoritesScreen() {
     [session]
   );
 
+  const switchToFolder = useCallback(
+    (targetFolderId: string, explicitDir?: 1 | -1) => {
+      if (targetFolderId === selectedFolder) return;
+      const curIdx = folders.findIndex((f) => f.id === selectedFolder);
+      const nextIdx = folders.findIndex((f) => f.id === targetFolderId);
+      slideDirRef.current = explicitDir ?? (nextIdx >= curIdx ? 1 : -1);
+      setSelectedFolder(targetFolderId);
+      animateListSwitch();
+      loadFavorites(targetFolderId, 1, false);
+    },
+    [selectedFolder, folders, animateListSwitch, loadFavorites]
+  );
+
+  const swipeStateRef = useRef({
+    folders,
+    selectedFolder,
+    switchToFolder,
+  });
+  swipeStateRef.current = { folders, selectedFolder, switchToFolder };
+
+  const resetSwipeVisual = useCallback(() => {
+    if (swipeHintRef.current !== null) {
+      swipeHintRef.current = null;
+      setSwipeHint(null);
+    }
+    Animated.spring(swipeOffsetAnim, {
+      toValue: 0,
+      useNativeDriver: true,
+      speed: 24,
+      bounciness: 4,
+    }).start();
+  }, [swipeOffsetAnim]);
+
+  const handleSwipeBegin = useCallback((e: { absoluteX: number }) => {
+    swipeStartXRef.current = e.absoluteX;
+  }, []);
+
+  const handleSwipeUpdate = useCallback(
+    (e: { translationX: number }) => {
+      const { folders: list, selectedFolder: curId } = swipeStateRef.current;
+      if (list.length <= 1) return;
+      const screenW = Dimensions.get('window').width;
+      if (swipeStartXRef.current < 18 || swipeStartXRef.current > screenW - 18) return;
+      const dx = e.translationX;
+      const clamped = Math.max(-42, Math.min(42, dx * 0.32));
+      swipeOffsetAnim.setValue(clamped);
+
+      if (Math.abs(dx) < 16) return;
+      const curIdx = Math.max(0, list.findIndex((f) => f.id === curId));
+      const direction: 1 | -1 = dx < 0 ? 1 : -1;
+      const nextIdx =
+        direction === 1
+          ? (curIdx + 1) % list.length
+          : (curIdx - 1 + list.length) % list.length;
+      const targetLabel = list[nextIdx]?.name || '';
+      const ready = Math.abs(dx) >= 52;
+      const prev = swipeHintRef.current;
+      if (
+        !prev ||
+        prev.direction !== direction ||
+        prev.targetLabel !== targetLabel ||
+        prev.ready !== ready
+      ) {
+        const nextHint = { direction, targetLabel, ready };
+        swipeHintRef.current = nextHint;
+        setSwipeHint(nextHint);
+      }
+    },
+    [swipeOffsetAnim]
+  );
+
+  const handleSwipeDeactivate = useCallback(
+    (e: { translationX: number; velocityX: number; canceled: boolean }) => {
+      resetSwipeVisual();
+      if (e.canceled) return;
+      const { folders: list, selectedFolder: curId, switchToFolder: goFolder } = swipeStateRef.current;
+      if (list.length <= 1) return;
+      const screenW = Dimensions.get('window').width;
+      if (swipeStartXRef.current < 18 || swipeStartXRef.current > screenW - 18) return;
+      const curIdx = Math.max(0, list.findIndex((f) => f.id === curId));
+      const resolved = resolveCyclicSwipeIndex(
+        e.translationX,
+        e.velocityX / 1000,
+        curIdx,
+        list.length
+      );
+      if (resolved && list[resolved.nextIndex]) {
+        goFolder(list[resolved.nextIndex].id, resolved.direction);
+      }
+    },
+    [resetSwipeVisual]
+  );
+
+  const swipePanConfig = useMemo(
+    () => ({
+      disableReanimated: true as const,
+      runOnJS: true,
+      activeOffsetX: [-18, 18] as [number, number],
+      failOffsetY: [-18, 18] as [number, number],
+      onBegin: handleSwipeBegin,
+      onUpdate: handleSwipeUpdate,
+      onDeactivate: handleSwipeDeactivate,
+      onFinalize: resetSwipeVisual,
+    }),
+    [handleSwipeBegin, handleSwipeUpdate, handleSwipeDeactivate, resetSwipeVisual]
+  );
+
+  const swipeGesture = usePanGesture(swipePanConfig);
+
   useFocusEffect(
     useCallback(() => {
       if (session) {
@@ -169,7 +303,12 @@ export default function FavoritesScreen() {
     <View style={[styles.container, { backgroundColor: palette.background }]}>
       {folders.length > 1 ? (
         <View style={[styles.folderBar, { backgroundColor: palette.surface, borderBottomColor: palette.divider }]}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.folderRow}>
+          <ScrollView
+            ref={folderScrollRef}
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.folderRow}
+          >
             {/* Spring-animated sliding active crimson pill */}
             <Animated.View
               pointerEvents="none"
@@ -195,12 +334,7 @@ export default function FavoritesScreen() {
                       setLayoutTick((n) => n + 1);
                     }
                   }}
-                  onPress={() => {
-                    if (f.id === selectedFolder) return;
-                    setSelectedFolder(f.id);
-                    animateListSwitch();
-                    loadFavorites(f.id, 1, false);
-                  }}
+                  onPress={() => switchToFolder(f.id)}
                   style={[
                     styles.folderChip,
                     {
@@ -210,9 +344,9 @@ export default function FavoritesScreen() {
                   ]}
                 >
                   <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
                     style={[
                       styles.folderText,
-                      !active && subtleOutline,
                       { color: active ? palette.accentText : palette.textSecondary },
                     ]}
                   >
@@ -226,6 +360,7 @@ export default function FavoritesScreen() {
         </View>
       ) : null}
 
+      <GestureDetector gesture={swipeGesture}>
       <Animated.View
         style={[
           styles.animatedBody,
@@ -233,10 +368,13 @@ export default function FavoritesScreen() {
             opacity: listAnim,
             transform: [
               {
-                translateY: listAnim.interpolate({
-                  inputRange: [0, 1],
-                  outputRange: [10, 0],
-                }),
+                translateX: Animated.add(
+                  listAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [slideDirRef.current * 22, 0],
+                  }),
+                  swipeOffsetAnim
+                ),
               },
             ],
           },
@@ -246,18 +384,18 @@ export default function FavoritesScreen() {
           <View style={styles.center}>
             <View style={[styles.emptyPill, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
               <ActivityIndicator size="large" color={palette.accent} />
-              <Text style={[styles.hintText, subtleOutline, { color: palette.textSecondary }]}>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.hintText, subtleOutline, { color: palette.textSecondary }]}>
                 正在加载收藏夹…
               </Text>
             </View>
           </View>
         ) : (
-          <FlatList
+          <GHFlatList
             data={threads}
             keyExtractor={(item, index) => `${item.tid}_${index}`}
             contentContainerStyle={threads.length === 0 ? styles.emptyList : styles.listContent}
             refreshControl={
-              <RefreshControl
+              <GHRefreshControl
                 refreshing={refreshing}
                 onRefresh={async () => {
                   setRefreshing(true);
@@ -305,6 +443,48 @@ export default function FavoritesScreen() {
           />
         )}
       </Animated.View>
+      </GestureDetector>
+
+      {/* Cyclic Swipe Target Feedback Pill */}
+      {swipeHint ? (
+        <View pointerEvents="none" style={styles.swipeHintOverlay}>
+          <View
+            style={[
+              styles.swipeHintPill,
+              getCardShadow(palette, 'glass'),
+              {
+                backgroundColor: palette.glassStrongBg,
+                borderColor: swipeHint.ready ? palette.accent : palette.glassBorder,
+              },
+            ]}
+          >
+            {swipeHint.direction === -1 ? (
+              <Ionicons
+                name="chevron-back"
+                size={16}
+                color={swipeHint.ready ? palette.accent : palette.textSecondary}
+              />
+            ) : null}
+            <Text
+              {...ANDROID_SAFE_TEXT_PROPS}
+              style={[
+                styles.swipeHintText,
+                { color: swipeHint.ready ? palette.accent : palette.text },
+              ]}
+              numberOfLines={1}
+            >
+              {swipeHint.ready ? `松手切到「${swipeHint.targetLabel}」` : `继续滑动 → ${swipeHint.targetLabel}`}
+            </Text>
+            {swipeHint.direction === 1 ? (
+              <Ionicons
+                name="chevron-forward"
+                size={16}
+                color={swipeHint.ready ? palette.accent : palette.textSecondary}
+              />
+            ) : null}
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -338,6 +518,7 @@ const styles = StyleSheet.create({
   folderText: {
     fontSize: 13,
     fontWeight: '700',
+    paddingHorizontal: 2,
   },
   animatedBody: {
     flex: 1,
@@ -369,7 +550,31 @@ const styles = StyleSheet.create({
   hintText: {
     fontSize: 14,
     textAlign: 'center',
-    fontWeight: '600',
+    fontWeight: '500',
+  },
+  swipeHintOverlay: {
+    position: 'absolute',
+    top: '44%',
+    left: 20,
+    right: 20,
+    alignItems: 'center',
+    zIndex: 25,
+  },
+  swipeHintPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    maxWidth: '90%',
+    paddingHorizontal: 15,
+    paddingVertical: 9,
+    borderRadius: 20,
+    borderWidth: 1.2,
+  },
+  swipeHintText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    paddingHorizontal: 2,
+    flexShrink: 1,
   },
   loadMoreBtn: {
     margin: 14,

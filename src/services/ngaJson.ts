@@ -438,6 +438,25 @@ export function resolveSwipePageTarget(
   return null;
 }
 
+export function resolveCyclicSwipeIndex(
+  dx: number,
+  vx: number,
+  currentIndex: number,
+  count: number
+): { nextIndex: number; direction: 1 | -1 } | null {
+  if (count <= 1) return null;
+  const safeCur = ((currentIndex % count) + count) % count;
+  const isSwipeNext = dx <= -52 || (dx <= -26 && vx <= -0.32);
+  const isSwipePrev = dx >= 52 || (dx >= 26 && vx >= 0.32);
+  if (isSwipeNext) {
+    return { nextIndex: (safeCur + 1) % count, direction: 1 };
+  }
+  if (isSwipePrev) {
+    return { nextIndex: (safeCur - 1 + count) % count, direction: -1 };
+  }
+  return null;
+}
+
 export function computeDialedPage(
   rawDigits: string,
   currentPage: number,

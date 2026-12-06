@@ -33,6 +33,7 @@ import {
   MIN_CARD_OPACITY,
   SOLID_WALLPAPER_PRESETS,
 } from '@/constants/ngaTheme';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { CATGIRL_WALLPAPER_PRESETS } from '@/constants/wallpapers';
 import { useApp } from '@/context/AppContext';
 import type { ThemePreference } from '@/types/nga';
@@ -524,12 +525,12 @@ export default function ProfileScreen() {
                     ) : null}
                   </View>
                   <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
                     style={[
                       styles.wallpaperName,
-                      subtleOutline,
                       {
                         color: selected ? palette.accent : palette.textSecondary,
-                        fontWeight: selected ? '800' : '600',
+                        fontWeight: selected ? '700' : '400',
                       },
                     ]}
                     numberOfLines={1}
@@ -558,10 +559,10 @@ export default function ProfileScreen() {
                   </View>
                 </View>
                 <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
                   style={[
                     styles.wallpaperName,
-                    subtleOutline,
-                    { color: palette.accent, fontWeight: '800' },
+                    { color: palette.accent, fontWeight: '700' },
                   ]}
                   numberOfLines={1}
                 >
@@ -604,12 +605,12 @@ export default function ProfileScreen() {
                     ]}
                   />
                   <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
                     style={[
                       styles.solidLabel,
-                      subtleOutline,
                       {
                         color: selected ? palette.accent : palette.textSecondary,
-                        fontWeight: selected ? '800' : '600',
+                        fontWeight: selected ? '700' : '400',
                       },
                     ]}
                     numberOfLines={1}
@@ -693,7 +694,7 @@ export default function ProfileScreen() {
         <MenuRow
           icon="globe-outline"
           title="打开 NGA 网页原站"
-          subtitle="https://bbs.nga.cn · 客户端 v1.1.1"
+          subtitle="https://bbs.nga.cn · 客户端 v1.1.2"
           onPress={() => WebBrowser.openBrowserAsync('https://bbs.nga.cn').catch(() => undefined)}
         />
       </View>
@@ -838,8 +839,8 @@ function MenuRow({
         <Ionicons name={icon} size={18} color={palette.accent} />
       </View>
       <View style={styles.menuText}>
-        <Text style={[styles.menuTitle, getTextOutlineStyle(palette, 'subtle'), { color: palette.text }]}>{title}</Text>
-        <Text style={[styles.menuSub, getTextOutlineStyle(palette, 'subtle'), { color: palette.textMuted }]}>{subtitle}</Text>
+        <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.menuTitle, { color: palette.text }]}>{title}</Text>
+        <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.menuSub, { color: palette.textMuted }]}>{subtitle}</Text>
       </View>
       <Ionicons name="chevron-forward" size={18} color={palette.textMuted} />
     </Pressable>
@@ -1043,7 +1044,7 @@ const styles = StyleSheet.create({
   },
   collapsibleSummary: {
     fontSize: 11.5,
-    fontWeight: '600',
+    fontWeight: '500',
   },
   expandBadge: {
     flexDirection: 'row',
@@ -1112,6 +1113,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   wallpaperName: {
+    width: '100%',
     fontSize: 11,
     textAlign: 'center',
   },
@@ -1136,6 +1138,7 @@ const styles = StyleSheet.create({
   },
   solidLabel: {
     fontSize: 12,
+    paddingRight: 2,
   },
   opacityBlock: {
     borderTopWidth: StyleSheet.hairlineWidth,
@@ -1153,7 +1156,7 @@ const styles = StyleSheet.create({
   },
   resetLink: {
     fontSize: 11.5,
-    fontWeight: '600',
+    fontWeight: '500',
     textDecorationLine: 'underline',
   },
   sliderRow: {
@@ -1239,7 +1242,7 @@ const styles = StyleSheet.create({
   },
   menuTitle: {
     fontSize: 14,
-    fontWeight: '600',
+    fontWeight: '700',
   },
   menuSub: {
     fontSize: 12,

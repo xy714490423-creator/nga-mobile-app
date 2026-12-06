@@ -12,7 +12,7 @@ interface BoardIconProps {
   icon?: string;
   size?: number;
   borderRadius?: number;
-  variant?: 'tile' | 'plain' | 'circle';
+  variant?: 'tile' | 'plain' | 'circle' | 'bare';
   tilePadding?: number;
 }
 
@@ -45,7 +45,9 @@ export function BoardIcon({
       ? imgSize / 2
       : variant === 'tile'
         ? Math.max(6, radius - 3)
-        : Math.max(3, radius - 1);
+        : variant === 'bare'
+          ? radius
+          : Math.max(3, radius - 1);
 
   return (
     <View
@@ -55,9 +57,19 @@ export function BoardIcon({
           width: size,
           height: size,
           borderRadius: radius,
-          backgroundColor: variant === 'tile' ? palette.iconTileBg : palette.surfaceAlt,
-          borderColor: variant === 'tile' ? palette.glassBorder : palette.border,
-          borderWidth: 1,
+          backgroundColor:
+            variant === 'bare'
+              ? 'transparent'
+              : variant === 'tile'
+                ? palette.iconTileBg
+                : palette.surfaceAlt,
+          borderColor:
+            variant === 'bare'
+              ? 'transparent'
+              : variant === 'tile'
+                ? palette.glassBorder
+                : palette.border,
+          borderWidth: variant === 'bare' ? 0 : 1,
         },
       ]}
     >

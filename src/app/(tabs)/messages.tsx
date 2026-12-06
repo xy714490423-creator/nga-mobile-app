@@ -1,27 +1,33 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Animated,
-  FlatList,
+  Dimensions,
   Modal,
   Pressable,
-  RefreshControl,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import {
+  FlatList as GHFlatList,
+  GestureDetector,
+  RefreshControl as GHRefreshControl,
+  usePanGesture,
+} from 'react-native-gesture-handler';
 
 import { AuthRequiredCard } from '@/components/AuthRequiredCard';
 import { GlassSurface } from '@/components/GlassSurface';
 import { ThreadRow } from '@/components/ThreadRow';
 import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { NgaApiError, ngaApi } from '@/services/ngaApi';
-import { formatNgaTime } from '@/services/ngaJson';
+import { formatNgaTime, resolveCyclicSwipeIndex } from '@/services/ngaJson';
 import type { NgaPmThread, NgaReplyNotification, NgaThreadItem } from '@/types/nga';
 
 type MsgTab = 'repliesToMe' | 'pms' | 'myReplies' | 'myThreads';
@@ -63,12 +69,24 @@ export default function MessagesScreen() {
   const [pmContent, setPmContent] = useState('');
   const [sendingPm, setSendingPm] = useState(false);
 
-  // Spring animated segmented indicator + content transition
+  // Spring animated segmented indicator + directional content transition + cyclic swipe
   const [trackWidth, setTrackWidth] = useState(0);
   const segX = useRef(new Animated.Value(0)).current;
   const segReadyRef = useRef(false);
   const contentAnim = useRef(new Animated.Value(1)).current;
-  const prevTabIdxRef = useRef(0);
+  const slideDirRef = useRef<1 | -1>(1);
+  const swipeOffsetAnim = useRef(new Animated.Value(0)).current;
+  const swipeStartXRef = useRef(0);
+  const [swipeHint, setSwipeHint] = useState<{
+    direction: 1 | -1;
+    targetLabel: string;
+    ready: boolean;
+  } | null>(null);
+  const swipeHintRef = useRef<{
+    direction: 1 | -1;
+    targetLabel: string;
+    ready: boolean;
+  } | null>(null);
 
   const activeIdx = SEG_TABS.findIndex((t) => t.key === activeTab);
   const segWidth = trackWidth > 6 ? (trackWidth - 6) / SEG_TABS.length : 0;
@@ -158,6 +176,109 @@ export default function MessagesScreen() {
     [session, syncUnreadCountFromItems]
   );
 
+  const handleSwitchTab = useCallback(
+    (nextTab: MsgTab, nextIdx: number, explicitDir?: 1 | -1) => {
+      if (nextTab === activeTab) return;
+      slideDirRef.current = explicitDir ?? (nextIdx >= activeIdx ? 1 : -1);
+      setActiveTab(nextTab);
+      animateContentSwitch();
+      loadData(nextTab, 1, false);
+    },
+    [activeTab, activeIdx, animateContentSwitch, loadData]
+  );
+
+  const swipeStateRef = useRef({
+    activeIdx,
+    handleSwitchTab,
+  });
+  swipeStateRef.current = { activeIdx, handleSwitchTab };
+
+  const resetSwipeVisual = useCallback(() => {
+    if (swipeHintRef.current !== null) {
+      swipeHintRef.current = null;
+      setSwipeHint(null);
+    }
+    Animated.spring(swipeOffsetAnim, {
+      toValue: 0,
+      useNativeDriver: true,
+      speed: 24,
+      bounciness: 4,
+    }).start();
+  }, [swipeOffsetAnim]);
+
+  const handleSwipeBegin = useCallback((e: { absoluteX: number }) => {
+    swipeStartXRef.current = e.absoluteX;
+  }, []);
+
+  const handleSwipeUpdate = useCallback(
+    (e: { translationX: number }) => {
+      const screenW = Dimensions.get('window').width;
+      if (swipeStartXRef.current < 18 || swipeStartXRef.current > screenW - 18) return;
+      const dx = e.translationX;
+      const clamped = Math.max(-42, Math.min(42, dx * 0.32));
+      swipeOffsetAnim.setValue(clamped);
+
+      if (Math.abs(dx) < 16) return;
+      const cur = swipeStateRef.current.activeIdx;
+      const direction: 1 | -1 = dx < 0 ? 1 : -1;
+      const nextIdx =
+        direction === 1
+          ? (cur + 1) % SEG_TABS.length
+          : (cur - 1 + SEG_TABS.length) % SEG_TABS.length;
+      const targetLabel = SEG_TABS[nextIdx].label;
+      const ready = Math.abs(dx) >= 52;
+      const prev = swipeHintRef.current;
+      if (
+        !prev ||
+        prev.direction !== direction ||
+        prev.targetLabel !== targetLabel ||
+        prev.ready !== ready
+      ) {
+        const nextHint = { direction, targetLabel, ready };
+        swipeHintRef.current = nextHint;
+        setSwipeHint(nextHint);
+      }
+    },
+    [swipeOffsetAnim]
+  );
+
+  const handleSwipeDeactivate = useCallback(
+    (e: { translationX: number; velocityX: number; canceled: boolean }) => {
+      resetSwipeVisual();
+      if (e.canceled) return;
+      const screenW = Dimensions.get('window').width;
+      if (swipeStartXRef.current < 18 || swipeStartXRef.current > screenW - 18) return;
+      const { activeIdx: cur, handleSwitchTab: switchTab } = swipeStateRef.current;
+      const resolved = resolveCyclicSwipeIndex(
+        e.translationX,
+        e.velocityX / 1000,
+        cur,
+        SEG_TABS.length
+      );
+      if (resolved) {
+        const target = SEG_TABS[resolved.nextIndex];
+        switchTab(target.key, resolved.nextIndex, resolved.direction);
+      }
+    },
+    [resetSwipeVisual]
+  );
+
+  const swipePanConfig = useMemo(
+    () => ({
+      disableReanimated: true as const,
+      runOnJS: true,
+      activeOffsetX: [-18, 18] as [number, number],
+      failOffsetY: [-18, 18] as [number, number],
+      onBegin: handleSwipeBegin,
+      onUpdate: handleSwipeUpdate,
+      onDeactivate: handleSwipeDeactivate,
+      onFinalize: resetSwipeVisual,
+    }),
+    [handleSwipeBegin, handleSwipeUpdate, handleSwipeDeactivate, resetSwipeVisual]
+  );
+
+  const swipeGesture = usePanGesture(swipePanConfig);
+
   useFocusEffect(
     useCallback(() => {
       if (session) {
@@ -235,15 +356,7 @@ export default function MessagesScreen() {
     }
   };
 
-  const handleSwitchTab = (nextTab: MsgTab, nextIdx: number) => {
-    if (nextTab === activeTab) return;
-    prevTabIdxRef.current = activeIdx;
-    setActiveTab(nextTab);
-    animateContentSwitch();
-    loadData(nextTab, 1, false);
-  };
-
-  const slideDir = activeIdx >= prevTabIdxRef.current ? 1 : -1;
+  const slideDir = slideDirRef.current;
   const unreadPmCount = pmThreads.filter((p) => p.isUnread).length;
 
   return (
@@ -288,12 +401,12 @@ export default function MessagesScreen() {
               >
                 <View style={styles.segLabelRow}>
                   <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
                     style={[
                       styles.segText,
-                      subtleOutline,
                       {
                         color: active ? palette.accent : palette.textSecondary,
-                        fontWeight: active ? '800' : '700',
+                        fontWeight: active ? '700' : '500',
                       },
                     ]}
                     numberOfLines={1}
@@ -337,7 +450,8 @@ export default function MessagesScreen() {
         </View>
       ) : null}
 
-      {/* Animated Tab Body */}
+      {/* Animated Tab Body with Cyclic Left/Right Swipe */}
+      <GestureDetector gesture={swipeGesture}>
       <Animated.View
         style={[
           styles.animatedBody,
@@ -345,10 +459,13 @@ export default function MessagesScreen() {
             opacity: contentAnim,
             transform: [
               {
-                translateX: contentAnim.interpolate({
-                  inputRange: [0, 1],
-                  outputRange: [slideDir * 14, 0],
-                }),
+                translateX: Animated.add(
+                  contentAnim.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [slideDir * 22, 0],
+                  }),
+                  swipeOffsetAnim
+                ),
               },
             ],
           },
@@ -363,18 +480,18 @@ export default function MessagesScreen() {
           <View style={styles.center}>
             <View style={[styles.emptyPill, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
               <ActivityIndicator size="large" color={palette.accent} />
-              <Text style={[styles.hintText, subtleOutline, { color: palette.textSecondary }]}>
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.hintText, subtleOutline, { color: palette.textSecondary }]}>
                 正在加载…
               </Text>
             </View>
           </View>
         ) : activeTab === 'repliesToMe' ? (
-          <FlatList
+          <GHFlatList
             data={notifications}
             keyExtractor={(item) => item.id}
             contentContainerStyle={notifications.length === 0 ? styles.emptyList : styles.listContent}
             refreshControl={
-              <RefreshControl
+              <GHRefreshControl
                 refreshing={refreshing}
                 onRefresh={async () => {
                   setRefreshing(true);
@@ -469,12 +586,12 @@ export default function MessagesScreen() {
             }
           />
         ) : activeTab === 'pms' ? (
-          <FlatList
+          <GHFlatList
             data={pmThreads}
             keyExtractor={(item) => `pm_${item.mid}`}
             contentContainerStyle={pmThreads.length === 0 ? styles.emptyList : styles.listContent}
             refreshControl={
-              <RefreshControl
+              <GHRefreshControl
                 refreshing={refreshing}
                 onRefresh={async () => {
                   setRefreshing(true);
@@ -556,12 +673,12 @@ export default function MessagesScreen() {
             }
           />
         ) : (
-          <FlatList
+          <GHFlatList
             data={myThreads}
             keyExtractor={(item, idx) => `${item.tid}_${item.replySnippet?.pid || 0}_${idx}`}
             contentContainerStyle={myThreads.length === 0 ? styles.emptyList : styles.listContent}
             refreshControl={
-              <RefreshControl
+              <GHRefreshControl
                 refreshing={refreshing}
                 onRefresh={async () => {
                   setRefreshing(true);
@@ -612,6 +729,47 @@ export default function MessagesScreen() {
           />
         )}
       </Animated.View>
+      </GestureDetector>
+
+      {/* Cyclic Swipe Target Feedback Pill */}
+      {swipeHint ? (
+        <View pointerEvents="none" style={styles.swipeHintOverlay}>
+          <View
+            style={[
+              styles.swipeHintPill,
+              getCardShadow(palette, 'glass'),
+              {
+                backgroundColor: palette.glassStrongBg,
+                borderColor: swipeHint.ready ? palette.accent : palette.glassBorder,
+              },
+            ]}
+          >
+            {swipeHint.direction === -1 ? (
+              <Ionicons
+                name="chevron-back"
+                size={16}
+                color={swipeHint.ready ? palette.accent : palette.textSecondary}
+              />
+            ) : null}
+            <Text
+              {...ANDROID_SAFE_TEXT_PROPS}
+              style={[
+                styles.swipeHintText,
+                { color: swipeHint.ready ? palette.accent : palette.text },
+              ]}
+            >
+              {swipeHint.ready ? `松手切到「${swipeHint.targetLabel}」` : `继续滑动 → ${swipeHint.targetLabel}`}
+            </Text>
+            {swipeHint.direction === 1 ? (
+              <Ionicons
+                name="chevron-forward"
+                size={16}
+                color={swipeHint.ready ? palette.accent : palette.textSecondary}
+              />
+            ) : null}
+          </View>
+        </View>
+      ) : null}
 
       {/* Compose New PM Modal */}
       <Modal
@@ -720,6 +878,7 @@ const styles = StyleSheet.create({
   },
   segText: {
     fontSize: 12.5,
+    paddingHorizontal: 2,
   },
   miniDot: {
     width: 6,
@@ -790,7 +949,29 @@ const styles = StyleSheet.create({
   hintText: {
     fontSize: 14,
     textAlign: 'center',
-    fontWeight: '600',
+    fontWeight: '500',
+  },
+  swipeHintOverlay: {
+    position: 'absolute',
+    top: '44%',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 25,
+  },
+  swipeHintPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 15,
+    paddingVertical: 9,
+    borderRadius: 20,
+    borderWidth: 1.2,
+  },
+  swipeHintText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    paddingHorizontal: 2,
   },
   notiCard: {
     marginHorizontal: 12,

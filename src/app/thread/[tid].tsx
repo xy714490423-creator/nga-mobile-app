@@ -30,6 +30,7 @@ import { GlassSurface } from '@/components/GlassSurface';
 import { ImageViewerModal } from '@/components/ImageViewerModal';
 import { PageDialModal } from '@/components/PageDialModal';
 import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { extractImagesFromBbNodes, parseBbCode } from '@/services/bbcodeParser';
 import { ngaApi } from '@/services/ngaApi';
@@ -575,7 +576,7 @@ export default function ThreadDetailScreen() {
                   { backgroundColor: palette.surface, borderBottomColor: palette.divider },
                 ]}
               >
-                <Text selectable style={[styles.threadTitle, textOutline, { color: palette.text }]}>
+                <Text {...ANDROID_SAFE_TEXT_PROPS} selectable style={[styles.threadTitle, textOutline, { color: palette.text }]}>
                   {detail.subject}
                 </Text>
                 <View style={styles.threadMetaRow}>
@@ -635,16 +636,16 @@ export default function ThreadDetailScreen() {
 
                   <View style={styles.floorAuthorBox}>
                     <View style={styles.authorNameLine}>
-                      <Text style={[styles.authorName, textOutline, { color: palette.text }]} numberOfLines={1}>
+                      <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.authorName, textOutline, { color: palette.text }]} numberOfLines={1}>
                         {item.author}
                       </Text>
                       {isOp ? (
                         <View style={[styles.opBadge, { backgroundColor: palette.badgeOp }]}>
-                          <Text style={styles.opBadgeText}>楼主</Text>
+                          <Text {...ANDROID_SAFE_TEXT_PROPS} style={styles.opBadgeText}>楼主</Text>
                         </View>
                       ) : null}
                       {cleanHonorLabel(item.authorGroup) ? (
-                        <Text style={[styles.groupTag, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
+                        <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.groupTag, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
                           {cleanHonorLabel(item.authorGroup)}
                         </Text>
                       ) : null}
@@ -658,7 +659,7 @@ export default function ThreadDetailScreen() {
                   </View>
 
                   <View style={[styles.louPill, { backgroundColor: palette.surfaceAlt }]}>
-                    <Text style={[styles.louText, subtleOutline, { color: palette.textSecondary }]}>
+                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.louText, { color: palette.textSecondary }]}>
                       {item.lou === 0 ? '主楼' : `#${item.lou}`}
                     </Text>
                   </View>
@@ -1134,7 +1135,8 @@ const styles = StyleSheet.create({
   },
   floorActionText: {
     fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '700',
+    paddingRight: 1,
   },
   swipeHintOverlay: {
     position: 'absolute',

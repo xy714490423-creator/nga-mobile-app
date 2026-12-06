@@ -21,6 +21,7 @@ import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { GlassSurface } from '@/components/GlassSurface';
 import { ThreadRow } from '@/components/ThreadRow';
 import { getTextOutlineStyle } from '@/constants/ngaTheme';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { ngaApi } from '@/services/ngaApi';
 import { ngaStorage } from '@/services/storage';
@@ -440,9 +441,9 @@ export default function BoardScreen() {
                   ]}
                 >
                   <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
                     style={[
                       styles.filterText,
-                      !active && subtleOutline,
                       { color: active ? '#FFFFFF' : palette.textSecondary },
                     ]}
                   >
@@ -469,9 +470,9 @@ export default function BoardScreen() {
               ]}
             >
               <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
                 style={[
                   styles.subTriggerText,
-                  subtleOutline,
                   { color: hiddenSubKeys.size > 0 ? palette.gold : palette.textSecondary },
                 ]}
               >
@@ -517,7 +518,10 @@ export default function BoardScreen() {
                     size={16}
                     borderRadius={4}
                   />
-                  <Text style={[styles.subText, subtleOutline, { color: palette.textSecondary }]}>
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={[styles.subText, { color: palette.textSecondary }]}
+                  >
                     {sf.name}
                   </Text>
                 </View>
@@ -803,6 +807,7 @@ const styles = StyleSheet.create({
   filterText: {
     fontSize: 12,
     fontWeight: '700',
+    paddingHorizontal: 1,
   },
   subTriggerBtn: {
     flexDirection: 'row',
@@ -830,7 +835,8 @@ const styles = StyleSheet.create({
   },
   subText: {
     fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '500',
+    paddingRight: 2,
   },
   animatedListHost: {
     flex: 1,
@@ -861,7 +867,7 @@ const styles = StyleSheet.create({
   hintText: {
     fontSize: 14,
     textAlign: 'center',
-    fontWeight: '600',
+    fontWeight: '500',
   },
   retryBtn: {
     borderWidth: 1,

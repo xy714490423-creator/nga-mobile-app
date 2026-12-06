@@ -18,6 +18,7 @@ import {
 
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { getTextOutlineStyle } from '@/constants/ngaTheme';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { QUICK_SMILE_KEYS } from '@/constants/smiles';
 import { useApp } from '@/context/AppContext';
 import { bbCodeToPlainPreview } from '@/services/bbcodeParser';
@@ -481,7 +482,11 @@ export default function ComposeScreen() {
                 style={[styles.smileCell, { backgroundColor: palette.surfaceAlt }]}
               >
                 <ExpoImage source={{ uri: s.url }} style={styles.smileIcon} contentFit="contain" />
-                <Text style={[styles.smileLabel, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[styles.smileLabel, { color: palette.textMuted }]}
+                  numberOfLines={1}
+                >
                   {s.label}
                 </Text>
               </Pressable>
@@ -636,6 +641,8 @@ const styles = StyleSheet.create({
     height: 30,
   },
   smileLabel: {
+    width: '100%',
+    textAlign: 'center',
     fontSize: 10,
   },
 });
