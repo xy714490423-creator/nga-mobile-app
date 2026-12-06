@@ -400,11 +400,13 @@ function BbNodeList({
   onBoardPress?: (fid: string, stid?: string, label?: string) => void;
   compact?: boolean;
 }) {
-  const { palette } = useApp();
+  const { palette, fontScale } = useApp();
+  const baseFontSize = Math.round((compact ? 13 : 15) * fontScale * 10) / 10;
+  const baseLineHeight = Math.round((compact ? 20 : 23) * fontScale * 10) / 10;
   const baseTextStyle: TextStyle = {
     color: palette.text,
-    fontSize: compact ? 13 : 15,
-    lineHeight: compact ? 20 : 23,
+    fontSize: baseFontSize,
+    lineHeight: baseLineHeight,
     ...getTextOutlineStyle(palette, 'normal'),
   };
 
@@ -465,12 +467,12 @@ function BbNodeList({
       case 'heading':
         elements.push(
           <View key={`h_${idx}`} style={[styles.headingBox, { borderBottomColor: palette.accent }]}>
-            <Text style={[styles.headingText, { color: palette.text }]}>
+            <Text style={[styles.headingText, { color: palette.text, fontSize: Math.round(16 * fontScale * 10) / 10, lineHeight: Math.round(23 * fontScale * 10) / 10 }]}>
               {node.children.map((c, ci) =>
                 renderInlineNode(
                   c,
                   `h_${idx}_${ci}`,
-                  { ...baseTextStyle, fontSize: 16, fontWeight: '700' },
+                  { ...baseTextStyle, fontSize: Math.round(16 * fontScale * 10) / 10, fontWeight: '700' },
                   palette,
                   onThreadPress,
                   onBoardPress
@@ -545,7 +547,18 @@ function BbNodeList({
               { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
             ]}
           >
-            <Text selectable style={[styles.codeText, getTextOutlineStyle(palette, 'subtle'), { color: palette.text }]}>
+            <Text
+              selectable
+              style={[
+                styles.codeText,
+                getTextOutlineStyle(palette, 'subtle'),
+                {
+                  color: palette.text,
+                  fontSize: Math.round(12.5 * fontScale * 10) / 10,
+                  lineHeight: Math.round(18 * fontScale * 10) / 10,
+                },
+              ]}
+            >
               {node.code}
             </Text>
           </View>

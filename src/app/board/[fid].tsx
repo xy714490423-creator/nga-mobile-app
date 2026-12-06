@@ -70,6 +70,99 @@ export default function BoardScreen() {
   const listRef = useRef<React.ComponentRef<typeof GHFlatList<NgaThreadItem>>>(null);
   const loadingMoreRef = useRef(false);
   const loadedTidsRef = useRef<Set<number>>(new Set());
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+
+  // Visible-item lazy thumbnail enrichment for login-gated boards (e.g. fid=843 国际新闻)
+  // where official app_api.php rejects cookie-only auth and returns no preview images.
+  const thumbAttemptedRef = useRef<Set<number>>(new Set());
+  const thumbQueueRef = useRef<number[]>([]);
+  const activeThumbWorkersRef = useRef(0);
+  const thumbEpochRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      thumbEpochRef.current += 1;
+      thumbQueueRef.current = [];
+    };
+  }, []);
+
+  const pumpThumbQueue = useCallback(() => {
+    const MAX_WORKERS = 2;
+    const epoch = thumbEpochRef.current;
+    while (activeThumbWorkersRef.current < MAX_WORKERS && thumbQueueRef.current.length > 0) {
+      const nextTid = thumbQueueRef.current.shift();
+      if (!nextTid) continue;
+      activeThumbWorkersRef.current += 1;
+      ngaApi
+        .fetchThreadPreviewThumbnails(nextTid, sessionRef.current)
+        .then((hit) => {
+          if (!mountedRef.current || thumbEpochRef.current !== epoch || !hit) return;
+          setThreads((prev) => {
+            let changed = false;
+            const next = prev.map((t) => {
+              if (t.tid !== nextTid || t.previewImages?.length) return t;
+              changed = true;
+              return {
+                ...t,
+                previewImages: hit.urls,
+                totalImageCount: hit.total,
+              };
+            });
+            return changed ? next : prev;
+          });
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          activeThumbWorkersRef.current = Math.max(0, activeThumbWorkersRef.current - 1);
+          if (mountedRef.current && thumbEpochRef.current === epoch) {
+            pumpThumbQueue();
+          }
+        });
+    }
+  }, []);
+
+  const enqueueLazyThumbnails = useCallback(
+    (items: NgaThreadItem[]) => {
+      let added = false;
+      for (const item of items) {
+        if (
+          !item ||
+          item.isCollection ||
+          item.previewImages?.length ||
+          (item.type & 8192) === 0 ||
+          thumbAttemptedRef.current.has(item.tid)
+        ) {
+          continue;
+        }
+        thumbAttemptedRef.current.add(item.tid);
+        thumbQueueRef.current.push(item.tid);
+        added = true;
+      }
+      if (added) {
+        pumpThumbQueue();
+      }
+    },
+    [pumpThumbQueue]
+  );
+
+  const enqueueLazyThumbnailsRef = useRef(enqueueLazyThumbnails);
+  enqueueLazyThumbnailsRef.current = enqueueLazyThumbnails;
+
+  const viewabilityConfigRef = useRef({ itemVisiblePercentThreshold: 15 });
+  const handleViewableItemsChangedRef = useRef(
+    ({ viewableItems }: { viewableItems: Array<{ item?: unknown }> }) => {
+      const items = viewableItems
+        .map((v) => v.item as NgaThreadItem | undefined)
+        .filter((x): x is NgaThreadItem => Boolean(x && typeof x.tid === 'number'));
+      if (items.length > 0) {
+        enqueueLazyThumbnailsRef.current(items);
+      }
+    }
+  );
 
   // Spring-animated sliding indicator for 最新回复 / 最新发布 / 只看精华 + list switch transition
   const filterMode: FilterMode = recommendOnly
@@ -192,8 +285,16 @@ export default function BoardScreen() {
 
         let addedUniqueCount: number | undefined;
         if (!append) {
+          thumbEpochRef.current += 1;
+          thumbQueueRef.current = [];
+          thumbAttemptedRef.current = new Set();
           loadedTidsRef.current = new Set(res.threads.map((x) => x.tid));
           setThreads(res.threads);
+          // Immediately kick off lazy thumbnails for the top visible items on login-gated boards
+          const hasAnyApiThumb = res.threads.some((x) => (x.previewImages?.length || 0) > 0);
+          if (!hasAnyApiThumb) {
+            enqueueLazyThumbnailsRef.current(res.threads.slice(0, 10));
+          }
         } else {
           const seen = loadedTidsRef.current;
           const fresh = res.threads.filter((x) => !seen.has(x.tid));
@@ -655,9 +756,11 @@ export default function BoardScreen() {
                 }}
               />
             )}
+            viewabilityConfig={viewabilityConfigRef.current}
+            onViewableItemsChanged={handleViewableItemsChangedRef.current}
             onEndReachedThreshold={0.4}
             onEndReached={() => {
-              if (hasMore && !loadingMore && !loading) {
+              if (hasMore && !loadingMore && !loading && !errorMsg) {
                 loadThreads(page + 1, true);
               }
             }}
@@ -685,6 +788,21 @@ export default function BoardScreen() {
                     加载下一页…
                   </Text>
                 </View>
+              ) : errorMsg && visibleThreads.length > 0 ? (
+                <Pressable
+                  onPress={() => loadThreads(page + 1, true)}
+                  style={[
+                    styles.footerErrorCard,
+                    { backgroundColor: palette.card, borderColor: palette.accent },
+                  ]}
+                >
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.footerErrorText, { color: palette.text }]}>
+                    加载第 {page + 1} 页失败：{errorMsg}
+                  </Text>
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.loadMoreText, { color: palette.accent }]}>
+                    点击重试第 {page + 1} 页
+                  </Text>
+                </Pressable>
               ) : hasMore && visibleThreads.length > 0 ? (
                 <Pressable
                   onPress={() => loadThreads(page + 1, true)}
@@ -1053,5 +1171,19 @@ const styles = StyleSheet.create({
     borderRadius: 13,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  footerErrorCard: {
+    marginHorizontal: 14,
+    marginVertical: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: 16,
+    borderWidth: 1,
+    alignItems: 'center',
+    gap: 6,
+  },
+  footerErrorText: {
+    fontSize: 12.5,
+    textAlign: 'center',
   },
 });

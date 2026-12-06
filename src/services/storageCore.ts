@@ -1,8 +1,11 @@
 import { DEFAULT_PINNED_BOARDS, getBoardKey, type BoardEntry } from '../constants/boards';
 import {
+  clampAppBrightness,
   clampCardOpacity,
+  clampFontScale,
   DEFAULT_BACKGROUND_PREF,
   DEFAULT_CARD_OPACITY,
+  DEFAULT_FONT_SCALE,
   type BackgroundPreference,
 } from '../constants/ngaTheme';
 import type { NgaHistoryItem, NgaSession, ThemePreference } from '../types/nga';
@@ -25,6 +28,9 @@ const KEYS = {
   LAST_AUTO_CHECKIN: 'nga_app_last_auto_checkin_v1',
   BACKGROUND_PREF: 'nga_app_background_pref_v1',
   CARD_OPACITY: 'nga_app_card_opacity_v1',
+  FONT_SCALE: 'nga_app_font_scale_v1',
+  APP_BRIGHTNESS: 'nga_app_brightness_v1',
+  UPDATE_CUSTOM_MIRROR: 'nga_app_update_custom_mirror_v1',
   SUBFORUM_FILTERS: 'nga_app_subforum_filters_v1',
 } as const;
 
@@ -230,6 +236,45 @@ export function createNgaStorage(adapter: KeyValueStorage) {
 
     async saveCardOpacity(opacity: number): Promise<void> {
       await adapter.setItem(KEYS.CARD_OPACITY, String(clampCardOpacity(opacity)));
+    },
+
+    async loadFontScale(): Promise<number> {
+      const raw = await adapter.getItem(KEYS.FONT_SCALE);
+      if (!raw) return DEFAULT_FONT_SCALE;
+      const num = Number(raw);
+      return Number.isFinite(num) ? clampFontScale(num) : DEFAULT_FONT_SCALE;
+    },
+
+    async saveFontScale(scale: number): Promise<void> {
+      await adapter.setItem(KEYS.FONT_SCALE, String(clampFontScale(scale)));
+    },
+
+    async loadAppBrightness(): Promise<number | null> {
+      const raw = await adapter.getItem(KEYS.APP_BRIGHTNESS);
+      if (!raw || raw === 'system') return null;
+      const num = Number(raw);
+      return Number.isFinite(num) ? clampAppBrightness(num) : null;
+    },
+
+    async saveAppBrightness(brightness: number | null): Promise<void> {
+      if (brightness === null) {
+        await adapter.removeItem(KEYS.APP_BRIGHTNESS);
+        return;
+      }
+      await adapter.setItem(KEYS.APP_BRIGHTNESS, String(clampAppBrightness(brightness)));
+    },
+
+    async loadCustomUpdateMirror(): Promise<string> {
+      return ((await adapter.getItem(KEYS.UPDATE_CUSTOM_MIRROR)) || '').trim();
+    },
+
+    async saveCustomUpdateMirror(mirror: string): Promise<void> {
+      const clean = mirror.trim();
+      if (!clean) {
+        await adapter.removeItem(KEYS.UPDATE_CUSTOM_MIRROR);
+        return;
+      }
+      await adapter.setItem(KEYS.UPDATE_CUSTOM_MIRROR, clean);
     },
 
     async loadSubForumHiddenMap(): Promise<Record<string, string[]>> {

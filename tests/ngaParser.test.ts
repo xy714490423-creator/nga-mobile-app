@@ -3,7 +3,14 @@ import test from 'node:test';
 
 import { encodeGb18030 } from '../src/services/gb18030';
 
-import { buildNgaPalette, clampCardOpacity, getCardShadow } from '../src/constants/ngaTheme';
+import {
+  buildNgaPalette,
+  clampAppBrightness,
+  clampCardOpacity,
+  clampFontScale,
+  getCardShadow,
+  getFontScaleLabel,
+} from '../src/constants/ngaTheme';
 import { resolveNgaSmileUrl } from '../src/constants/smiles';
 import {
   bbCodeToPlainPreview,
@@ -16,6 +23,7 @@ import {
   computeHasMorePages,
   extractApiError,
   extractAppApiThreadThumbnails,
+  extractPreviewThumbnailsFromDetail,
   parseAppApiThreadDetailPayload,
   parseCheckInStatPayload,
   parseFavoriteBoardsPayload,
@@ -43,6 +51,13 @@ import {
   resolveSwipePageTarget,
   sanitizeNgaJsonText,
 } from '../src/services/ngaJson';
+import {
+  buildAcceleratedUrl,
+  compareSemver,
+  isNewerRelease,
+  normalizeMirrorPrefix,
+  parseManifestPayload,
+} from '../src/services/updater';
 import { applyBoardOrder, createNgaStorage, getBjtDayKey, type KeyValueStorage } from '../src/services/storageCore';
 
 function createMemoryAdapter(): KeyValueStorage {
@@ -797,4 +812,85 @@ test('parseBbCode converts flat and nested HTML ul/ol/li lists into clean BBCode
   const extraNodes = parseBbCode(extraHtml);
   assert.equal(extraNodes.some((n) => n.type === 'list'), true);
   assert.equal(extraNodes.some((n) => n.type === 'quote'), true);
+});
+
+test('extractPreviewThumbnailsFromDetail extracts deduplicated OP images from attachs and [img] tags', () => {
+  const result = extractPreviewThumbnailsFromDetail({
+    tid: 45001234,
+    fid: 843,
+    forumName: '国际新闻',
+    subject: '测试图帖',
+    author: 'TestUser',
+    authorid: 1,
+    replies: 5,
+    locked: false,
+    digest: false,
+    currentPage: 1,
+    totalRows: 6,
+    perPage: 20,
+    totalPages: 1,
+    attachBaseUrl: 'img.nga.cn/attachments',
+    posts: [
+      {
+        pid: 1,
+        tid: 45001234,
+        fid: 843,
+        lou: 0,
+        authorid: 1,
+        author: 'TestUser',
+        subject: '测试图帖',
+        content: '新闻配图 [img]./mon_202612/06/a.jpg[/img] [img]https://example.com/d.png[/img]',
+        postdate: '2026-12-06',
+        postTimestamp: 1796560000,
+        recommend: 0,
+        score: 0,
+        attachs: [
+          { attachurl: 'mon_202612/06/a.jpg', name: 'a.jpg', type: 'img', size: 100, url: 'https://img.nga.cn/attachments/mon_202612/06/a.jpg' },
+          { attachurl: 'mon_202612/06/b.png', name: 'b.png', type: 'img', size: 100, url: 'https://img.nga.cn/attachments/mon_202612/06/b.png' },
+          { attachurl: 'mon_202612/06/c.webp', name: 'c.webp', type: 'img', size: 100, url: 'https://img.nga.cn/attachments/mon_202612/06/c.webp' },
+          { attachurl: 'mon_202612/06/archive.zip', name: 'archive.zip', type: 'zip', size: 100, url: 'https://img.nga.cn/attachments/mon_202612/06/archive.zip' },
+        ],
+        comments: [],
+        isAnonymous: false,
+      },
+    ],
+  });
+
+  assert.ok(result);
+  assert.equal(result.total, 4);
+  assert.equal(result.urls.length, 3);
+  assert.equal(result.urls[0], 'https://img.nga.cn/attachments/mon_202612/06/a.jpg');
+});
+
+test('updater version comparison, manifest parser, and China mirror URL builder work accurately', () => {
+  assert.equal(compareSemver('1.1.7', '1.1.6'), 1);
+  assert.equal(compareSemver('v1.1.6', '1.1.6'), 0);
+  assert.equal(compareSemver('1.2.0', '1.1.9'), 1);
+  assert.equal(isNewerRelease({ version: '1.1.6', versionCode: 17 }, { version: '1.1.6', versionCode: 16 }), true);
+  assert.equal(isNewerRelease({ version: '1.1.6', versionCode: 16 }, { version: '1.1.6', versionCode: 16 }), false);
+
+  const ghUrl = 'https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.1.7/nga-mobile-app-v1.1.7.apk';
+  assert.equal(buildAcceleratedUrl(ghUrl, 'ghproxy_org'), `https://gh-proxy.org/${ghUrl}`);
+  assert.equal(buildAcceleratedUrl(ghUrl, 'github_direct'), ghUrl);
+  assert.equal(buildAcceleratedUrl(ghUrl, 'custom', 'mirror.example.com'), `https://mirror.example.com/${ghUrl}`);
+  assert.equal(normalizeMirrorPrefix('https://foo.bar'), 'https://foo.bar/');
+
+  const manifest = parseManifestPayload({
+    version: 'v1.1.7',
+    versionCode: 17,
+    apkName: 'nga-mobile-app-v1.1.7.apk',
+    apkSize: 41000000,
+    sha256: 'abcdef1234',
+    githubUrl: ghUrl,
+  });
+  assert.ok(manifest);
+  assert.equal(manifest.version, '1.1.7');
+  assert.equal(manifest.sha256, 'ABCDEF1234');
+
+  assert.equal(clampFontScale(0.5), 0.85);
+  assert.equal(clampFontScale(2.0), 1.4);
+  assert.equal(getFontScaleLabel(1.0), '标准');
+  assert.equal(getFontScaleLabel(1.24), '大');
+  assert.equal(clampAppBrightness(0), 0.02);
+  assert.equal(clampAppBrightness(1.5), 1.0);
 });

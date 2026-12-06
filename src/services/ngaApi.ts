@@ -193,7 +193,14 @@ async function requestNga(
       headers.Cookie = cookie;
     }
 
-    const fetchInit: RequestInit = { method, headers, cache: 'no-store' };
+    const fetchInit: RequestInit = {
+      method,
+      headers,
+      cache: 'no-store',
+      // Disable native Android OkHttp CookieJar so app_api.php's Set-Cookie
+      // ("ngaPassportUid=guest...") can never overwrite our authenticated Cookie header.
+      credentials: 'omit',
+    };
     if (method === 'POST') {
       headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
       fetchInit.body = encodeFormBody(options.form || {});
@@ -252,6 +259,57 @@ export function computeHasMorePages(
 }
 
 const PREVIEW_IMAGE_EXT_RE = /\.(jpe?g|png|gif|webp|bmp)(?:$|\?)/i;
+
+const THREAD_THUMB_CACHE_MAX = 600;
+const threadThumbCache = new Map<number, { urls: string[]; total: number } | null>();
+
+function cacheThreadThumb(tid: number, value: { urls: string[]; total: number } | null): void {
+  if (threadThumbCache.size >= THREAD_THUMB_CACHE_MAX) {
+    const oldest = threadThumbCache.keys().next().value;
+    if (oldest !== undefined) threadThumbCache.delete(oldest);
+  }
+  threadThumbCache.set(tid, value);
+}
+
+export function extractPreviewThumbnailsFromDetail(
+  detail: NgaThreadDetailResult
+): { urls: string[]; total: number } | null {
+  const op = detail.posts.find((p) => p.lou === 0) || detail.posts[0];
+  if (!op) return null;
+
+  const seen = new Set<string>();
+  const allUrls: string[] = [];
+  const pushUrl = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const resolved = resolveImageUrl(trimmed, detail.attachBaseUrl);
+    if (resolved && !seen.has(resolved)) {
+      seen.add(resolved);
+      allUrls.push(resolved);
+    }
+  };
+
+  for (const att of op.attachs || []) {
+    if (att.type === 'img' || PREVIEW_IMAGE_EXT_RE.test(att.attachurl || att.url || '')) {
+      pushUrl(att.url || att.attachurl);
+    }
+  }
+
+  const content = op.content || '';
+  if (content) {
+    const imgTagRe = /\[img\]([\s\S]*?)\[\/img\]/gi;
+    let m: RegExpExecArray | null;
+    while ((m = imgTagRe.exec(content)) !== null) {
+      const inner = (m[1] || '').trim();
+      if (inner && !inner.startsWith('[') && !inner.includes('\n')) {
+        pushUrl(inner);
+      }
+    }
+  }
+
+  if (allUrls.length === 0) return null;
+  return { urls: allUrls.slice(0, 3), total: allUrls.length };
+}
 
 export function extractAppApiThreadThumbnails(
   payload: Record<string, unknown>
@@ -1368,6 +1426,7 @@ export const ngaApi = {
         listRes.threads = listRes.threads.map((item) => {
           const hit = thumbMap.get(item.tid);
           if (!hit) return item;
+          cacheThreadThumb(item.tid, hit);
           return {
             ...item,
             previewImages: hit.urls,
@@ -1375,8 +1434,53 @@ export const ngaApi = {
           };
         });
       }
+    } else {
+      // Apply any previously cached lazy thumbnails immediately (e.g. pull-to-refresh on fid=843)
+      listRes.threads = listRes.threads.map((item) => {
+        if (item.previewImages?.length) return item;
+        const cached = threadThumbCache.get(item.tid);
+        if (!cached) return item;
+        return {
+          ...item,
+          previewImages: cached.urls,
+          totalImageCount: cached.total,
+        };
+      });
     }
     return listRes;
+  },
+
+  getCachedThreadPreviewThumbnails(
+    tid: number
+  ): { urls: string[]; total: number } | null | undefined {
+    return threadThumbCache.get(tid);
+  },
+
+  async fetchThreadPreviewThumbnails(
+    tid: number,
+    session?: NgaSession | null
+  ): Promise<{ urls: string[]; total: number } | null> {
+    if (!Number.isFinite(tid) || tid <= 0) return null;
+    if (threadThumbCache.has(tid)) {
+      return threadThumbCache.get(tid) ?? null;
+    }
+    try {
+      const payload = await requestNga('/read.php', {
+        method: 'GET',
+        query: {
+          tid,
+          page: 1,
+          __output: 11,
+        },
+        session,
+      });
+      const detail = parseThreadDetailPayload(payload);
+      const result = extractPreviewThumbnailsFromDetail(detail);
+      cacheThreadThumb(tid, result);
+      return result;
+    } catch {
+      return null;
+    }
   },
 
   async fetchThreadDetail(params: {
@@ -1437,7 +1541,7 @@ export const ngaApi = {
           Referer: `${NGA_BASE_URL}/`,
         };
         if (cookie) headers.Cookie = cookie;
-        const res = await fetch(url, { method: 'GET', headers });
+        const res = await fetch(url, { method: 'GET', headers, credentials: 'omit' });
         const buf = await res.arrayBuffer();
         return decodeNgaBuffer(buf, res.headers.get('content-type'));
       };
@@ -1905,6 +2009,7 @@ export const ngaApi = {
       method: 'POST',
       headers,
       body: multipart.body as unknown as BodyInit,
+      credentials: 'omit',
     });
     const buffer = await res.arrayBuffer();
     const rawText = decodeNgaBuffer(buffer, res.headers.get('content-type'));

@@ -1,0 +1,15 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'cn.nga.mobileclient'
+version = '1.1.6'
+
+android {
+  namespace "cn.nga.mobileclient.nativetools"
+  defaultConfig {
+    versionCode 1
+    versionName '1.1.6'
+  }
+}

@@ -26,6 +26,50 @@ export function clampCardOpacity(raw: number): number {
   return Math.round(Math.max(MIN_CARD_OPACITY, Math.min(MAX_CARD_OPACITY, raw)) * 100) / 100;
 }
 
+export interface FontScalePreset {
+  value: number;
+  label: string;
+}
+
+export const FONT_SCALE_PRESETS: FontScalePreset[] = [
+  { value: 0.88, label: '小' },
+  { value: 1.0, label: '标准' },
+  { value: 1.12, label: '偏大' },
+  { value: 1.24, label: '大' },
+  { value: 1.36, label: '特大' },
+];
+
+export const DEFAULT_FONT_SCALE = 1.0;
+export const MIN_FONT_SCALE = 0.85;
+export const MAX_FONT_SCALE = 1.4;
+
+export function clampFontScale(raw: number): number {
+  if (!Number.isFinite(raw)) return DEFAULT_FONT_SCALE;
+  return Math.round(Math.max(MIN_FONT_SCALE, Math.min(MAX_FONT_SCALE, raw)) * 100) / 100;
+}
+
+export function getFontScaleLabel(scale: number): string {
+  const safe = clampFontScale(scale);
+  let best = FONT_SCALE_PRESETS[1];
+  let bestDiff = Infinity;
+  for (const preset of FONT_SCALE_PRESETS) {
+    const diff = Math.abs(preset.value - safe);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = preset;
+    }
+  }
+  return best.label;
+}
+
+export const MIN_APP_BRIGHTNESS = 0.02;
+export const MAX_APP_BRIGHTNESS = 1.0;
+
+export function clampAppBrightness(raw: number): number {
+  if (!Number.isFinite(raw)) return 0.5;
+  return Math.round(Math.max(MIN_APP_BRIGHTNESS, Math.min(MAX_APP_BRIGHTNESS, raw)) * 100) / 100;
+}
+
 export interface SolidWallpaperPreset {
   id: WallpaperPresetId;
   label: string;

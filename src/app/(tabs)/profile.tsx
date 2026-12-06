@@ -3,7 +3,6 @@ import { File, Paths } from 'expo-file-system';
 import { Image as ExpoImage } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import { useFocusEffect, useRouter } from 'expo-router';
-import * as WebBrowser from 'expo-web-browser';
 import React, { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -24,10 +23,14 @@ if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental
   UIManager.setLayoutAnimationEnabledExperimental(true);
 }
 
+import { getLocalAppVersionInfo, UpdateModal } from '@/components/UpdateModal';
 import {
   clampCardOpacity,
   DEFAULT_CARD_OPACITY,
+  DEFAULT_FONT_SCALE,
+  FONT_SCALE_PRESETS,
   getCardShadow,
+  getFontScaleLabel,
   getTextOutlineStyle,
   MAX_CARD_OPACITY,
   MIN_CARD_OPACITY,
@@ -36,6 +39,7 @@ import {
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { CATGIRL_WALLPAPER_PRESETS } from '@/constants/wallpapers';
 import { useApp } from '@/context/AppContext';
+import type { UpdateCheckResult } from '@/services/updater';
 import type { ThemePreference } from '@/types/nga';
 
 export default function ProfileScreen() {
@@ -51,6 +55,8 @@ export default function ProfileScreen() {
     setBackgroundPref,
     cardOpacity,
     setCardOpacity,
+    fontScale,
+    setFontScale,
     isDark,
     logout,
     refreshProfile,
@@ -64,6 +70,9 @@ export default function ProfileScreen() {
 
   const [pickingWallpaper, setPickingWallpaper] = useState(false);
   const [themeExpanded, setThemeExpanded] = useState(false);
+  const [updateModalVisible, setUpdateModalVisible] = useState(false);
+  const [latestUpdateInfo, setLatestUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const localVersionInfo = getLocalAppVersionInfo();
 
   const toggleThemeSection = () => {
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
@@ -403,10 +412,10 @@ export default function ProfileScreen() {
             </View>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={[styles.sectionTitle, textOutline, { color: palette.text }]}>
-                主题模式与背景壁纸
+                主题、壁纸与字体
               </Text>
               <Text style={[styles.collapsibleSummary, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
-                当前：{currentWallpaperLabel} · 不透明度 {Math.round(cardOpacity * 100)}%
+                当前：{currentWallpaperLabel} · {Math.round(cardOpacity * 100)}% · {getFontScaleLabel(fontScale)}字号
               </Text>
             </View>
           </View>
@@ -659,6 +668,58 @@ export default function ProfileScreen() {
             </Text>
           </View>
         </View>
+
+        {/* Global Reading Font Scale Selector */}
+        <View style={[styles.subBlock, styles.opacityBlock, { borderTopColor: palette.divider }]}>
+          <View style={styles.subHeaderRow}>
+            <Text style={[styles.subLabel, subtleOutline, { color: palette.textSecondary }]}>
+              阅读字体大小（与看帖左下角同步）
+            </Text>
+            <View style={styles.opacityValueRow}>
+              <Text style={[styles.opacityPct, textOutline, { color: palette.accent }]}>
+                {getFontScaleLabel(fontScale)} ({Math.round(fontScale * 100)}%)
+              </Text>
+              {Math.abs(fontScale - DEFAULT_FONT_SCALE) > 0.01 ? (
+                <Pressable onPress={() => setFontScale(DEFAULT_FONT_SCALE)} hitSlop={6}>
+                  <Text style={[styles.resetLink, subtleOutline, { color: palette.textMuted }]}>
+                    重置
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </View>
+
+          <View style={styles.fontPresetRow}>
+            {FONT_SCALE_PRESETS.map((preset) => {
+              const active = Math.abs(fontScale - preset.value) < 0.03;
+              return (
+                <Pressable
+                  key={preset.label}
+                  onPress={() => setFontScale(preset.value)}
+                  style={[
+                    styles.fontPresetChip,
+                    {
+                      backgroundColor: active ? palette.accent : palette.surfaceAlt,
+                      borderColor: active ? palette.accent : palette.glassBorder,
+                    },
+                  ]}
+                >
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={[
+                      styles.fontPresetText,
+                      {
+                        color: active ? palette.accentText : palette.textSecondary,
+                      },
+                    ]}
+                  >
+                    {preset.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
           </>
         ) : null}
       </View>
@@ -692,12 +753,23 @@ export default function ProfileScreen() {
           onPress={() => router.push('/(tabs)/messages')}
         />
         <MenuRow
-          icon="globe-outline"
-          title="打开 NGA 网页原站"
-          subtitle="https://bbs.nga.cn · 客户端 v1.1.4"
-          onPress={() => WebBrowser.openBrowserAsync('https://bbs.nga.cn').catch(() => undefined)}
+          icon="cloud-download-outline"
+          title="检查应用更新"
+          subtitle={
+            latestUpdateInfo?.hasUpdate
+              ? `发现新版本 v${latestUpdateInfo.latest.version} · 点击国内加速升级`
+              : `当前版本 v${localVersionInfo.version} · 支持国内多线路在线更新`
+          }
+          badgeText={latestUpdateInfo?.hasUpdate ? 'NEW' : undefined}
+          onPress={() => setUpdateModalVisible(true)}
         />
       </View>
+
+      <UpdateModal
+        visible={updateModalVisible}
+        onClose={() => setUpdateModalVisible(false)}
+        onChecked={(res) => setLatestUpdateInfo(res)}
+      />
     </ScrollView>
   );
 }
@@ -816,11 +888,13 @@ function MenuRow({
   icon,
   title,
   subtitle,
+  badgeText,
   onPress,
 }: {
   icon: keyof typeof Ionicons.glyphMap;
   title: string;
   subtitle: string;
+  badgeText?: string;
   onPress: () => void;
 }) {
   const { palette } = useApp();
@@ -839,7 +913,14 @@ function MenuRow({
         <Ionicons name={icon} size={18} color={palette.accent} />
       </View>
       <View style={styles.menuText}>
-        <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.menuTitle, { color: palette.text }]}>{title}</Text>
+        <View style={styles.menuTitleRow}>
+          <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.menuTitle, { color: palette.text }]}>{title}</Text>
+          {badgeText ? (
+            <View style={[styles.menuBadge, { backgroundColor: palette.accent }]}>
+              <Text style={[styles.menuBadgeText, { color: palette.accentText }]}>{badgeText}</Text>
+            </View>
+          ) : null}
+        </View>
         <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.menuSub, { color: palette.textMuted }]}>{subtitle}</Text>
       </View>
       <Ionicons name="chevron-forward" size={18} color={palette.textMuted} />
@@ -1244,7 +1325,37 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
   },
+  menuTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  menuBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 6,
+  },
+  menuBadgeText: {
+    fontSize: 10,
+    fontWeight: '800',
+  },
   menuSub: {
     fontSize: 12,
+  },
+  fontPresetRow: {
+    flexDirection: 'row',
+    gap: 7,
+  },
+  fontPresetChip: {
+    flex: 1,
+    height: 34,
+    borderRadius: 11,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  fontPresetText: {
+    fontSize: 12.5,
+    fontWeight: '700',
   },
 });

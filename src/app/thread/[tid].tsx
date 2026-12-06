@@ -31,6 +31,7 @@ import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { GlassSurface } from '@/components/GlassSurface';
 import { ImageViewerModal } from '@/components/ImageViewerModal';
 import { PageDialModal } from '@/components/PageDialModal';
+import { ReadingSettingsModal } from '@/components/ReadingSettingsModal';
 import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
@@ -61,7 +62,7 @@ export default function ThreadDetailScreen() {
   }>();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { session, palette, recordHistory, postMutationSignal } = useApp();
+  const { session, palette, fontScale, recordHistory, postMutationSignal } = useApp();
   const textOutline = getTextOutlineStyle(palette, 'normal');
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
   const lastHandledPostTsRef = useRef<number>(postMutationSignal?.ts || 0);
@@ -85,6 +86,7 @@ export default function ThreadDetailScreen() {
   const [targetPid, setTargetPid] = useState<number | undefined>(initialPid);
 
   const [jumpModalVisible, setJumpModalVisible] = useState(false);
+  const [readingSheetVisible, setReadingSheetVisible] = useState(false);
   const [viewerVisible, setViewerVisible] = useState(false);
   const [viewerIndex, setViewerIndex] = useState(0);
   const [voteDeltas, setVoteDeltas] = useState<Record<number, number>>({});
@@ -160,13 +162,14 @@ export default function ThreadDetailScreen() {
   );
 
   useEffect(() => {
-    jumpModalOpenRef.current = jumpModalVisible;
-    if (jumpModalVisible) {
+    const anyModalOpen = jumpModalVisible || readingSheetVisible;
+    jumpModalOpenRef.current = anyModalOpen;
+    if (anyModalOpen) {
       showHud(false);
     } else if (hudVisibleRef.current) {
       scheduleIdleHide(2000);
     }
-  }, [jumpModalVisible, scheduleIdleHide, showHud]);
+  }, [jumpModalVisible, readingSheetVisible, scheduleIdleHide, showHud]);
 
   useEffect(() => {
     scheduleIdleHide(2400);
@@ -620,7 +623,19 @@ export default function ThreadDetailScreen() {
                   { backgroundColor: palette.surface, borderBottomColor: palette.divider },
                 ]}
               >
-                <Text {...ANDROID_SAFE_TEXT_PROPS} selectable style={[styles.threadTitle, textOutline, { color: palette.text }]}>
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  selectable
+                  style={[
+                    styles.threadTitle,
+                    textOutline,
+                    {
+                      color: palette.text,
+                      fontSize: Math.round(17.5 * fontScale * 10) / 10,
+                      lineHeight: Math.round(24.5 * fontScale * 10) / 10,
+                    },
+                  ]}
+                >
                   {detail.subject}
                 </Text>
                 <View style={styles.threadMetaRow}>
@@ -921,6 +936,30 @@ export default function ThreadDetailScreen() {
           },
         ]}
       >
+        <Pressable
+          onPress={() => {
+            showHud(false);
+            setReadingSheetVisible(true);
+          }}
+          style={({ pressed }) => [
+            styles.floatingSettingsFab,
+            { transform: [{ scale: pressed ? 0.93 : 1 }] },
+          ]}
+        >
+          <GlassSurface
+            variant="floating"
+            borderRadius={24}
+            style={styles.floatingSettingsGlass}
+            contentStyle={styles.floatingSettingsInner}
+          >
+            <Ionicons
+              name="options-outline"
+              size={20}
+              color={readingSheetVisible ? palette.accent : palette.text}
+            />
+          </GlassSurface>
+        </Pressable>
+
         <GlassSurface
           variant="floating"
           borderRadius={25}
@@ -1013,6 +1052,12 @@ export default function ThreadDetailScreen() {
         totalPages={totalPages}
         onJump={goPage}
         onClose={() => setJumpModalVisible(false)}
+      />
+
+      {/* Reading Display Settings Sheet (Font Size + Per-App Brightness) */}
+      <ReadingSettingsModal
+        visible={readingSheetVisible}
+        onClose={() => setReadingSheetVisible(false)}
       />
 
       {/* Favorite Folder Picker Modal */}
@@ -1392,6 +1437,23 @@ const styles = StyleSheet.create({
     fontSize: 13.5,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
+  },
+  floatingSettingsFab: {
+    position: 'absolute',
+    left: 18,
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+  },
+  floatingSettingsGlass: {
+    width: 48,
+    height: 48,
+  },
+  floatingSettingsInner: {
+    width: 48,
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   floatingReplyFab: {
     position: 'absolute',

@@ -1,0 +1,6 @@
+{
+  "platforms": ["android"],
+  "android": {
+    "modules": ["cn.nga.mobileclient.nativetools.NgaNativeToolsModule"]
+  }
+}

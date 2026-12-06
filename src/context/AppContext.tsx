@@ -8,13 +8,20 @@ import {
   type BoardEntry,
 } from '../constants/boards';
 import {
+  clampAppBrightness,
   clampCardOpacity,
+  clampFontScale,
   DEFAULT_BACKGROUND_PREF,
   DEFAULT_CARD_OPACITY,
+  DEFAULT_FONT_SCALE,
   getNgaPalette,
   type BackgroundPreference,
   type NgaPalette,
 } from '../constants/ngaTheme';
+import {
+  restoreSystemBrightness,
+  setAppBrightness as setNativeAppBrightness,
+} from '../../modules/nga-native-tools';
 import { ngaApi, type NgaCheckInStat } from '../services/ngaApi';
 import { ngaStorage } from '../services/storage';
 import { applyBoardOrder, getBjtDayKey } from '../services/storageCore';
@@ -44,6 +51,8 @@ interface AppContextValue {
   themePref: ThemePreference;
   backgroundPref: BackgroundPreference;
   cardOpacity: number;
+  fontScale: number;
+  appBrightness: number | null;
   isDark: boolean;
   palette: NgaPalette;
   notiReadTs: number;
@@ -56,6 +65,8 @@ interface AppContextValue {
   syncUnreadCountFromItems: (timestamps: number[]) => void;
   setBackgroundPref: (pref: BackgroundPreference) => Promise<void>;
   setCardOpacity: (opacity: number) => Promise<void>;
+  setFontScale: (scale: number) => Promise<void>;
+  setAppBrightness: (brightness: number | null) => Promise<void>;
   setAutoCheckIn: (enabled: boolean) => Promise<void>;
   refreshCheckInStat: () => Promise<NgaCheckInStat | null>;
   performCheckInNow: () => Promise<{
@@ -97,6 +108,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     DEFAULT_BACKGROUND_PREF
   );
   const [cardOpacity, setCardOpacityState] = useState<number>(DEFAULT_CARD_OPACITY);
+  const [fontScale, setFontScaleState] = useState<number>(DEFAULT_FONT_SCALE);
+  const [appBrightness, setAppBrightnessState] = useState<number | null>(null);
+  const appBrightnessRef = useRef<number | null>(null);
+  appBrightnessRef.current = appBrightness;
   const [notiReadTs, setNotiReadTs] = useState<number>(0);
   const [unreadNotiCount, setUnreadNotiCount] = useState<number>(0);
   const notiReadTsRef = useRef<number>(0);
@@ -151,7 +166,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let active = true;
     (async () => {
-      const [s, h, b, vb, bo, t, n, ac, lastAc, bgPref, opacityVal] = await Promise.all([
+      const [s, h, b, vb, bo, t, n, ac, lastAc, bgPref, opacityVal, fontScaleVal, brightnessVal] = await Promise.all([
         ngaStorage.loadSession(),
         ngaStorage.loadHistory(),
         ngaStorage.loadPinnedBoards(),
@@ -163,6 +178,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ngaStorage.loadLastAutoCheckIn(),
         ngaStorage.loadBackgroundPref(),
         ngaStorage.loadCardOpacity(),
+        ngaStorage.loadFontScale(),
+        ngaStorage.loadAppBrightness(),
       ]);
       if (!active) return;
       setSession(s);
@@ -176,6 +193,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       lastAutoCheckInKeyRef.current = lastAc;
       setBackgroundPrefState(bgPref);
       setCardOpacityState(opacityVal);
+      setFontScaleState(fontScaleVal);
+      setAppBrightnessState(brightnessVal);
+      if (brightnessVal !== null) {
+        setNativeAppBrightness(brightnessVal).catch(() => undefined);
+      } else {
+        restoreSystemBrightness().catch(() => undefined);
+      }
       setIsHydrated(true);
 
       if (s?.uid) {
@@ -531,6 +555,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await ngaStorage.saveCardOpacity(safe);
   }, []);
 
+  const setFontScale = useCallback(async (scale: number) => {
+    const safe = clampFontScale(scale);
+    setFontScaleState(safe);
+    await ngaStorage.saveFontScale(safe);
+  }, []);
+
+  const setAppBrightness = useCallback(async (brightness: number | null) => {
+    if (brightness === null) {
+      setAppBrightnessState(null);
+      await restoreSystemBrightness();
+      await ngaStorage.saveAppBrightness(null);
+      return;
+    }
+    const safe = clampAppBrightness(brightness);
+    setAppBrightnessState(safe);
+    await setNativeAppBrightness(safe);
+    await ngaStorage.saveAppBrightness(safe);
+  }, []);
+
+  // Re-apply per-app brightness whenever user returns to the app from background
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        const current = appBrightnessRef.current;
+        if (current !== null) {
+          setNativeAppBrightness(current).catch(() => undefined);
+        } else {
+          restoreSystemBrightness().catch(() => undefined);
+        }
+      }
+    });
+    return () => sub.remove();
+  }, []);
+
   const markNotificationsRead = useCallback(async (ts?: number) => {
     const val = ts ?? Math.floor(Date.now() / 1000);
     notiReadTsRef.current = val;
@@ -555,6 +613,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       themePref,
       backgroundPref,
       cardOpacity,
+      fontScale,
+      appBrightness,
       isDark,
       palette,
       notiReadTs,
@@ -567,6 +627,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       syncUnreadCountFromItems,
       setBackgroundPref,
       setCardOpacity,
+      setFontScale,
+      setAppBrightness,
       setAutoCheckIn,
       refreshCheckInStat,
       performCheckInNow,
@@ -597,6 +659,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       themePref,
       backgroundPref,
       cardOpacity,
+      fontScale,
+      appBrightness,
       isDark,
       palette,
       notiReadTs,
@@ -609,6 +673,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       syncUnreadCountFromItems,
       setBackgroundPref,
       setCardOpacity,
+      setFontScale,
+      setAppBrightness,
       setAutoCheckIn,
       refreshCheckInStat,
       performCheckInNow,

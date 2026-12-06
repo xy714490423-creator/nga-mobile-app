@@ -63,7 +63,7 @@ export function ThreadRow({
   onRemove,
   removeLabel = '移除',
 }: ThreadRowProps) {
-  const { palette } = useApp();
+  const { palette, fontScale } = useApp();
   const isHot = item.replies >= 100;
   const hasBadges = Boolean(item.isTopped || item.isDigest || item.isCollection || item.isLocked);
   const textOutline = getTextOutlineStyle(palette, 'normal');
@@ -114,6 +114,8 @@ export function ThreadRow({
           textOutline,
           {
             color: item.titleColor || palette.text,
+            fontSize: Math.round(15.5 * fontScale * 10) / 10,
+            lineHeight: Math.round(22 * fontScale * 10) / 10,
             fontWeight: item.titleBold || item.isTopped ? '700' : '500',
             fontStyle: item.titleItalic ? 'italic' : 'normal',
             textDecorationLine: item.titleStrike ? 'line-through' : 'none',

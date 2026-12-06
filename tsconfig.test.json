@@ -21,6 +21,7 @@
     "src/services/bbcodeParser.ts",
     "src/services/ngaApi.ts",
     "src/services/storageCore.ts",
+    "src/services/updater.ts",
     "tests/**/*.ts"
   ]
 }
