@@ -1,0 +1,279 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { encodeGb18030 } from '../src/services/gb18030';
+
+import { resolveNgaSmileUrl } from '../src/constants/smiles';
+import {
+  bbCodeToPlainPreview,
+  extractImagesFromBbNodes,
+  parseBbCode,
+} from '../src/services/bbcodeParser';
+import {
+  extractApiError,
+  parseFavorFoldersPayload,
+  parseNotificationsPayload,
+  parseThreadDetailPayload,
+  parseThreadListPayload,
+} from '../src/services/ngaApi';
+import {
+  decodeNgaBuffer,
+  getAnonyName,
+  normalizeObjectList,
+  parseCookieString,
+  parseNgaJson,
+  resolveImageUrl,
+  sanitizeNgaJsonText,
+} from '../src/services/ngaJson';
+import { createNgaStorage, type KeyValueStorage } from '../src/services/storageCore';
+
+function createMemoryAdapter(): KeyValueStorage {
+  const map = new Map<string, string>();
+  return {
+    async getItem(k) {
+      return map.get(k) ?? null;
+    },
+    async setItem(k, v) {
+      map.set(k, v);
+    },
+    async removeItem(k) {
+      map.delete(k);
+    },
+  };
+}
+
+test('sanitizeNgaJsonText handles script prefix, raw tabs, unquoted numeric keys, and preserves time strings', () => {
+  const raw = `window.script_muti_get_var_store={data:{0:[{1:100,2:"用户A",5:"标题\t含制表符",9:"10:00"}]},encode:"utf8"};`;
+  const cleaned = sanitizeNgaJsonText(raw);
+  const parsed = JSON.parse(cleaned) as {
+    data: { '0': Array<{ '1': number; '2': string; '5': string; '9': string }> };
+    encode: string;
+  };
+  assert.equal(parsed.data['0'][0]['1'], 100);
+  assert.equal(parsed.data['0'][0]['5'], '标题\t含制表符');
+  assert.equal(parsed.data['0'][0]['9'], '10:00');
+  assert.equal(parsed.encode, 'utf8');
+});
+
+test('decodeNgaBuffer decodes GB18030 post.php response without mojibake', () => {
+  const text = 'window.script_muti_get_var_store={"error":{"0":"2048:你没有登录"},"encode":"gbk"};';
+  const buf = encodeGb18030(text);
+  const ab = new Uint8Array(buf).buffer;
+  const decoded = decodeNgaBuffer(ab, 'text/javascript; charset=GBK');
+  const parsed = parseNgaJson<{ error: { '0': string } }>(decoded);
+  assert.equal(parsed.error['0'], '2048:你没有登录');
+});
+
+test('getAnonyName matches official NGA anonymous mapping', () => {
+  const res = getAnonyName('#anony_8905635a3dc3a79511fc6217423df746');
+  assert.equal(res.isAnonymous, true);
+  assert.equal(res.displayName, '壬柯顾己蓝应 (匿名)');
+});
+
+test('resolveImageUrl resolves relative NGA attachments and upgrades HTTP to HTTPS', () => {
+  assert.equal(
+    resolveImageUrl('./mon_202612/04/7Q56-kw8iK1dT3cSt5-80.jpg'),
+    'https://img.nga.cn/attachments/mon_202612/04/7Q56-kw8iK1dT3cSt5-80.jpg'
+  );
+  assert.equal(
+    resolveImageUrl('http://img4.nga.cn/ngabbs/post/smile/ac18.png'),
+    'https://img4.nga.cn/ngabbs/post/smile/ac18.png'
+  );
+});
+
+test('parseCookieString extracts ngaPassportUid, ngaPassportCid, and extra cookies', () => {
+  const res = parseCookieString('Cookie: guestJs=123; ngaPassportUid=61363705; ngaPassportCid=abcDEF123; other=foo');
+  if (!res) assert.fail('Expected cookie to parse');
+  assert.equal(res.uid, '61363705');
+  assert.equal(res.cid, 'abcDEF123');
+  assert.equal(res.extraCookie, 'guestJs=123; other=foo');
+  assert.equal(parseCookieString('ngaPassportUid=123'), null);
+});
+
+test('resolveNgaSmileUrl resolves official NGA smile packs', () => {
+  assert.equal(resolveNgaSmileUrl('ac:喷')?.url, 'https://img4.nga.cn/ngabbs/post/smile/ac18.png');
+  assert.equal(resolveNgaSmileUrl('a2:goodjob')?.url, 'https://img4.nga.cn/ngabbs/post/smile/a2_02.png');
+  assert.equal(resolveNgaSmileUrl('ng:吃瓜')?.url, 'https://img4.nga.cn/ngabbs/post/smile/ng_17.png');
+  assert.equal(resolveNgaSmileUrl('1')?.url, 'https://img4.nga.cn/ngabbs/post/smile/smile.gif');
+});
+
+test('parseBbCode handles reply headers, quotes, collapse, smiles, images, and unclosed tags safely', () => {
+  const sample =
+    '[b]Reply to [pid=889865809,48037370,1]Reply[/pid] Post by [uid=39346790]饶舌阿柱[/uid] (2026-12-04 14:01)[/b]<br/>' +
+    '[quote]引用内容[del]吐槽[/del][/quote]' +
+    '[collapse=剧透慎点]真相[s:ac:喷][/collapse]' +
+    '[img]./mon_202612/04/test.jpg[/img]' +
+    '[b]未闭合标签';
+
+  const nodes = parseBbCode(sample);
+  assert.equal(nodes[0]?.type, 'replyHeader');
+  assert.ok(nodes.some((n) => n.type === 'quote'));
+  const collapse = nodes.find((n) => n.type === 'collapse');
+  if (!collapse || collapse.type !== 'collapse') assert.fail('Expected collapse node');
+  assert.equal(collapse.title, '剧透慎点');
+  assert.ok(collapse.children.some((c) => c.type === 'smile'));
+
+  const imgs = extractImagesFromBbNodes(nodes);
+  assert.deepEqual(imgs, ['https://img.nga.cn/attachments/mon_202612/04/test.jpg']);
+  assert.ok(bbCodeToPlainPreview(sample).includes('真相'));
+});
+
+test('parseThreadListPayload & parseThreadDetailPayload parse NGA __T, __P, __R, __U, comments', () => {
+  const listRes = parseThreadListPayload({
+    data: {
+      __ROWS: 1,
+      __T__ROWS_PAGE: 35,
+      __F: {
+        fid: 7,
+        name: '艾泽拉斯议事厅',
+        topped_topic: 100,
+        sub_forums: { '533': [533, '大秘境集合石', null, 9810209, 40] },
+      },
+      __T: {
+        '0': {
+          tid: 100,
+          fid: 7,
+          subject: '置顶帖 &amp; 精华',
+          author: '张三',
+          authorid: 1,
+          postdate: 1700000000,
+          lastpost: 1700000100,
+          lastposter: '李四',
+          replies: 12,
+          type: 16,
+          __P: { pid: 999, content: '我的回复[s:ac:blink]', postdate: 1700000100 },
+        },
+      },
+    },
+  });
+
+  assert.equal(listRes.threads.length, 1);
+  assert.equal(listRes.threads[0].isTopped, true);
+  assert.equal(listRes.threads[0].isDigest, true);
+  assert.equal(listRes.threads[0].subject, '置顶帖 & 精华');
+  assert.equal(listRes.threads[0].replySnippet?.pid, 999);
+  assert.equal(listRes.subForums[0].fid, '533');
+
+  const detailRes = parseThreadDetailPayload({
+    data: {
+      __GLOBAL: { _ATTACH_BASE_VIEW: 'img.nga.cn/attachments' },
+      __F: { fid: 7, name: '议事厅' },
+      __T: { tid: 100, fid: 7, subject: '测试帖', author: '楼主A', authorid: 1, replies: 1 },
+      __U: {
+        '1': { uid: 1, username: '楼主A', avatar: 'http://img.nga.cn/a.jpg|.a', honor: '先锋' },
+        '-12': { uid: -12, username: '#anony_8905635a3dc3a79511fc6217423df746' },
+      },
+      __R: {
+        '0': {
+          pid: 0,
+          tid: 100,
+          fid: 7,
+          lou: 0,
+          authorid: 1,
+          content: '主楼正文',
+          postdate: '2026-12-06 08:00',
+          recommend: 5,
+          attachs: { '0': { attachurl: 'mon_202612/06/demo.png', name: 'demo.png', type: 'img', size: 10 } },
+          comment: [{ pid: 222, tid: 100, authorid: -12, content: '贴条!', postdate: '2026-12-06 08:05' }],
+        },
+      },
+      __PAGE: 1,
+      __ROWS: 2,
+      __R__ROWS_PAGE: 20,
+    },
+  });
+
+  assert.equal(detailRes.posts.length, 1);
+  assert.equal(detailRes.posts[0].avatar, 'https://img.nga.cn/a.jpg');
+  assert.equal(detailRes.posts[0].attachs[0].url, 'https://img.nga.cn/attachments/mon_202612/06/demo.png');
+  assert.equal(detailRes.posts[0].comments[0].author, '壬柯顾己蓝应 (匿名)');
+});
+
+test('parseNotificationsPayload & parseFavorFoldersPayload & extractApiError', () => {
+  const noti = parseNotificationsPayload({
+    data: {
+      '0': {
+        '0': [
+          {
+            '1': 888,
+            '2': '回复者',
+            '3': 100,
+            '4': '我',
+            '5': '测试主题',
+            '6': 48049081,
+            '7': 890017409,
+            '8': 0,
+            '9': 1796498550,
+            '10': 2,
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(noti.replies.length, 1);
+  assert.equal(noti.replies[0].authorName, '回复者');
+  assert.equal(noti.replies[0].tid, 48049081);
+  assert.equal(noti.replies[0].page, 2);
+
+  const folders = parseFavorFoldersPayload({ data: { '0': { '1': { id: 1, name: '默认', length: 5 } } } });
+  assert.equal(folders[0].id, '1');
+  assert.equal(folders[0].count, 5);
+
+  const err = extractApiError({ error: ['2048:你必须登录'], data: { __MESSAGE: { '0': 2048, '1': '你必须登录' } } });
+  if (!err) assert.fail('Expected NgaApiError');
+  assert.equal(err.isAuthError, true);
+});
+
+test('normalizeObjectList handles both arrays and numeric-keyed maps', () => {
+  assert.deepEqual(normalizeObjectList({ '2': 'b', '0': 'a' }), ['a', 'b']);
+  assert.deepEqual(normalizeObjectList(['x', null, 'y']), ['x', 'y']);
+});
+
+test('createNgaStorage persists session, deduplicated history, and preferences', async () => {
+  const storage = createNgaStorage(createMemoryAdapter());
+  await storage.saveSession({ uid: '100', cid: 'tok', updatedAt: 1 });
+  assert.equal((await storage.loadSession())?.uid, '100');
+
+  await storage.upsertHistory({
+    tid: 1,
+    fid: 7,
+    forumName: '议事厅',
+    subject: '帖子1',
+    author: 'A',
+    authorid: 1,
+    replies: 3,
+    lastReadPage: 1,
+    visitedAt: 100,
+  });
+  await storage.upsertHistory({
+    tid: 2,
+    fid: 7,
+    forumName: '议事厅',
+    subject: '帖子2',
+    author: 'B',
+    authorid: 2,
+    replies: 5,
+    lastReadPage: 1,
+    visitedAt: 200,
+  });
+  const afterUpdate = await storage.upsertHistory({
+    tid: 1,
+    fid: 7,
+    forumName: '议事厅',
+    subject: '帖子1',
+    author: 'A',
+    authorid: 1,
+    replies: 4,
+    lastReadPage: 3,
+    visitedAt: 300,
+  });
+  assert.equal(afterUpdate.length, 2);
+  assert.equal(afterUpdate[0].tid, 1);
+  assert.equal(afterUpdate[0].lastReadPage, 3);
+
+  await storage.removeHistoryItem(2);
+  assert.equal((await storage.loadHistory()).length, 1);
+
+  await storage.clearHistory();
+  assert.deepEqual(await storage.loadHistory(), []);
+});

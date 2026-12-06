@@ -1,0 +1,427 @@
+import { resolveNgaSmileUrl } from '../constants/smiles';
+import { resolveImageUrl, unescapeNgaHtml } from './ngaJson';
+
+export type BbNode =
+  | { type: 'text'; text: string }
+  | { type: 'br' }
+  | { type: 'hr' }
+  | { type: 'bold'; children: BbNode[] }
+  | { type: 'italic'; children: BbNode[] }
+  | { type: 'underline'; children: BbNode[] }
+  | { type: 'del'; children: BbNode[] }
+  | { type: 'color'; color: string; children: BbNode[] }
+  | { type: 'size'; scale: number; children: BbNode[] }
+  | { type: 'align'; align: 'left' | 'center' | 'right'; children: BbNode[] }
+  | { type: 'heading'; children: BbNode[] }
+  | { type: 'quote'; children: BbNode[] }
+  | {
+      type: 'replyHeader';
+      pid?: number;
+      tid?: number;
+      uid?: number;
+      author: string;
+      time?: string;
+    }
+  | { type: 'collapse'; title: string; children: BbNode[] }
+  | { type: 'img'; url: string }
+  | { type: 'smile'; url: string; code: string; label: string }
+  | { type: 'url'; href: string; children: BbNode[] }
+  | { type: 'tid'; tid: number; label: string }
+  | { type: 'pid'; pid: number; tid?: number; label: string }
+  | { type: 'uid'; uid: number; label: string }
+  | { type: 'code'; code: string }
+  | { type: 'list'; items: BbNode[][] };
+
+const MAX_DEPTH = 10;
+
+const SAFE_COLOR_MAP: Record<string, string> = {
+  skyblue: '#3498DB',
+  royalblue: '#2E5AAC',
+  blue: '#1D5B9B',
+  darkblue: '#143B6E',
+  orange: '#D97706',
+  orangered: '#E04F26',
+  crimson: '#C02942',
+  red: '#C0392B',
+  firebrick: '#A93226',
+  darkred: '#7B241C',
+  green: '#1F7A53',
+  limegreen: '#2E9E4B',
+  seagreen: '#2E8B57',
+  teal: '#0D9488',
+  deeppink: '#D63384',
+  tomato: '#E5533D',
+  coral: '#E66B4C',
+  purple: '#7D3C98',
+  indigo: '#4B369D',
+  burlywood: '#A67C52',
+  sandybrown: '#C67B3E',
+  sienna: '#8D4925',
+  chocolate: '#A0522D',
+  silver: '#7A7A7A',
+  gray: '#7A7A7A',
+};
+
+export function normalizeBbColor(raw: string): string {
+  const c = raw.trim().toLowerCase().replace(/['"]/g, '');
+  if (/^#[0-9a-f]{3,6}$/i.test(c)) return c;
+  return SAFE_COLOR_MAP[c] || '#C0392B';
+}
+
+function normalizeTextChunk(raw: string): string {
+  return unescapeNgaHtml(raw);
+}
+
+function findClosingTag(input: string, tagName: string, fromIdx: number): { closeStart: number; closeEnd: number } | null {
+  const openRe = new RegExp(`\\[${tagName}(?:=[^\\]]*)?\\]`, 'gi');
+  const closeRe = new RegExp(`\\[\\/${tagName}\\]`, 'gi');
+  let depth = 1;
+  let pos = fromIdx;
+
+  while (pos < input.length) {
+    openRe.lastIndex = pos;
+    closeRe.lastIndex = pos;
+    const nextOpen = openRe.exec(input);
+    const nextClose = closeRe.exec(input);
+
+    if (!nextClose) return null;
+    if (nextOpen && nextOpen.index < nextClose.index) {
+      depth += 1;
+      pos = nextOpen.index + nextOpen[0].length;
+    } else {
+      depth -= 1;
+      if (depth === 0) {
+        return {
+          closeStart: nextClose.index,
+          closeEnd: nextClose.index + nextClose[0].length,
+        };
+      }
+      pos = nextClose.index + nextClose[0].length;
+    }
+  }
+  return null;
+}
+
+export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', depth = 0): BbNode[] {
+  if (!raw) return [];
+  if (depth >= MAX_DEPTH) {
+    return [{ type: 'text', text: normalizeTextChunk(raw) }];
+  }
+
+  let text = raw
+    .replace(/\r\n/g, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/\[h\]([\s\S]*?)\[\/h\]/gi, (_, inner) => `[heading]${inner}[/heading]`)
+    .replace(/^====+\s*$/gm, '[hr]')
+    .replace(/^===(.+?)===\s*$/gm, '[heading]$1[/heading]');
+
+  // Normalize NGA reply prefix: [b]Reply to [pid=123,456,1]Reply[/pid] Post by [uid=789]Name[/uid] (2026-12-01 12:00)[/b]
+  text = text.replace(
+    /\[b\]Reply to \[pid=(\d+)(?:,(\d+))?(?:,\d+)?\](?:Reply|Topic)\[\/pid\] Post by \[uid=(-?\d+)\]([^\[]*?)\[\/uid\](?:\s*\(([^)]+)\))?\[\/b\]\n*/gi,
+    (_, pid, tid, uid, author, time) =>
+      `[__reply_hdr pid=${pid} tid=${tid || ''} uid=${uid} time=${encodeURIComponent(time || '')}]${encodeURIComponent(author)}[/__reply_hdr]`
+  );
+
+  const nodes: BbNode[] = [];
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    const openIdx = text.indexOf('[', cursor);
+    if (openIdx === -1) {
+      pushTextWithBreaks(nodes, text.slice(cursor));
+      break;
+    }
+
+    if (openIdx > cursor) {
+      pushTextWithBreaks(nodes, text.slice(cursor, openIdx));
+    }
+
+    const closeBracket = text.indexOf(']', openIdx);
+    if (closeBracket === -1) {
+      pushTextWithBreaks(nodes, text.slice(openIdx));
+      break;
+    }
+
+    const tagContent = text.slice(openIdx + 1, closeBracket);
+
+    // Self-closing [hr]
+    if (tagContent.toLowerCase() === 'hr') {
+      nodes.push({ type: 'hr' });
+      cursor = closeBracket + 1;
+      continue;
+    }
+
+    // Smile tag: [s:ac:blink] or [s:1]
+    if (/^s:/i.test(tagContent)) {
+      const code = tagContent.slice(2);
+      const smile = resolveNgaSmileUrl(code);
+      if (smile) {
+        nodes.push({
+          type: 'smile',
+          url: smile.url,
+          code: `[${tagContent}]`,
+          label: smile.label,
+        });
+      } else {
+        nodes.push({ type: 'text', text: `[${tagContent}]` });
+      }
+      cursor = closeBracket + 1;
+      continue;
+    }
+
+    // Match opening tag name + optional =attr
+    const tagMatch = tagContent.match(/^([a-zA-Z0-9_]+)(?:=([\s\S]*))?$/);
+    // Special internal reply header tag
+    if (tagContent.startsWith('__reply_hdr ')) {
+      const endTag = '[/__reply_hdr]';
+      const endIdx = text.indexOf(endTag, closeBracket + 1);
+      if (endIdx !== -1) {
+        const innerAuthor = decodeURIComponent(text.slice(closeBracket + 1, endIdx));
+        const pidM = tagContent.match(/pid=(\d+)/);
+        const tidM = tagContent.match(/tid=(\d*)/);
+        const uidM = tagContent.match(/uid=(-?\d+)/);
+        const timeM = tagContent.match(/time=([^\]\s]*)/);
+        nodes.push({
+          type: 'replyHeader',
+          pid: pidM ? Number(pidM[1]) : undefined,
+          tid: tidM && tidM[1] ? Number(tidM[1]) : undefined,
+          uid: uidM ? Number(uidM[1]) : undefined,
+          author: normalizeTextChunk(innerAuthor),
+          time: timeM && timeM[1] ? decodeURIComponent(timeM[1]) : undefined,
+        });
+        cursor = endIdx + endTag.length;
+        continue;
+      }
+    }
+
+    if (!tagMatch) {
+      nodes.push({ type: 'text', text: '[' });
+      cursor = openIdx + 1;
+      continue;
+    }
+
+    const rawTagName = tagMatch[1].toLowerCase();
+    const attr = tagMatch[2];
+
+    const supported = new Set([
+      'b',
+      'i',
+      'u',
+      'del',
+      's',
+      'color',
+      'size',
+      'align',
+      'heading',
+      'quote',
+      'collapse',
+      'img',
+      'url',
+      'tid',
+      'pid',
+      'uid',
+      'code',
+      'list',
+      'flash',
+    ]);
+
+    if (!supported.has(rawTagName)) {
+      nodes.push({ type: 'text', text: text.slice(openIdx, closeBracket + 1) });
+      cursor = closeBracket + 1;
+      continue;
+    }
+
+    const closing = findClosingTag(text, rawTagName, closeBracket + 1);
+    if (!closing) {
+      nodes.push({ type: 'text', text: text.slice(openIdx, closeBracket + 1) });
+      cursor = closeBracket + 1;
+      continue;
+    }
+
+    const inner = text.slice(closeBracket + 1, closing.closeStart);
+    cursor = closing.closeEnd;
+
+    switch (rawTagName) {
+      case 'b':
+        nodes.push({ type: 'bold', children: parseBbCode(inner, attachBase, depth + 1) });
+        break;
+      case 'i':
+        nodes.push({ type: 'italic', children: parseBbCode(inner, attachBase, depth + 1) });
+        break;
+      case 'u':
+        nodes.push({ type: 'underline', children: parseBbCode(inner, attachBase, depth + 1) });
+        break;
+      case 'del':
+      case 's':
+        nodes.push({ type: 'del', children: parseBbCode(inner, attachBase, depth + 1) });
+        break;
+      case 'color':
+        nodes.push({
+          type: 'color',
+          color: normalizeBbColor(attr || ''),
+          children: parseBbCode(inner, attachBase, depth + 1),
+        });
+        break;
+      case 'size': {
+        const num = parseFloat((attr || '100').replace('%', ''));
+        const scale = Number.isFinite(num)
+          ? attr?.includes('%')
+            ? Math.max(0.75, Math.min(1.6, num / 100))
+            : Math.max(0.75, Math.min(1.6, num / 14))
+          : 1;
+        nodes.push({
+          type: 'size',
+          scale,
+          children: parseBbCode(inner, attachBase, depth + 1),
+        });
+        break;
+      }
+      case 'align': {
+        const a = (attr || 'left').trim().toLowerCase();
+        const align = a === 'center' || a === 'right' ? a : 'left';
+        nodes.push({
+          type: 'align',
+          align,
+          children: parseBbCode(inner, attachBase, depth + 1),
+        });
+        break;
+      }
+      case 'heading':
+        nodes.push({ type: 'heading', children: parseBbCode(inner, attachBase, depth + 1) });
+        break;
+      case 'quote': {
+        const cleanedInner = inner.replace(/^\n+|\n+$/g, '');
+        nodes.push({ type: 'quote', children: parseBbCode(cleanedInner, attachBase, depth + 1) });
+        break;
+      }
+      case 'collapse': {
+        const title = attr ? normalizeTextChunk(attr) : '点击展开折叠内容';
+        const cleanedInner = inner.replace(/^\n+|\n+$/g, '');
+        nodes.push({
+          type: 'collapse',
+          title,
+          children: parseBbCode(cleanedInner, attachBase, depth + 1),
+        });
+        break;
+      }
+      case 'img': {
+        const resolved = resolveImageUrl(inner, attachBase);
+        if (resolved) {
+          nodes.push({ type: 'img', url: resolved });
+        }
+        break;
+      }
+      case 'url': {
+        const href = unescapeNgaHtml((attr || inner).trim());
+        const children = attr
+          ? parseBbCode(inner, attachBase, depth + 1)
+          : [{ type: 'text', text: href } as BbNode];
+        nodes.push({ type: 'url', href, children });
+        break;
+      }
+      case 'tid': {
+        const tidNum = Number((attr || inner).split(',')[0]);
+        if (Number.isFinite(tidNum) && tidNum > 0) {
+          nodes.push({
+            type: 'tid',
+            tid: tidNum,
+            label: normalizeTextChunk(inner) || `主题 #${tidNum}`,
+          });
+        } else {
+          nodes.push({ type: 'text', text: normalizeTextChunk(inner) });
+        }
+        break;
+      }
+      case 'pid': {
+        const parts = (attr || inner).split(',');
+        const pidNum = Number(parts[0]);
+        const tidNum = parts[1] ? Number(parts[1]) : undefined;
+        if (Number.isFinite(pidNum) && pidNum > 0) {
+          nodes.push({
+            type: 'pid',
+            pid: pidNum,
+            tid: tidNum && Number.isFinite(tidNum) ? tidNum : undefined,
+            label: normalizeTextChunk(inner) || `回复 #${pidNum}`,
+          });
+        } else {
+          nodes.push({ type: 'text', text: normalizeTextChunk(inner) });
+        }
+        break;
+      }
+      case 'uid': {
+        const uidNum = Number(attr || inner);
+        nodes.push({
+          type: 'uid',
+          uid: Number.isFinite(uidNum) ? uidNum : 0,
+          label: normalizeTextChunk(inner),
+        });
+        break;
+      }
+      case 'code':
+        nodes.push({ type: 'code', code: normalizeTextChunk(inner.replace(/^\n+|\n+$/g, '')) });
+        break;
+      case 'list': {
+        const rawItems = inner
+          .split(/\[\*\]/g)
+          .map((x) => x.trim())
+          .filter(Boolean);
+        nodes.push({
+          type: 'list',
+          items: rawItems.map((item) => parseBbCode(item, attachBase, depth + 1)),
+        });
+        break;
+      }
+      case 'flash': {
+        const href = unescapeNgaHtml(inner.trim());
+        nodes.push({
+          type: 'url',
+          href,
+          children: [{ type: 'text', text: `[多媒体链接] ${href}` }],
+        });
+        break;
+      }
+    }
+  }
+
+  return nodes;
+}
+
+function pushTextWithBreaks(nodes: BbNode[], chunk: string) {
+  if (!chunk) return;
+  const parts = chunk.split('\n');
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i]) {
+      nodes.push({ type: 'text', text: normalizeTextChunk(parts[i]) });
+    }
+    if (i < parts.length - 1) {
+      nodes.push({ type: 'br' });
+    }
+  }
+}
+
+export function extractImagesFromBbNodes(nodes: BbNode[]): string[] {
+  const urls: string[] = [];
+  const walk = (list: BbNode[]) => {
+    for (const n of list) {
+      if (n.type === 'img') urls.push(n.url);
+      else if ('children' in n && Array.isArray(n.children)) walk(n.children);
+      else if (n.type === 'list') n.items.forEach(walk);
+    }
+  };
+  walk(nodes);
+  return urls;
+}
+
+export function bbCodeToPlainPreview(raw: string, maxLen = 120): string {
+  const cleaned = unescapeNgaHtml(raw)
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/\[quote\][\s\S]*?\[\/quote\]/gi, '')
+    .replace(/\[b\]Reply to \[pid=[^\]]+\](?:Reply|Topic)\[\/pid\][\s\S]*?\[\/b\]/gi, '')
+    .replace(/\[s:([^\]]+)\]/gi, '[$1]')
+    .replace(/\[img\][\s\S]*?\[\/img\]/gi, '[图片]')
+    .replace(/\[\/?[a-zA-Z0-9_]+(?:=[^\]]*)?\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return cleaned.slice(0, maxLen) + '…';
+}

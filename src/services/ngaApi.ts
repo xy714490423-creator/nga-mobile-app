@@ -1,0 +1,774 @@
+import { FALLBACK_CATEGORIES, type BoardCategory, type BoardEntry } from '../constants/boards';
+import type {
+  NgaFavorFolder,
+  NgaNotificationsResult,
+  NgaPostAttachment,
+  NgaPostComment,
+  NgaPostItem,
+  NgaReplyNotification,
+  NgaSession,
+  NgaSubForum,
+  NgaThreadDetailResult,
+  NgaThreadItem,
+  NgaThreadListResult,
+  NgaUserProfile,
+} from '../types/nga';
+import {
+  buildCookieHeader,
+  decodeNgaBuffer,
+  getAnonyName,
+  normalizeObjectList,
+  parseNgaJson,
+  parseTitleFont,
+  resolveAvatarUrl,
+  resolveImageUrl,
+  unescapeNgaHtml,
+} from './ngaJson';
+
+const NGA_BASE_URL = 'https://bbs.nga.cn';
+const NGA_USER_AGENT = 'NGA_WP_JW';
+
+export class NgaApiError extends Error {
+  readonly code?: number;
+  readonly isAuthError: boolean;
+
+  constructor(message: string, options?: { code?: number; isAuthError?: boolean }) {
+    super(message);
+    this.name = 'NgaApiError';
+    this.code = options?.code;
+    this.isAuthError = Boolean(options?.isAuthError);
+  }
+}
+
+let cachedGuestJs = `${Math.floor(Date.now() / 1000)}`;
+
+function encodeFormBody(params: Record<string, string | number | undefined>): string {
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined) continue;
+    parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+  }
+  return parts.join('&');
+}
+
+export function extractApiError(payload: Record<string, unknown>): NgaApiError | null {
+  const errField = payload.error;
+  const dataField = payload.data as Record<string, unknown> | undefined;
+  const msgObj = dataField?.__MESSAGE as Record<string, unknown> | undefined;
+
+  let rawMessage = '';
+  let code: number | undefined;
+
+  if (msgObj) {
+    const codeVal = Number(msgObj['0']);
+    if (Number.isFinite(codeVal)) code = codeVal;
+    if (typeof msgObj['1'] === 'string' && msgObj['1'].trim()) {
+      rawMessage = msgObj['1'].trim();
+    }
+  }
+
+  if (!rawMessage && errField) {
+    const errArr = normalizeObjectList<string>(errField);
+    if (errArr.length > 0 && typeof errArr[0] === 'string') {
+      rawMessage = errArr[0].trim();
+    }
+  }
+
+  if (!rawMessage) return null;
+
+  const isAuthError =
+    code === 2048 ||
+    rawMessage.includes('登录') ||
+    rawMessage.includes('登入') ||
+    rawMessage.includes('2048') ||
+    rawMessage.includes('权限不足') ||
+    rawMessage.includes('未登录');
+
+  return new NgaApiError(unescapeNgaHtml(rawMessage), { code, isAuthError });
+}
+
+async function requestNga(
+  path: string,
+  options: {
+    method?: 'GET' | 'POST';
+    query?: Record<string, string | number | undefined>;
+    form?: Record<string, string | number | undefined>;
+    session?: NgaSession | null;
+  } = {}
+): Promise<Record<string, unknown>> {
+  const method = options.method || 'GET';
+  const qs = options.query ? encodeFormBody(options.query) : '';
+  const url = `${NGA_BASE_URL}${path}${qs ? `?${qs}` : ''}`;
+
+  const doFetch = async (): Promise<{ text: string; status: number }> => {
+    const cookie = buildCookieHeader(options.session ?? null, cachedGuestJs);
+    const headers: Record<string, string> = {
+      'User-Agent': NGA_USER_AGENT,
+      Referer: `${NGA_BASE_URL}/`,
+    };
+    if (cookie) {
+      headers.Cookie = cookie;
+    }
+
+    const fetchInit: RequestInit = { method, headers };
+    if (method === 'POST') {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+      fetchInit.body = encodeFormBody(options.form || {});
+    }
+
+    const res = await fetch(url, fetchInit);
+    const buf = await res.arrayBuffer();
+    const text = decodeNgaBuffer(buf, res.headers.get('content-type'));
+    return { text, status: res.status };
+  };
+
+  let { text, status } = await doFetch();
+
+  // Recover automatically if NGA responds with ERROR:15 guestJs verification HTML
+  if (!options.session && text.includes('guestJs=')) {
+    const match = text.match(/guestJs=([^;'"]+)/);
+    if (match?.[1]) {
+      cachedGuestJs = match[1];
+      ({ text, status } = await doFetch());
+    }
+  }
+
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('window.script_muti_get_var_store=')) {
+    if (trimmed.includes('访客不能直接访问')) {
+      throw new NgaApiError('访客校验受限，请稍后重试或登录 NGA 账号', { isAuthError: true });
+    }
+    if (status >= 400) {
+      throw new NgaApiError(`NGA 服务返回异常状态 (${status})`);
+    }
+    throw new NgaApiError('NGA 返回了非预期网页响应，可能需要登录或网络受限');
+  }
+
+  const parsed = parseNgaJson<Record<string, unknown>>(trimmed);
+  const apiErr = extractApiError(parsed);
+  if (apiErr) {
+    throw apiErr;
+  }
+  return parsed;
+}
+
+export function parseThreadListPayload(
+  payload: Record<string, unknown>,
+  fallbackFid = 0
+): NgaThreadListResult {
+  const data = (payload.data || payload) as Record<string, unknown>;
+  const fObj = (data.__F || {}) as Record<string, unknown>;
+  const rawThreads = normalizeObjectList<Record<string, unknown>>(data.__T);
+
+  const subForums: NgaSubForum[] = [];
+  if (fObj.sub_forums && typeof fObj.sub_forums === 'object') {
+    for (const [key, val] of Object.entries(fObj.sub_forums as Record<string, unknown>)) {
+      if (!Array.isArray(val) || val.length < 2) continue;
+      const isStid = key.startsWith('t');
+      const idPart = isStid ? key.slice(1) : String(val[0] ?? key);
+      subForums.push({
+        key,
+        fid: isStid ? undefined : idPart,
+        stid: isStid ? idPart : undefined,
+        name: unescapeNgaHtml(String(val[1] || '')),
+        info: val[2] ? unescapeNgaHtml(String(val[2])) : undefined,
+        mirrorId: typeof val[3] === 'number' ? val[3] : undefined,
+      });
+    }
+  }
+
+  const toppedTid = typeof fObj.topped_topic === 'number' ? fObj.topped_topic : undefined;
+
+  const threads: NgaThreadItem[] = rawThreads.map((t) => {
+    const typeNum = Number(t.type || 0);
+    const font = parseTitleFont(typeof t.topic_misc === 'string' ? t.topic_misc : null);
+    const rawAuthor = String(t.author || '');
+    const { displayName: authorName } = getAnonyName(rawAuthor);
+    const rawLastPoster = String(t.lastposter || '');
+    const { displayName: lastPosterName } = getAnonyName(rawLastPoster);
+    const miscVar = t.topic_misc_var as Record<string, unknown> | undefined;
+    const isCollection =
+      Boolean((typeNum & (1 << 15)) !== 0) || Number(miscVar?.['1']) === 33;
+
+    let replySnippet: NgaThreadItem['replySnippet'];
+    const pObj = t.__P as Record<string, unknown> | undefined;
+    if (pObj && typeof pObj === 'object') {
+      replySnippet = {
+        pid: Number(pObj.pid || 0),
+        content: unescapeNgaHtml(String(pObj.content || '')),
+        postdate: Number(pObj.postdate || 0),
+      };
+    }
+
+    return {
+      tid: Number(t.tid || 0),
+      fid: Number(t.fid ?? fallbackFid),
+      stid: font.stid,
+      subject: unescapeNgaHtml(String(t.subject || '无标题')),
+      author: authorName || String(t.authorid || '未知'),
+      authorid: Number(t.authorid || 0),
+      postdate: Number(t.postdate || 0),
+      lastpost: Number(t.lastpost || t.postdate || 0),
+      lastposter: lastPosterName || authorName || '',
+      replies: Number(t.replies || 0),
+      recommend: Number(t.recommend || 0),
+      type: typeNum,
+      isTopped: toppedTid ? Number(t.tid) === toppedTid : false,
+      isDigest: (typeNum & (1 << 4)) !== 0 || Number(t.digest || 0) === 1,
+      isLocked: (typeNum & (1 << 10)) !== 0,
+      isCollection,
+      titleColor: font.color,
+      titleBold: font.bold,
+      titleItalic: font.italic,
+      titleStrike: font.strike,
+      replySnippet,
+    };
+  });
+
+  const perPage = Number(data.__T__ROWS_PAGE || 35) || 35;
+  const totalRows = Number(data.__ROWS || threads.length) || threads.length;
+
+  return {
+    forumName: unescapeNgaHtml(String(fObj.name || '版面主题')),
+    fid: Number(fObj.fid ?? fallbackFid),
+    totalRows,
+    perPage,
+    threads,
+    subForums,
+    toppedTid,
+  };
+}
+
+export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaThreadDetailResult {
+  const data = (payload.data || payload) as Record<string, unknown>;
+  const globalObj = (data.__GLOBAL || {}) as Record<string, unknown>;
+  const attachBaseUrl = String(globalObj._ATTACH_BASE_VIEW || 'img.nga.cn/attachments');
+  const tObj = (data.__T || {}) as Record<string, unknown>;
+  const fObj = (data.__F || {}) as Record<string, unknown>;
+  const usersMap = (data.__U || {}) as Record<string, Record<string, unknown>>;
+  const rawPosts = normalizeObjectList<Record<string, unknown>>(data.__R);
+
+  const resolveUser = (uidNum: number, fallbackName?: string) => {
+    const u = usersMap[String(uidNum)];
+    const rawName =
+      (u && typeof u.username === 'string' && !/^UID:?\d+$/.test(u.username) ? u.username : '') ||
+      fallbackName ||
+      (u && typeof u.username === 'string' ? u.username : '') ||
+      (uidNum === Number(tObj.authorid) ? String(tObj.author || '') : '') ||
+      `UID:${uidNum}`;
+
+    const { displayName, isAnonymous } = getAnonyName(rawName);
+    return {
+      name: displayName,
+      isAnonymous: isAnonymous || uidNum < 0,
+      avatar: resolveAvatarUrl(u?.avatar),
+      group: u?.honor ? unescapeNgaHtml(String(u.honor)) : undefined,
+      reputation: typeof u?.reputation === 'string' ? u.reputation : undefined,
+    };
+  };
+
+  const posts: NgaPostItem[] = rawPosts.map((r, index) => {
+    const authorid = Number(r.authorid || 0);
+    const user = resolveUser(authorid, typeof r.author === 'string' ? r.author : undefined);
+
+    const rawAttachs = normalizeObjectList<Record<string, unknown>>(r.attachs);
+    const attachs: NgaPostAttachment[] = rawAttachs
+      .map((a) => ({
+        attachurl: String(a.attachurl || ''),
+        name: String(a.name || ''),
+        type: String(a.type || 'img'),
+        size: Number(a.size || 0),
+        url: resolveImageUrl(`./${String(a.attachurl || '').replace(/^\.\//, '')}`, attachBaseUrl),
+      }))
+      .filter((a) => Boolean(a.attachurl));
+
+    const rawComments = normalizeObjectList<Record<string, unknown>>(r.comment);
+    const comments: NgaPostComment[] = rawComments.map((c) => {
+      const cUid = Number(c.authorid || 0);
+      const cUser = resolveUser(cUid, typeof c.author === 'string' ? c.author : undefined);
+      return {
+        pid: Number(c.pid || 0),
+        tid: Number(c.tid || tObj.tid || 0),
+        author: cUser.name,
+        authorid: cUid,
+        avatar: cUser.avatar,
+        content: String(c.content || ''),
+        postdate: String(c.postdate || ''),
+      };
+    });
+
+    return {
+      pid: Number(r.pid || 0),
+      tid: Number(r.tid || tObj.tid || 0),
+      fid: Number(r.fid || tObj.fid || 0),
+      lou: r.lou !== undefined ? Number(r.lou) : index,
+      authorid,
+      author: user.name,
+      authorGroup: user.group,
+      avatar: user.avatar,
+      reputation: user.reputation,
+      subject: unescapeNgaHtml(String(r.subject || '')),
+      content: String(r.content || ''),
+      postdate: String(r.postdate || ''),
+      postTimestamp: Number(r.postdatetimestamp || 0),
+      fromClient: typeof r.from_client === 'string' ? r.from_client : undefined,
+      recommend: Number(r.recommend || 0),
+      score: Number(r.score || 0),
+      alterinfo: typeof r.alterinfo === 'string' && r.alterinfo ? unescapeNgaHtml(r.alterinfo) : undefined,
+      attachs,
+      comments,
+      isAnonymous: user.isAnonymous,
+    };
+  });
+
+  const currentPage = Number(data.__PAGE || 1) || 1;
+  const totalRows = Number(data.__ROWS || posts.length) || posts.length;
+  const perPage = Number(data.__R__ROWS_PAGE || 20) || 20;
+  const totalPages = Math.max(1, Math.ceil(totalRows / perPage));
+  const opAuthor = getAnonyName(String(tObj.author || '')).displayName;
+
+  return {
+    tid: Number(tObj.tid || posts[0]?.tid || 0),
+    fid: Number(tObj.fid || fObj.fid || posts[0]?.fid || 0),
+    forumName: unescapeNgaHtml(String(fObj.name || '论坛主题')),
+    subject: unescapeNgaHtml(String(tObj.subject || posts[0]?.subject || '无标题')),
+    author: opAuthor || String(tObj.authorid || ''),
+    authorid: Number(tObj.authorid || posts[0]?.authorid || 0),
+    replies: Number(tObj.replies || Math.max(0, totalRows - 1)),
+    locked: Number(tObj.locked || 0) === 1,
+    digest: Number(tObj.digest || 0) === 1,
+    currentPage,
+    totalRows,
+    perPage,
+    totalPages,
+    attachBaseUrl,
+    posts,
+  };
+}
+
+export function parseNotificationsPayload(payload: Record<string, unknown>): NgaNotificationsResult {
+  const data = (payload.data || payload) as Record<string, unknown>;
+  const root = (data['0'] || data) as Record<string, unknown>;
+
+  const mapRows = (rawBucket: unknown, kind: NgaReplyNotification['kind']): NgaReplyNotification[] => {
+    const rows = normalizeObjectList<Record<string, unknown>>(rawBucket);
+    return rows
+      .map((item, idx) => {
+        const tid = Number(item['6'] || item.tid || 0);
+        const replyPid = Number(item['7'] || item.pid || 0);
+        const repliedPid = Number(item['8'] || 0);
+        const timestamp = Number(item['9'] || item.time || 0);
+        const authorId = Number(item['1'] || item.from_uid || 0);
+        const rawAuthor = String(item['2'] || item.from_username || `UID:${authorId}`);
+        const authorName = getAnonyName(rawAuthor).displayName;
+        const repliedId = Number(item['3'] || 0);
+        const repliedName = String(item['4'] || '');
+        const threadSubject = unescapeNgaHtml(String(item['5'] || item.title || '主题回复'));
+        const page = Number(item['10'] || 1) || 1;
+
+        return {
+          id: `${kind}_${tid}_${replyPid}_${timestamp}_${idx}`,
+          kind,
+          authorId,
+          authorName,
+          repliedId,
+          repliedName,
+          threadSubject,
+          tid,
+          replyPid,
+          repliedPid,
+          page,
+          timestamp,
+        };
+      })
+      .reverse();
+  };
+
+  return {
+    replies: mapRows(root['0'], 'reply'),
+    pms: mapRows(root['1'], 'pm'),
+    approbations: mapRows(root['2'], 'approbation'),
+  };
+}
+
+export function parseFavorFoldersPayload(payload: Record<string, unknown>): NgaFavorFolder[] {
+  const data = (payload.data || payload) as Record<string, unknown>;
+  const rawList = normalizeObjectList<Record<string, unknown>>(data['0'] ?? data);
+  const folders: NgaFavorFolder[] = [];
+
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    // list_folder can return nested folder maps or objects with id/name
+    if (item.id !== undefined || item.name !== undefined) {
+      const id = String(item.id ?? '1');
+      folders.push({
+        id,
+        name: unescapeNgaHtml(String(item.name || (id === '1' ? '默认收藏夹' : `收藏夹 ${id}`))),
+        count: item.length !== undefined ? Number(item.length) : undefined,
+        isDefault: id === '1' || Number(item.type || 0) === 1,
+      });
+    } else {
+      for (const nested of Object.values(item)) {
+        if (nested && typeof nested === 'object') {
+          const n = nested as Record<string, unknown>;
+          if (n.id !== undefined || n.name !== undefined) {
+            const id = String(n.id ?? '1');
+            folders.push({
+              id,
+              name: unescapeNgaHtml(String(n.name || (id === '1' ? '默认收藏夹' : `收藏夹 ${id}`))),
+              count: n.length !== undefined ? Number(n.length) : undefined,
+              isDefault: id === '1' || Number(n.type || 0) === 1,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  if (folders.length === 0) {
+    return [{ id: '1', name: '默认收藏夹', isDefault: true }];
+  }
+  return folders;
+}
+
+export function parseCategoriesPayload(payload: Record<string, unknown>): BoardCategory[] {
+  const result = payload.result;
+  if (!Array.isArray(result) || result.length === 0) return FALLBACK_CATEGORIES;
+
+  const categories: BoardCategory[] = result.map((cat: Record<string, unknown>) => ({
+    id: String(cat._id || cat.id || ''),
+    name: unescapeNgaHtml(String(cat.name || '')),
+    groups: (Array.isArray(cat.groups) ? cat.groups : []).map((g: Record<string, unknown>) => ({
+      id: String(g.id || ''),
+      name: unescapeNgaHtml(String(g.name || '')),
+      forums: (Array.isArray(g.forums) ? g.forums : [])
+        .filter((f: Record<string, unknown>) => f && (f.fid !== undefined || f.stid !== undefined))
+        .map((f: Record<string, unknown>) => ({
+          fid: String(f.fid ?? ''),
+          stid: f.stid ? String(f.stid) : undefined,
+          name: unescapeNgaHtml(String(f.name || '')),
+          info: f.info ? unescapeNgaHtml(String(f.info)) : undefined,
+        })),
+    })),
+  }));
+
+  return categories.length > 0 ? categories : FALLBACK_CATEGORIES;
+}
+
+export const ngaApi = {
+  async fetchCategories(session?: NgaSession | null): Promise<BoardCategory[]> {
+    const payload = await requestNga('/app_api.php', {
+      method: 'POST',
+      query: { __lib: 'home', __act: 'category' },
+      session,
+    });
+    return parseCategoriesPayload(payload);
+  },
+
+  async searchBoards(keyword: string, page = 1, session?: NgaSession | null): Promise<BoardEntry[]> {
+    const payload = await requestNga('/forum.php', {
+      method: 'GET',
+      query: { key: keyword, page, __output: 11 },
+      session,
+    });
+    const data = (payload.data || payload) as Record<string, unknown>;
+    const raw = normalizeObjectList<Record<string, unknown>>(data['0'] ?? data.__F ?? data);
+    return raw
+      .filter((x) => x && (x.fid !== undefined || x.id !== undefined) && x.name)
+      .map((x) => ({
+        fid: String(x.fid ?? x.id),
+        name: unescapeNgaHtml(String(x.name)),
+        info: x.info ? unescapeNgaHtml(String(x.info)) : undefined,
+      }));
+  },
+
+  async fetchBoardThreads(params: {
+    fid?: string | number;
+    stid?: string | number;
+    page?: number;
+    recommend?: boolean;
+    orderBy?: 'lastpostdesc' | 'postdatedesc';
+    key?: string;
+    content?: boolean;
+    session?: NgaSession | null;
+  }): Promise<NgaThreadListResult> {
+    const query: Record<string, string | number | undefined> = {
+      fid: params.fid !== undefined && params.fid !== '' ? params.fid : undefined,
+      stid: params.stid !== undefined && params.stid !== '' ? params.stid : undefined,
+      page: params.page || 1,
+      order_by: params.orderBy,
+      recommend: params.recommend ? 1 : undefined,
+      key: params.key?.trim() ? params.key.trim() : undefined,
+      content: params.key?.trim() && params.content ? 1 : undefined,
+      __output: 11,
+      __inchst: 'UTF8',
+    };
+    const payload = await requestNga('/thread.php', {
+      method: 'GET',
+      query,
+      session: params.session,
+    });
+    return parseThreadListPayload(payload, Number(params.fid || 0));
+  },
+
+  async fetchThreadDetail(params: {
+    tid?: number;
+    pid?: number;
+    page?: number | 'e';
+    authorid?: number;
+    session?: NgaSession | null;
+  }): Promise<NgaThreadDetailResult> {
+    const query: Record<string, string | number | undefined> = {
+      tid: params.pid ? undefined : params.tid,
+      pid: params.pid,
+      page: params.pid ? undefined : params.page || 1,
+      authorid: params.authorid || undefined,
+      __output: 11,
+    };
+    const payload = await requestNga('/read.php', {
+      method: 'GET',
+      query,
+      session: params.session,
+    });
+    return parseThreadDetailPayload(payload);
+  },
+
+  async fetchFavoriteFolders(session: NgaSession): Promise<NgaFavorFolder[]> {
+    try {
+      const payload = await requestNga('/nuke.php', {
+        method: 'POST',
+        query: { __lib: 'topic_favor_v2', __act: 'list_folder', __output: 11 },
+        session,
+      });
+      return parseFavorFoldersPayload(payload);
+    } catch (err) {
+      if (err instanceof NgaApiError && err.isAuthError) throw err;
+      return [{ id: '1', name: '默认收藏夹', isDefault: true }];
+    }
+  },
+
+  async fetchFavoriteThreads(
+    session: NgaSession,
+    folderId = '1',
+    page = 1
+  ): Promise<NgaThreadListResult> {
+    const payload = await requestNga('/thread.php', {
+      method: 'GET',
+      query: { favor: folderId, page, __output: 11 },
+      session,
+    });
+    return parseThreadListPayload(payload, 0);
+  },
+
+  async addFavoriteThread(session: NgaSession, tid: number, pid = 0, folder = '1'): Promise<void> {
+    await requestNga('/nuke.php', {
+      method: 'POST',
+      query: { __lib: 'topic_favor_v2', __act: 'add', __output: 11 },
+      form: {
+        action: 'add',
+        folder,
+        tid,
+        pid,
+      },
+      session,
+    });
+  },
+
+  async removeFavoriteThread(
+    session: NgaSession,
+    tid: number,
+    pid = 0,
+    page = 1
+  ): Promise<void> {
+    const tidarray = pid > 0 ? `${tid}_${pid}` : String(tid);
+    await requestNga('/nuke.php', {
+      method: 'POST',
+      query: { __lib: 'topic_favor', __act: 'topic_favor', __output: 11 },
+      form: {
+        action: 'del',
+        raw: 3,
+        tid,
+        page,
+        tidarray,
+      },
+      session,
+    });
+  },
+
+  async fetchMyReplies(
+    session: NgaSession,
+    page = 1
+  ): Promise<NgaThreadListResult> {
+    const payload = await requestNga('/thread.php', {
+      method: 'GET',
+      query: {
+        searchpost: 1,
+        authorid: session.uid,
+        page,
+        __output: 11,
+      },
+      session,
+    });
+    return parseThreadListPayload(payload, 0);
+  },
+
+  async fetchMyThreads(
+    session: NgaSession,
+    page = 1
+  ): Promise<NgaThreadListResult> {
+    const payload = await requestNga('/thread.php', {
+      method: 'GET',
+      query: {
+        authorid: session.uid,
+        page,
+        __output: 11,
+      },
+      session,
+    });
+    return parseThreadListPayload(payload, 0);
+  },
+
+  async fetchNotifications(session: NgaSession): Promise<NgaNotificationsResult> {
+    try {
+      const payload = await requestNga('/nuke.php', {
+        method: 'POST',
+        query: {
+          __lib: 'noti',
+          __act: 'get_all',
+          raw: 3,
+          time_limit: 1,
+          __output: 11,
+        },
+        session,
+      });
+      return parseNotificationsPayload(payload);
+    } catch (err) {
+      if (err instanceof NgaApiError && err.isAuthError) throw err;
+      // Fallback to __output=8 (GBK loose JSON) in case __output=11 fails on certain noti payloads
+      const payload = await requestNga('/nuke.php', {
+        method: 'POST',
+        query: {
+          __lib: 'noti',
+          __act: 'get_all',
+          raw: 3,
+          time_limit: 1,
+          __output: 8,
+        },
+        session,
+      });
+      return parseNotificationsPayload(payload);
+    }
+  },
+
+  async clearNotifications(session: NgaSession): Promise<void> {
+    await requestNga('/nuke.php', {
+      method: 'POST',
+      query: { __lib: 'noti', __act: 'del', raw: 3, __output: 11 },
+      session,
+    });
+  },
+
+  async fetchUserProfile(uid: string | number, session?: NgaSession | null): Promise<NgaUserProfile | null> {
+    const payload = await requestNga('/nuke.php', {
+      method: 'GET',
+      query: { __lib: 'ucp', __act: 'get', uid, __output: 11 },
+      session,
+    });
+    const data = payload.data as Record<string, unknown> | unknown[] | undefined;
+    const u = Array.isArray(data)
+      ? (data[0] as Record<string, unknown>)
+      : ((data?.['0'] || data) as Record<string, unknown>);
+    if (!u || !u.uid) return null;
+    return {
+      uid: Number(u.uid),
+      username: getAnonyName(String(u.username || `UID:${u.uid}`)).displayName,
+      group: u.group ? unescapeNgaHtml(String(u.group)) : undefined,
+      avatar: resolveAvatarUrl(u.avatar),
+      rvrc: typeof u.rvrc === 'number' ? u.rvrc : undefined,
+      money: typeof u.money === 'number' ? u.money : undefined,
+      fame: typeof u.fame === 'number' ? u.fame : undefined,
+      posts: typeof u.posts === 'number' ? u.posts : undefined,
+      regdate: typeof u.regdate === 'number' ? u.regdate : undefined,
+      ipLoc: u.ipLoc ? unescapeNgaHtml(String(u.ipLoc)) : undefined,
+      sign: u.sign ? unescapeNgaHtml(String(u.sign)) : undefined,
+      honor: u.honor ? unescapeNgaHtml(String(u.honor)) : undefined,
+    };
+  },
+
+  async fetchFavoriteBoards(session: NgaSession): Promise<BoardEntry[]> {
+    const payload = await requestNga('/nuke.php', {
+      method: 'POST',
+      query: { __lib: 'forum_favor2', __act: 'forum_favor', action: 'get', __output: 11 },
+      session,
+    });
+    const data = (payload.data || payload) as Record<string, unknown>;
+    const list = normalizeObjectList<Record<string, unknown>>(data['0'] ?? data);
+    const out: BoardEntry[] = [];
+    for (const item of list) {
+      if (item && (item.fid !== undefined || item.id !== undefined) && item.name) {
+        out.push({
+          fid: String(item.fid ?? item.id),
+          name: unescapeNgaHtml(String(item.name)),
+          info: item.info ? unescapeNgaHtml(String(item.info)) : undefined,
+        });
+      }
+    }
+    return out;
+  },
+
+  async votePost(
+    session: NgaSession,
+    tid: number,
+    pid: number,
+    value: 1 | -1
+  ): Promise<number> {
+    const payload = await requestNga('/nuke.php', {
+      method: 'POST',
+      query: { __lib: 'topic_recommend', __act: 'add', __output: 11 },
+      form: { tid, pid, raw: 3, value },
+      session,
+    });
+    const data = (payload.data || {}) as Record<string, unknown>;
+    const delta = Number(data['1'] ?? data['0'] ?? 0);
+    return Number.isFinite(delta) ? delta : 0;
+  },
+
+  async submitPost(params: {
+    session: NgaSession;
+    action: 'new' | 'reply' | 'quote';
+    fid?: string | number;
+    tid?: number;
+    pid?: number;
+    subject?: string;
+    content: string;
+  }): Promise<{ message: string; tid?: number; pid?: number }> {
+    const payload = await requestNga('/post.php', {
+      method: 'POST',
+      query: {
+        lite: 'js',
+        __inchst: 'UTF8',
+      },
+      form: {
+        step: 2,
+        action: params.action,
+        fid: params.fid,
+        tid: params.tid,
+        pid: params.pid,
+        post_subject: params.subject || '',
+        post_content: params.content,
+        __inchst: 'UTF8',
+      },
+      session: params.session,
+    });
+
+    const data = (payload.data || {}) as Record<string, unknown>;
+    const msg = data.__MESSAGE as Record<string, unknown> | undefined;
+    const textMsg =
+      (msg && typeof msg['1'] === 'string' && msg['1']) || '操作已提交';
+    return {
+      message: unescapeNgaHtml(textMsg),
+      tid: data.tid ? Number(data.tid) : undefined,
+      pid: data.pid ? Number(data.pid) : undefined,
+    };
+  },
+};

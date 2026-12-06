@@ -1,0 +1,320 @@
+import { Buffer } from 'buffer';
+import type { NgaSession } from '../types/nga';
+import { decodeGb18030 } from './gb18030';
+
+const ANONY_T1 = '甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥';
+const ANONY_T2 =
+  '王李张刘陈杨黄吴赵周徐孙马朱胡林郭何高罗郑梁谢宋唐许邓冯韩曹曾彭萧蔡潘田董袁于余叶蒋杜苏魏程吕丁沈任姚卢傅钟姜崔谭廖范汪陆金石戴贾韦夏邱方侯邹熊孟秦白江阎薛尹段雷黎史龙陶贺顾毛郝龚邵万钱严赖覃洪武莫孔汤向常温康施文牛樊葛邢安齐易乔伍庞颜倪庄聂章鲁岳翟殷詹申欧耿关兰焦俞左柳甘祝包宁尚符舒阮柯纪梅童凌毕单季裴霍涂成苗谷盛曲翁冉骆蓝路游辛靳管柴蒙鲍华喻祁蒲房滕屈饶解牟艾尤阳时穆农司卓古吉缪简车项连芦麦褚娄窦戚岑景党宫费卜冷晏席卫米柏宗瞿桂全佟应臧闵苟邬边卞姬师和仇栾隋商刁沙荣巫寇桑郎甄丛仲虞敖巩明佘池查麻苑迟邝';
+
+export function decodeNgaBuffer(buffer: ArrayBuffer, contentType?: string | null): string {
+  const bytes = Buffer.from(buffer);
+  const ct = (contentType || '').toLowerCase();
+  if (ct.includes('gbk') || ct.includes('gb2312') || ct.includes('gb18030')) {
+    return decodeGb18030(bytes);
+  }
+  const utf8 = bytes.toString('utf8');
+  if (utf8.includes('"encode":"gbk"') || utf8.includes('charset=GBK') || utf8.includes('charset=GB18030')) {
+    return decodeGb18030(bytes);
+  }
+  return utf8;
+}
+
+export function sanitizeNgaJsonText(raw: string): string {
+  let text = raw.replace(/^\uFEFF/, '').trim();
+  const storePrefix = 'window.script_muti_get_var_store=';
+  if (text.startsWith(storePrefix)) {
+    text = text.slice(storePrefix.length).trim();
+    if (text.endsWith(';')) {
+      text = text.slice(0, -1).trim();
+    }
+  }
+
+  // State-machine walk:
+  // 1. Inside strings: escape raw tab/CR/LF control characters that break JSON.parse
+  // 2. Outside strings: quote unquoted numeric keys like {0: ...} or , 1: ...
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inString = false;
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else if (ch === '\r') {
+        // skip raw CR inside string
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch.charCodeAt(0) < 0x20) {
+        out += ' ';
+      } else {
+        out += ch;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    // Check for unquoted numeric/identifier object key immediately following { or , or whitespace after {/,
+    if (ch === '{' || ch === ',') {
+      out += ch;
+      i += 1;
+      // Preserve whitespace
+      let ws = '';
+      while (i < text.length && /\s/.test(text[i])) {
+        ws += text[i];
+        i += 1;
+      }
+      out += ws;
+      // Check if followed by digits or identifier + optional whitespace + ':'
+      const rest = text.slice(i);
+      const keyMatch = rest.match(/^([a-zA-Z_$][a-zA-Z0-9_$]*|\d+)(\s*:)/);
+      if (keyMatch) {
+        out += `"${keyMatch[1]}"${keyMatch[2]}`;
+        i += keyMatch[0].length;
+      }
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+export function parseNgaJson<T = Record<string, unknown>>(raw: string): T {
+  const sanitized = sanitizeNgaJsonText(raw);
+  return JSON.parse(sanitized) as T;
+}
+
+export function normalizeObjectList<T>(input: unknown): T[] {
+  if (!input) return [];
+  if (Array.isArray(input)) {
+    return input.filter((x): x is T => x !== null && x !== undefined);
+  }
+  if (typeof input === 'object') {
+    const record = input as Record<string, T>;
+    return Object.keys(record)
+      .sort((a, b) => {
+        const na = Number(a);
+        const nb = Number(b);
+        if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+        return a.localeCompare(b);
+      })
+      .map((k) => record[k])
+      .filter((x): x is T => x !== null && x !== undefined);
+  }
+  return [];
+}
+
+export function unescapeNgaHtml(input: string): string {
+  if (!input) return '';
+  return input
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;/gi, "'")
+    .replace(/&#0*92;/gi, '\\')
+    .replace(/&#0*36;/gi, '$')
+    .replace(/&#(\d+);/g, (_, num) => {
+      const code = Number(num);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : _;
+    })
+    .replace(/&amp;/gi, '&');
+}
+
+export function getAnonyName(rawName: string): { displayName: string; isAnonymous: boolean } {
+  if (!rawName || !rawName.startsWith('#anony_')) {
+    return { displayName: rawName || '未知用户', isAnonymous: false };
+  }
+  if (rawName.length < 19) {
+    return { displayName: '匿名用户', isAnonymous: true };
+  }
+  let i = 6;
+  let s = '';
+  for (let j = 0; j < 6; j++) {
+    if (j === 0 || j === 3) {
+      const idx = parseInt('0x0' + rawName.slice(i + 1, i + 2), 16);
+      s += ANONY_T1.charAt(Number.isNaN(idx) ? 0 : idx % ANONY_T1.length);
+    } else {
+      const idx = parseInt('0x' + rawName.slice(i, i + 2), 16);
+      s += ANONY_T2.charAt(Number.isNaN(idx) ? 0 : idx % ANONY_T2.length);
+    }
+    i += 2;
+  }
+  return { displayName: `${s} (匿名)`, isAnonymous: true };
+}
+
+export function upgradeToHttps(url: string): string {
+  if (!url) return '';
+  const trimmed = url.trim();
+  if (trimmed.startsWith('//')) return 'https:' + trimmed;
+  if (trimmed.startsWith('http://')) {
+    return 'https://' + trimmed.slice('http://'.length);
+  }
+  return trimmed;
+}
+
+export function resolveAvatarUrl(rawAvatar: unknown): string | undefined {
+  if (typeof rawAvatar !== 'string' || !rawAvatar.trim()) return undefined;
+  // NGA multi-avatar syntax: url|.a|...
+  const first = rawAvatar.split('|')[0]?.trim();
+  if (!first || first.startsWith('.')) return undefined;
+  return upgradeToHttps(first);
+}
+
+export function resolveImageUrl(rawUrl: string, attachBase = 'img.nga.cn/attachments'): string {
+  const cleaned = unescapeNgaHtml(rawUrl).trim();
+  if (!cleaned) return '';
+  if (cleaned.startsWith('./')) {
+    const base = attachBase.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    return `https://${base}/${cleaned.slice(2)}`;
+  }
+  if (cleaned.startsWith('/attachments/')) {
+    return `https://img.nga.cn${cleaned}`;
+  }
+  return upgradeToHttps(cleaned);
+}
+
+export function formatNgaTime(timestampSecOrStr: number | string, nowMs = Date.now()): string {
+  if (typeof timestampSecOrStr === 'string' && !/^\d+$/.test(timestampSecOrStr.trim())) {
+    return timestampSecOrStr;
+  }
+  const ts = Number(timestampSecOrStr);
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const diffSec = Math.floor(nowMs / 1000 - ts);
+  if (diffSec >= 0 && diffSec < 60) return '刚刚';
+  if (diffSec >= 60 && diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
+  if (diffSec >= 3600 && diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`;
+  const d = new Date(ts * 1000);
+  const now = new Date(nowMs);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${mm}-${dd} ${hh}:${mi}`;
+  }
+  return `${d.getFullYear()}-${mm}-${dd} ${hh}:${mi}`;
+}
+
+export function parseTitleFont(topicMisc?: string | null): {
+  stid?: number;
+  color?: string;
+  bold?: boolean;
+  italic?: boolean;
+  strike?: boolean;
+} {
+  if (!topicMisc || typeof topicMisc !== 'string') return {};
+  try {
+    const bytes = Buffer.from(topicMisc, 'base64');
+    const out: {
+      stid?: number;
+      color?: string;
+      bold?: boolean;
+      italic?: boolean;
+      strike?: boolean;
+    } = {};
+
+    for (let i = 0; i + 4 < bytes.length; i += 5) {
+      const kind = bytes[i];
+      const val =
+        ((bytes[i + 1] << 24) >>> 0) +
+        (bytes[i + 2] << 16) +
+        (bytes[i + 3] << 8) +
+        bytes[i + 4];
+      if (kind === 2) {
+        out.stid = val;
+      } else if (kind === 1) {
+        const bits = val.toString(2).split('').reverse().join('');
+        if (bits[0] === '1') out.color = '#C0392B';
+        else if (bits[1] === '1') out.color = '#1D5B9B';
+        else if (bits[2] === '1') out.color = '#1F7A53';
+        else if (bits[3] === '1') out.color = '#B9661A';
+        else if (bits[4] === '1') out.color = '#7A7A7A';
+        if (bits[5] === '1') out.bold = true;
+        if (bits[6] === '1') out.italic = true;
+        if (bits[7] === '1') out.strike = true;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function parseCookieString(raw: string): {
+  uid: string;
+  cid: string;
+  extraCookie?: string;
+} | null {
+  const text = raw.trim();
+  if (!text) return null;
+
+  const pairs = new Map<string, string>();
+  const segments = text.replace(/^cookie:\s*/i, '').split(/[;\n]+/);
+  for (const seg of segments) {
+    const eq = seg.indexOf('=');
+    if (eq <= 0) continue;
+    const k = seg.slice(0, eq).trim();
+    const v = seg.slice(eq + 1).trim();
+    if (k && v) {
+      pairs.set(k, v);
+    }
+  }
+
+  const uid = pairs.get('ngaPassportUid') || pairs.get('uid') || '';
+  const cid = pairs.get('ngaPassportCid') || pairs.get('cid') || pairs.get('token') || '';
+
+  if (!uid || !cid) return null;
+
+  const extras: string[] = [];
+  for (const [k, v] of pairs.entries()) {
+    if (k !== 'ngaPassportUid' && k !== 'ngaPassportCid' && k !== 'uid' && k !== 'cid' && k !== 'token') {
+      extras.push(`${k}=${v}`);
+    }
+  }
+
+  return {
+    uid,
+    cid,
+    extraCookie: extras.length > 0 ? extras.join('; ') : undefined,
+  };
+}
+
+export function buildCookieHeader(session: NgaSession | null, guestJs?: string): string {
+  const parts: string[] = [];
+  if (session?.uid && session?.cid) {
+    parts.push(`ngaPassportUid=${session.uid}`);
+    parts.push(`ngaPassportCid=${session.cid}`);
+    if (session.extraCookie) {
+      parts.push(session.extraCookie);
+    }
+  } else if (guestJs) {
+    parts.push(`guestJs=${guestJs}`);
+  }
+  return parts.join('; ');
+}

@@ -1,0 +1,50 @@
+import { Stack } from 'expo-router';
+import * as SplashScreen from 'expo-splash-screen';
+import { StatusBar } from 'expo-status-bar';
+import React, { useEffect } from 'react';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import { AppProvider, useApp } from '@/context/AppContext';
+
+SplashScreen.preventAutoHideAsync().catch(() => undefined);
+
+function RootNavigator() {
+  const { palette, isDark, isHydrated } = useApp();
+
+  useEffect(() => {
+    if (isHydrated) {
+      SplashScreen.hideAsync().catch(() => undefined);
+    }
+  }, [isHydrated]);
+
+  return (
+    <>
+      <StatusBar style={isDark ? 'light' : 'dark'} />
+      <Stack
+        screenOptions={{
+          headerStyle: { backgroundColor: palette.surface },
+          headerTintColor: palette.text,
+          headerTitleStyle: { fontWeight: '700' },
+          contentStyle: { backgroundColor: palette.background },
+          headerShadowVisible: false,
+        }}
+      >
+        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+        <Stack.Screen name="board/[fid]" options={{ title: '版面主题' }} />
+        <Stack.Screen name="thread/[tid]" options={{ title: '帖子详情' }} />
+        <Stack.Screen name="login" options={{ title: '登录 NGA 账号' }} />
+        <Stack.Screen name="compose" options={{ title: '发表内容' }} />
+      </Stack>
+    </>
+  );
+}
+
+export default function RootLayout() {
+  return (
+    <SafeAreaProvider>
+      <AppProvider>
+        <RootNavigator />
+      </AppProvider>
+    </SafeAreaProvider>
+  );
+}

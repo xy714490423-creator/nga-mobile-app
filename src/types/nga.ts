@@ -1,0 +1,171 @@
+export interface NgaSession {
+  uid: string;
+  cid: string;
+  extraCookie?: string;
+  username?: string;
+  avatar?: string;
+  updatedAt: number;
+}
+
+export interface NgaUserProfile {
+  uid: number;
+  username: string;
+  group?: string;
+  avatar?: string;
+  rvrc?: number;
+  money?: number;
+  fame?: number;
+  posts?: number;
+  regdate?: number;
+  ipLoc?: string;
+  sign?: string;
+  honor?: string;
+}
+
+export interface NgaSubForum {
+  key: string;
+  fid?: string;
+  stid?: string;
+  name: string;
+  info?: string;
+  mirrorId?: number;
+}
+
+export interface NgaThreadItem {
+  tid: number;
+  fid: number;
+  stid?: number;
+  subject: string;
+  author: string;
+  authorid: number;
+  postdate: number;
+  lastpost: number;
+  lastposter: string;
+  replies: number;
+  recommend: number;
+  type: number;
+  isTopped?: boolean;
+  isDigest?: boolean;
+  isLocked?: boolean;
+  isCollection?: boolean;
+  titleColor?: string;
+  titleBold?: boolean;
+  titleItalic?: boolean;
+  titleStrike?: boolean;
+  replySnippet?: {
+    pid: number;
+    content: string;
+    postdate: number;
+  };
+}
+
+export interface NgaThreadListResult {
+  forumName: string;
+  fid: number;
+  totalRows: number;
+  perPage: number;
+  threads: NgaThreadItem[];
+  subForums: NgaSubForum[];
+  toppedTid?: number;
+}
+
+export interface NgaPostComment {
+  pid: number;
+  tid: number;
+  author: string;
+  authorid: number;
+  avatar?: string;
+  content: string;
+  postdate: string;
+}
+
+export interface NgaPostAttachment {
+  attachurl: string;
+  name: string;
+  type: string;
+  size: number;
+  url: string;
+}
+
+export interface NgaPostItem {
+  pid: number;
+  tid: number;
+  fid: number;
+  lou: number;
+  authorid: number;
+  author: string;
+  authorGroup?: string;
+  avatar?: string;
+  reputation?: string;
+  subject: string;
+  content: string;
+  postdate: string;
+  postTimestamp: number;
+  fromClient?: string;
+  recommend: number;
+  score: number;
+  alterinfo?: string;
+  attachs: NgaPostAttachment[];
+  comments: NgaPostComment[];
+  isAnonymous: boolean;
+}
+
+export interface NgaThreadDetailResult {
+  tid: number;
+  fid: number;
+  forumName: string;
+  subject: string;
+  author: string;
+  authorid: number;
+  replies: number;
+  locked: boolean;
+  digest: boolean;
+  currentPage: number;
+  totalRows: number;
+  perPage: number;
+  totalPages: number;
+  attachBaseUrl: string;
+  posts: NgaPostItem[];
+}
+
+export interface NgaFavorFolder {
+  id: string;
+  name: string;
+  count?: number;
+  isDefault?: boolean;
+}
+
+export interface NgaReplyNotification {
+  id: string;
+  kind: 'reply' | 'pm' | 'approbation';
+  authorId: number;
+  authorName: string;
+  repliedId: number;
+  repliedName: string;
+  threadSubject: string;
+  tid: number;
+  replyPid: number;
+  repliedPid: number;
+  page: number;
+  timestamp: number;
+}
+
+export interface NgaNotificationsResult {
+  replies: NgaReplyNotification[];
+  pms: NgaReplyNotification[];
+  approbations: NgaReplyNotification[];
+}
+
+export interface NgaHistoryItem {
+  tid: number;
+  fid: number;
+  forumName: string;
+  subject: string;
+  author: string;
+  authorid: number;
+  replies: number;
+  lastReadPage: number;
+  visitedAt: number;
+}
+
+export type ThemePreference = 'auto' | 'light' | 'dark';
