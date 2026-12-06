@@ -3,9 +3,9 @@
   "versionCode": 18,
   "tag": "v1.1.8",
   "apkName": "nga-mobile-app-v1.1.8.apk",
-  "apkSize": 0,
-  "sha256": "",
+  "apkSize": 41489834,
+  "sha256": "24F9F174C02D51C734057B314E65A46A059E6D814D5CA7F3CE1BE4635EE7F5FA",
   "githubUrl": "https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.1.8/nga-mobile-app-v1.1.8.apk",
-  "publishedAt": "",
+  "publishedAt": "2026-12-06T23:04:35.395Z",
   "notes": "• 修复私信点进去显示空白的问题（适配 NGA data['0'].allmsgs 对话结构、GET 请求与 __output=8 兜底）\n• 优化系统私信显示名称（「系统通知」）并自动修正系统私信内的残缺帖子链接\n• 补齐私信页空状态兜底提示"
 }
