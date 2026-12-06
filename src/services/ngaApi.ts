@@ -1,4 +1,4 @@
-import { FALLBACK_CATEGORIES, type BoardCategory, type BoardEntry } from '../constants/boards';
+import { FALLBACK_CATEGORIES, getBoardKey, type BoardCategory, type BoardEntry } from '../constants/boards';
 import type {
   NgaFavorFolder,
   NgaNotificationsResult,
@@ -468,11 +468,69 @@ export function parseCategoriesPayload(payload: Record<string, unknown>): BoardC
           stid: f.stid ? String(f.stid) : undefined,
           name: unescapeNgaHtml(String(f.name || '')),
           info: f.info ? unescapeNgaHtml(String(f.info)) : undefined,
+          icon: typeof f.icon === 'string' && f.icon.trim() ? f.icon.trim() : undefined,
         })),
     })),
   }));
 
   return categories.length > 0 ? categories : FALLBACK_CATEGORIES;
+}
+
+export function parseFavoriteBoardsPayload(payload: Record<string, unknown>): BoardEntry[] {
+  const data = (payload.data || payload) as Record<string, unknown>;
+  const list = normalizeObjectList<Record<string, unknown>>(data['0'] ?? data);
+  const seen = new Set<string>();
+  const out: BoardEntry[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    if ((item.fid === undefined && item.id === undefined && item.stid === undefined) || !item.name) {
+      continue;
+    }
+    const stid = item.stid ? String(item.stid) : undefined;
+    const fid =
+      item.fid !== undefined
+        ? String(item.fid)
+        : stid
+          ? ''
+          : String(item.id ?? '0');
+    const entry: BoardEntry = {
+      fid,
+      stid,
+      name: unescapeNgaHtml(String(item.name)),
+      info: item.info ? unescapeNgaHtml(String(item.info)) : undefined,
+      icon: typeof item.icon === 'string' && item.icon.trim() ? item.icon.trim() : undefined,
+    };
+    const key = getBoardKey(entry);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+  }
+  return out;
+}
+
+async function mutateFavoriteBoard(
+  session: NgaSession,
+  action: 'add' | 'del',
+  board: { fid?: string | number; stid?: string | number }
+): Promise<void> {
+  const stid = board.stid !== undefined ? String(board.stid).trim() : '';
+  const fid = board.fid !== undefined ? String(board.fid).trim() : '';
+  await requestNga('/nuke.php', {
+    method: 'POST',
+    query: {
+      __lib: 'forum_favor2',
+      __act: 'forum_favor',
+      action,
+      __output: 11,
+    },
+    form: {
+      action,
+      raw: 3,
+      fid: stid && stid !== '0' ? undefined : fid,
+      stid: stid && stid !== '0' ? stid : undefined,
+    },
+    session,
+  });
 }
 
 export const ngaApi = {
@@ -721,19 +779,21 @@ export const ngaApi = {
       query: { __lib: 'forum_favor2', __act: 'forum_favor', action: 'get', __output: 11 },
       session,
     });
-    const data = (payload.data || payload) as Record<string, unknown>;
-    const list = normalizeObjectList<Record<string, unknown>>(data['0'] ?? data);
-    const out: BoardEntry[] = [];
-    for (const item of list) {
-      if (item && (item.fid !== undefined || item.id !== undefined) && item.name) {
-        out.push({
-          fid: String(item.fid ?? item.id),
-          name: unescapeNgaHtml(String(item.name)),
-          info: item.info ? unescapeNgaHtml(String(item.info)) : undefined,
-        });
-      }
-    }
-    return out;
+    return parseFavoriteBoardsPayload(payload);
+  },
+
+  async addFavoriteBoard(
+    session: NgaSession,
+    board: { fid?: string | number; stid?: string | number }
+  ): Promise<void> {
+    await mutateFavoriteBoard(session, 'add', board);
+  },
+
+  async removeFavoriteBoard(
+    session: NgaSession,
+    board: { fid?: string | number; stid?: string | number }
+  ): Promise<void> {
+    await mutateFavoriteBoard(session, 'del', board);
   },
 
   async votePost(

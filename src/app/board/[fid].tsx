@@ -14,6 +14,7 @@ import {
   View,
 } from 'react-native';
 
+import { BoardIcon } from '@/components/BoardIcon';
 import { ThreadRow } from '@/components/ThreadRow';
 import { useApp } from '@/context/AppContext';
 import { ngaApi } from '@/services/ngaApi';
@@ -22,7 +23,7 @@ import type { NgaSubForum, NgaThreadItem } from '@/types/nga';
 export default function BoardScreen() {
   const params = useLocalSearchParams<{ fid: string; stid?: string; name?: string }>();
   const router = useRouter();
-  const { session, palette, isBoardPinned, togglePinBoard } = useApp();
+  const { session, palette, isBoardPinned, togglePinBoard, recordVisitedBoard } = useApp();
 
   const fid = params.fid || '';
   const stid = params.stid || '';
@@ -58,8 +59,18 @@ export default function BoardScreen() {
           key: q || undefined,
           session,
         });
+        const fallbackName = params.name || (stid ? `合集 ${stid}` : `版面 ${fid}`);
+        const resolvedName =
+          res.forumName && res.forumName !== '版面主题' ? res.forumName : fallbackName;
         if (res.forumName && res.forumName !== '版面主题') {
           setBoardName(res.forumName);
+        }
+        if (targetPage === 1 && !append && !q) {
+          recordVisitedBoard({
+            fid: fid || String(res.fid || '0'),
+            stid: stid || undefined,
+            name: resolvedName,
+          }).catch(() => undefined);
         }
         setSubForums(res.subForums);
         setPage(targetPage);
@@ -76,7 +87,7 @@ export default function BoardScreen() {
         setLoadingMore(false);
       }
     },
-    [fid, stid, recommendOnly, orderBy, activeQuery, session]
+    [fid, stid, params.name, recommendOnly, orderBy, activeQuery, session, recordVisitedBoard]
   );
 
   useEffect(() => {
@@ -109,22 +120,42 @@ export default function BoardScreen() {
       <Stack.Screen
         options={{
           title: boardName,
+          headerTitle: () => (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 210 }}>
+              <BoardIcon
+                fid={fid || '0'}
+                stid={stid || undefined}
+                size={26}
+                borderRadius={7}
+                variant="tile"
+                tilePadding={2}
+              />
+              <Text
+                style={{ fontSize: 16.5, fontWeight: '800', color: palette.text, flexShrink: 1 }}
+                numberOfLines={1}
+              >
+                {boardName}
+              </Text>
+            </View>
+          ),
           headerRight: () => (
             <View style={styles.headerRight}>
               <Pressable
-                onPress={() =>
+                onPress={() => {
                   togglePinBoard({
                     fid: fid || '0',
                     stid: stid || undefined,
                     name: boardName,
-                  })
-                }
+                  }).catch((err) => {
+                    Alert.alert('操作失败', err instanceof Error ? err.message : '更新收藏版面失败');
+                  });
+                }}
                 hitSlop={8}
               >
                 <Ionicons
                   name={pinned ? 'star' : 'star-outline'}
                   size={21}
-                  color={pinned ? palette.accent : palette.text}
+                  color={pinned ? palette.gold : palette.text}
                 />
               </Pressable>
               <Pressable onPress={handleOpenCompose} hitSlop={8}>
@@ -268,9 +299,17 @@ export default function BoardScreen() {
                   { backgroundColor: palette.card, borderColor: palette.border },
                 ]}
               >
-                <Text style={[styles.subText, { color: palette.textSecondary }]}>
-                  {sf.name}
-                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                  <BoardIcon
+                    fid={sf.fid || fid}
+                    stid={sf.stid}
+                    size={16}
+                    borderRadius={4}
+                  />
+                  <Text style={[styles.subText, { color: palette.textSecondary }]}>
+                    {sf.name}
+                  </Text>
+                </View>
               </Pressable>
             ))}
           </ScrollView>
@@ -366,21 +405,21 @@ const styles = StyleSheet.create({
     paddingTop: 8,
     paddingBottom: 10,
     gap: 8,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   searchRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 7,
     borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+    borderRadius: 19,
+    paddingHorizontal: 12,
+    height: 36,
   },
   searchInput: {
     flex: 1,
     fontSize: 13,
-    paddingVertical: 3,
+    paddingVertical: 0,
   },
   filterRow: {
     flexDirection: 'row',

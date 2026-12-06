@@ -2,6 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
+import { getCardShadow } from '../constants/ngaTheme';
 import { useApp } from '../context/AppContext';
 import { bbCodeToPlainPreview } from '../services/bbcodeParser';
 import { formatNgaTime } from '../services/ngaJson';
@@ -12,7 +13,6 @@ interface ThreadRowProps {
   onPress: () => void;
   onRemove?: () => void;
   removeLabel?: string;
-  showBoardBadge?: boolean;
 }
 
 export function ThreadRow({
@@ -22,37 +22,61 @@ export function ThreadRow({
   removeLabel = '移除',
 }: ThreadRowProps) {
   const { palette } = useApp();
+  const isHot = item.replies >= 100;
+  const hasBadges = Boolean(item.isTopped || item.isDigest || item.isCollection || item.isLocked);
 
   return (
     <Pressable
       onPress={onPress}
       style={({ pressed }) => [
         styles.row,
+        getCardShadow(palette, 'sm'),
         {
           backgroundColor: pressed ? palette.surfaceAlt : palette.card,
-          borderColor: palette.border,
+          borderColor: item.isTopped ? palette.accentSoft : palette.border,
         },
       ]}
     >
-      <View style={styles.titleLine}>
-        <Text
-          style={[
-            styles.subject,
-            {
-              color: item.titleColor || palette.text,
-              fontWeight: item.titleBold ? '800' : '600',
-              fontStyle: item.titleItalic ? 'italic' : 'normal',
-              textDecorationLine: item.titleStrike ? 'line-through' : 'none',
-            },
-          ]}
-          numberOfLines={2}
-        >
-          {item.isTopped ? '[置顶] ' : ''}
-          {item.isDigest ? '[精华] ' : ''}
-          {item.isCollection ? '[合集] ' : ''}
-          {item.subject}
-        </Text>
-      </View>
+      {hasBadges ? (
+        <View style={styles.badgeRow}>
+          {item.isTopped ? (
+            <View style={[styles.badge, { backgroundColor: palette.badgeTopSoft }]}>
+              <Text style={[styles.badgeText, { color: palette.badgeTop }]}>置顶</Text>
+            </View>
+          ) : null}
+          {item.isDigest ? (
+            <View style={[styles.badge, { backgroundColor: palette.badgeDigestSoft }]}>
+              <Text style={[styles.badgeText, { color: palette.badgeDigest }]}>精华</Text>
+            </View>
+          ) : null}
+          {item.isCollection ? (
+            <View style={[styles.badge, { backgroundColor: palette.goldSoft }]}>
+              <Text style={[styles.badgeText, { color: palette.gold }]}>合集</Text>
+            </View>
+          ) : null}
+          {item.isLocked ? (
+            <View style={[styles.badge, { backgroundColor: palette.surfaceAlt }]}>
+              <Ionicons name="lock-closed" size={10} color={palette.textMuted} />
+              <Text style={[styles.badgeText, { color: palette.textMuted }]}>锁定</Text>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      <Text
+        style={[
+          styles.subject,
+          {
+            color: item.titleColor || palette.text,
+            fontWeight: item.titleBold || item.isTopped ? '700' : '600',
+            fontStyle: item.titleItalic ? 'italic' : 'normal',
+            textDecorationLine: item.titleStrike ? 'line-through' : 'none',
+          },
+        ]}
+        numberOfLines={2}
+      >
+        {item.subject}
+      </Text>
 
       {item.replySnippet?.content ? (
         <View
@@ -62,30 +86,43 @@ export function ThreadRow({
           ]}
         >
           <Text style={[styles.snippetText, { color: palette.textSecondary }]} numberOfLines={2}>
-            我的回复: {bbCodeToPlainPreview(item.replySnippet.content, 100)}
+            我的回复：{bbCodeToPlainPreview(item.replySnippet.content, 100)}
           </Text>
         </View>
       ) : null}
 
       <View style={styles.metaRow}>
         <View style={styles.metaLeft}>
-          <Ionicons name="person-outline" size={13} color={palette.textMuted} />
-          <Text style={[styles.metaText, { color: palette.textMuted }]} numberOfLines={1}>
+          <View style={[styles.authorDot, { backgroundColor: palette.surfaceAlt }]}>
+            <Ionicons name="person" size={9} color={palette.textMuted} />
+          </View>
+          <Text style={[styles.metaText, { color: palette.textSecondary }]} numberOfLines={1}>
             {item.author}
           </Text>
           <Text style={[styles.dot, { color: palette.textMuted }]}>·</Text>
-          <Text style={[styles.metaText, { color: palette.textMuted }]}>
+          <Text style={[styles.metaTime, { color: palette.textMuted }]}>
             {formatNgaTime(item.lastpost || item.postdate)}
           </Text>
         </View>
 
         <View style={styles.metaRight}>
-          {item.isLocked ? (
-            <Ionicons name="lock-closed" size={13} color={palette.textMuted} />
-          ) : null}
-          <View style={[styles.replyBadge, { backgroundColor: palette.surfaceAlt }]}>
-            <Ionicons name="chatbubble-outline" size={12} color={palette.textSecondary} />
-            <Text style={[styles.replyCount, { color: palette.textSecondary }]}>
+          <View
+            style={[
+              styles.replyBadge,
+              { backgroundColor: isHot ? palette.accentSoft : palette.surfaceAlt },
+            ]}
+          >
+            <Ionicons
+              name={isHot ? 'flame' : 'chatbubble-ellipses-outline'}
+              size={11}
+              color={isHot ? palette.accent : palette.textSecondary}
+            />
+            <Text
+              style={[
+                styles.replyCount,
+                { color: isHot ? palette.accent : palette.textSecondary },
+              ]}
+            >
               {item.replies}
             </Text>
           </View>
@@ -96,7 +133,10 @@ export function ThreadRow({
                 onRemove();
               }}
               hitSlop={8}
-              style={[styles.removeBtn, { borderColor: palette.border }]}
+              style={[
+                styles.removeBtn,
+                { backgroundColor: palette.dangerSoft, borderColor: palette.dangerSoft },
+              ]}
             >
               <Text style={[styles.removeText, { color: palette.danger }]}>{removeLabel}</Text>
             </Pressable>
@@ -110,30 +150,46 @@ export function ThreadRow({
 const styles = StyleSheet.create({
   row: {
     marginHorizontal: 12,
-    marginVertical: 5,
-    borderRadius: 12,
-    borderWidth: 1,
+    marginVertical: 4.5,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 14,
     paddingVertical: 12,
-    gap: 8,
+    gap: 7,
   },
-  titleLine: {
+  badgeRow: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 5,
+    marginBottom: -1,
+  },
+  badge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 5,
+  },
+  badgeText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    letterSpacing: 0.2,
   },
   subject: {
-    flex: 1,
-    fontSize: 15,
-    lineHeight: 22,
+    fontSize: 15.5,
+    lineHeight: 22.5,
+    letterSpacing: 0.1,
   },
   snippetBox: {
     borderLeftWidth: 3,
     paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 6,
+    paddingVertical: 7,
+    borderRadius: 8,
   },
   snippetText: {
-    fontSize: 13,
+    fontSize: 12.5,
     lineHeight: 18,
   },
   metaRow: {
@@ -141,21 +197,33 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
+    marginTop: 1,
   },
   metaLeft: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    gap: 5,
   },
   metaRight: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
   },
+  authorDot: {
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   metaText: {
     fontSize: 12,
+    fontWeight: '500',
     flexShrink: 1,
+  },
+  metaTime: {
+    fontSize: 11.5,
   },
   dot: {
     fontSize: 12,
@@ -169,17 +237,17 @@ const styles = StyleSheet.create({
     borderRadius: 10,
   },
   replyCount: {
-    fontSize: 12,
-    fontWeight: '600',
+    fontSize: 11.5,
+    fontWeight: '700',
   },
   removeBtn: {
     borderWidth: 1,
     borderRadius: 8,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
   },
   removeText: {
     fontSize: 11,
-    fontWeight: '600',
+    fontWeight: '700',
   },
 });

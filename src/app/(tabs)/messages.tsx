@@ -14,6 +14,7 @@ import {
 
 import { AuthRequiredCard } from '@/components/AuthRequiredCard';
 import { ThreadRow } from '@/components/ThreadRow';
+import { getCardShadow } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 import { NgaApiError, ngaApi } from '@/services/ngaApi';
 import { formatNgaTime } from '@/services/ngaJson';
@@ -140,43 +141,45 @@ export default function MessagesScreen() {
       <View
         style={[
           styles.tabBar,
-          { backgroundColor: palette.surface, borderBottomColor: palette.border },
+          { backgroundColor: palette.surface, borderBottomColor: palette.divider },
         ]}
       >
-        {(
-          [
-            { key: 'repliesToMe', label: '别人回复我' },
-            { key: 'myReplies', label: '我回复的' },
-            { key: 'myThreads', label: '我发布的' },
-          ] as const
-        ).map((tab) => {
-          const active = activeTab === tab.key;
-          return (
-            <Pressable
-              key={tab.key}
-              onPress={() => {
-                setActiveTab(tab.key);
-                loadData(tab.key, 1, false);
-              }}
-              style={[
-                styles.segBtn,
-                {
-                  backgroundColor: active ? palette.accent : 'transparent',
-                  borderColor: active ? palette.accent : palette.border,
-                },
-              ]}
-            >
-              <Text
+        <View style={[styles.segTrack, { backgroundColor: palette.surfaceAlt }]}>
+          {(
+            [
+              { key: 'repliesToMe', label: '别人回复我' },
+              { key: 'myReplies', label: '我回复的' },
+              { key: 'myThreads', label: '我发布的' },
+            ] as const
+          ).map((tab) => {
+            const active = activeTab === tab.key;
+            return (
+              <Pressable
+                key={tab.key}
+                onPress={() => {
+                  setActiveTab(tab.key);
+                  loadData(tab.key, 1, false);
+                }}
                 style={[
-                  styles.segText,
-                  { color: active ? palette.accentText : palette.textSecondary },
+                  styles.segBtn,
+                  active && getCardShadow(palette, 'sm'),
+                  {
+                    backgroundColor: active ? palette.card : 'transparent',
+                  },
                 ]}
               >
-                {tab.label}
-              </Text>
-            </Pressable>
-          );
-        })}
+                <Text
+                  style={[
+                    styles.segText,
+                    { color: active ? palette.accent : palette.textSecondary },
+                  ]}
+                >
+                  {tab.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
       </View>
 
       {activeTab === 'repliesToMe' && notifications.length > 0 ? (
@@ -241,6 +244,7 @@ export default function MessagesScreen() {
                 }}
                 style={({ pressed }) => [
                   styles.notiCard,
+                  getCardShadow(palette, 'sm'),
                   {
                     backgroundColor: pressed ? palette.surfaceAlt : palette.card,
                     borderColor: isUnread ? palette.accent : palette.border,
@@ -347,17 +351,20 @@ export default function MessagesScreen() {
 const styles = StyleSheet.create({
   container: { flex: 1 },
   tabBar: {
-    flexDirection: 'row',
-    gap: 8,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  segTrack: {
+    flexDirection: 'row',
+    borderRadius: 12,
+    padding: 3,
+    gap: 3,
   },
   segBtn: {
     flex: 1,
-    paddingVertical: 8,
-    borderRadius: 10,
-    borderWidth: 1,
+    paddingVertical: 7,
+    borderRadius: 9,
     alignItems: 'center',
   },
   segText: {
@@ -400,9 +407,9 @@ const styles = StyleSheet.create({
   },
   notiCard: {
     marginHorizontal: 12,
-    marginVertical: 5,
-    borderRadius: 12,
-    borderWidth: 1,
+    marginVertical: 4.5,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
     padding: 14,
     gap: 6,
   },

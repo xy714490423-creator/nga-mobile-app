@@ -11,6 +11,7 @@ import {
 } from '../src/services/bbcodeParser';
 import {
   extractApiError,
+  parseFavoriteBoardsPayload,
   parseFavorFoldersPayload,
   parseNotificationsPayload,
   parseThreadDetailPayload,
@@ -19,13 +20,15 @@ import {
 import {
   decodeNgaBuffer,
   getAnonyName,
+  NGA_DEFAULT_BOARD_ICON_URL,
   normalizeObjectList,
   parseCookieString,
   parseNgaJson,
+  resolveBoardIconCandidates,
   resolveImageUrl,
   sanitizeNgaJsonText,
 } from '../src/services/ngaJson';
-import { createNgaStorage, type KeyValueStorage } from '../src/services/storageCore';
+import { applyBoardOrder, createNgaStorage, type KeyValueStorage } from '../src/services/storageCore';
 
 function createMemoryAdapter(): KeyValueStorage {
   const map = new Map<string, string>();
@@ -288,4 +291,52 @@ test('createNgaStorage persists session, deduplicated history, and preferences',
 
   await storage.clearHistory();
   assert.deepEqual(await storage.loadHistory(), []);
+
+  await storage.upsertVisitedBoard({ fid: '7', name: '艾泽拉斯议事厅' });
+  await storage.upsertVisitedBoard({ fid: '854', name: '鸣潮' });
+  const visited = await storage.upsertVisitedBoard({ fid: '7', name: '艾泽拉斯议事厅' });
+  assert.equal(visited.length, 2);
+  assert.equal(visited[0].fid, '7');
+  await storage.clearVisitedBoards();
+  assert.deepEqual(await storage.loadVisitedBoards(), []);
+
+  await storage.saveBoardOrder(['fid:854', 'fid:7']);
+  assert.deepEqual(await storage.loadBoardOrder(), ['fid:854', 'fid:7']);
+});
+
+test('resolveBoardIconCandidates builds official NGA icon fallback chain', () => {
+  assert.deepEqual(resolveBoardIconCandidates('7'), [
+    'https://img4.nga.cn/ngabbs/nga_classic/f/app/7.png',
+    NGA_DEFAULT_BOARD_ICON_URL,
+  ]);
+  assert.deepEqual(resolveBoardIconCandidates('-7', '12882700'), [
+    'https://img4.nga.cn/ngabbs/nga_classic/f/app/12882700.png',
+    'https://img4.nga.cn/ngabbs/nga_classic/f/app/-7.png',
+    NGA_DEFAULT_BOARD_ICON_URL,
+  ]);
+  assert.deepEqual(resolveBoardIconCandidates('0', undefined, 'http://img4.nga.cn/custom.png'), [
+    'https://img4.nga.cn/custom.png',
+    NGA_DEFAULT_BOARD_ICON_URL,
+  ]);
+});
+
+test('parseFavoriteBoardsPayload and applyBoardOrder preserve stid, deduplicate, and apply custom sort', () => {
+  const boards = parseFavoriteBoardsPayload({
+    data: {
+      '0': {
+        '0': { fid: 7, name: '艾泽拉斯议事厅' },
+        '1': { fid: 7, name: '艾泽拉斯议事厅重复' },
+        '2': { fid: -7, stid: 39827852, name: '考研讨论' },
+        '3': { fid: 854, name: '鸣潮' },
+      },
+    },
+  });
+  assert.equal(boards.length, 3);
+  assert.equal(boards[1].stid, '39827852');
+
+  const ordered = applyBoardOrder(boards, ['fid:854', 'stid:39827852']);
+  assert.deepEqual(
+    ordered.map((b) => b.name),
+    ['鸣潮', '考研讨论', '艾泽拉斯议事厅']
+  );
 });

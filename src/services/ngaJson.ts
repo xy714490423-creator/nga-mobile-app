@@ -168,6 +168,37 @@ export function getAnonyName(rawName: string): { displayName: string; isAnonymou
   return { displayName: `${s} (匿名)`, isAnonymous: true };
 }
 
+export const NGA_DEFAULT_BOARD_ICON_URL =
+  'https://img4.nga.cn/ngabbs/nga_classic/f/app/0.png';
+
+export function resolveBoardIconCandidates(
+  fid?: string | number,
+  stid?: string | number,
+  explicitIcon?: string
+): string[] {
+  const out: string[] = [];
+  const pushUnique = (url: string) => {
+    if (url && !out.includes(url)) out.push(url);
+  };
+
+  if (explicitIcon && explicitIcon.trim()) {
+    pushUnique(resolveImageUrl(explicitIcon));
+  }
+
+  const stidStr = stid !== undefined ? String(stid).trim() : '';
+  if (stidStr && stidStr !== '0') {
+    pushUnique(`https://img4.nga.cn/ngabbs/nga_classic/f/app/${stidStr}.png`);
+  }
+
+  const fidStr = fid !== undefined ? String(fid).trim() : '';
+  if (fidStr && fidStr !== '0') {
+    pushUnique(`https://img4.nga.cn/ngabbs/nga_classic/f/app/${fidStr}.png`);
+  }
+
+  pushUnique(NGA_DEFAULT_BOARD_ICON_URL);
+  return out;
+}
+
 export function upgradeToHttps(url: string): string {
   if (!url) return '';
   const trimmed = url.trim();

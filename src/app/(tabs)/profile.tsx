@@ -12,6 +12,7 @@ import {
   View,
 } from 'react-native';
 
+import { getCardShadow } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 import type { ThemePreference } from '@/types/nga';
 
@@ -46,15 +47,22 @@ export default function ProfileScreen() {
       contentContainerStyle={styles.content}
     >
       {/* Account Card */}
-      <View style={[styles.card, { backgroundColor: palette.card, borderColor: palette.border }]}>
+      <View
+        style={[
+          styles.card,
+          getCardShadow(palette, 'md'),
+          { backgroundColor: palette.card, borderColor: palette.border },
+        ]}
+      >
         {session ? (
           <>
             <View style={styles.userRow}>
               {profile?.avatar || session.avatar ? (
                 <ExpoImage
                   source={{ uri: profile?.avatar || session.avatar }}
-                  style={styles.avatar}
+                  style={[styles.avatar, { borderWidth: 2, borderColor: palette.accentSoft }]}
                   contentFit="cover"
+                  cachePolicy="memory-disk"
                 />
               ) : (
                 <View style={[styles.avatarPlaceholder, { backgroundColor: palette.accentSoft }]}>
@@ -99,7 +107,7 @@ export default function ProfileScreen() {
                 <Text style={[styles.statValue, { color: palette.text }]}>
                   {pinnedBoards.length}
                 </Text>
-                <Text style={[styles.statLabel, { color: palette.textMuted }]}>常用版面</Text>
+                <Text style={[styles.statLabel, { color: palette.textMuted }]}>收藏版面</Text>
               </View>
             </View>
 
@@ -141,15 +149,21 @@ export default function ProfileScreen() {
       </View>
 
       {/* Theme Selector */}
-      <View style={[styles.card, { backgroundColor: palette.card, borderColor: palette.border }]}>
+      <View
+        style={[
+          styles.card,
+          getCardShadow(palette, 'sm'),
+          { backgroundColor: palette.card, borderColor: palette.border },
+        ]}
+      >
         <Text style={[styles.sectionTitle, { color: palette.text }]}>阅读配色主题</Text>
         <View style={styles.themeRow}>
           {(
             [
-              { key: 'auto', label: '跟随系统' },
-              { key: 'light', label: '经典羊皮纸' },
-              { key: 'dark', label: '夜间模式' },
-            ] as { key: ThemePreference; label: string }[]
+              { key: 'auto', label: '跟随系统', icon: 'phone-portrait-outline' },
+              { key: 'light', label: '经典羊皮纸', icon: 'sunny-outline' },
+              { key: 'dark', label: '夜间模式', icon: 'moon-outline' },
+            ] as { key: ThemePreference; label: string; icon: keyof typeof Ionicons.glyphMap }[]
           ).map((opt) => {
             const active = themePref === opt.key;
             return (
@@ -164,6 +178,11 @@ export default function ProfileScreen() {
                   },
                 ]}
               >
+                <Ionicons
+                  name={opt.icon}
+                  size={15}
+                  color={active ? palette.accentText : palette.textSecondary}
+                />
                 <Text
                   style={[
                     styles.themeChipText,
@@ -179,7 +198,13 @@ export default function ProfileScreen() {
       </View>
 
       {/* Shortcuts */}
-      <View style={[styles.card, { backgroundColor: palette.card, borderColor: palette.border }]}>
+      <View
+        style={[
+          styles.card,
+          getCardShadow(palette, 'sm'),
+          { backgroundColor: palette.card, borderColor: palette.border },
+        ]}
+      >
         <Text style={[styles.sectionTitle, { color: palette.text }]}>常用功能</Text>
 
         <MenuRow
@@ -203,7 +228,7 @@ export default function ProfileScreen() {
         <MenuRow
           icon="globe-outline"
           title="打开 NGA 网页原站"
-          subtitle="https://bbs.nga.cn · 客户端 v1.0.2"
+          subtitle="https://bbs.nga.cn · 客户端 v1.0.3"
           onPress={() => WebBrowser.openBrowserAsync('https://bbs.nga.cn').catch(() => undefined)}
         />
       </View>
@@ -234,7 +259,9 @@ function MenuRow({
         },
       ]}
     >
-      <Ionicons name={icon} size={20} color={palette.accent} />
+      <View style={[styles.menuIconWrap, { backgroundColor: palette.accentSoft }]}>
+        <Ionicons name={icon} size={18} color={palette.accent} />
+      </View>
       <View style={styles.menuText}>
         <Text style={[styles.menuTitle, { color: palette.text }]}>{title}</Text>
         <Text style={[styles.menuSub, { color: palette.textMuted }]}>{subtitle}</Text>
@@ -252,8 +279,8 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   card: {
-    borderRadius: 14,
-    borderWidth: 1,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
     padding: 16,
     gap: 12,
   },
@@ -354,14 +381,24 @@ const styles = StyleSheet.create({
   },
   themeChip: {
     flex: 1,
-    paddingVertical: 9,
-    borderRadius: 10,
-    borderWidth: 1,
+    flexDirection: 'row',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 10,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
   },
   themeChipText: {
-    fontSize: 13,
-    fontWeight: '600',
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  menuIconWrap: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   menuRow: {
     flexDirection: 'row',

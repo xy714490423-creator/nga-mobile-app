@@ -3,6 +3,21 @@ export interface BoardEntry {
   stid?: string;
   name: string;
   info?: string;
+  icon?: string;
+}
+
+export function getBoardKey(board: { fid?: string | number; stid?: string | number }): string {
+  const stid = board.stid !== undefined ? String(board.stid).trim() : '';
+  if (stid && stid !== '0') return `stid:${stid}`;
+  const fid = board.fid !== undefined ? String(board.fid).trim() : '0';
+  return `fid:${fid || '0'}`;
+}
+
+export function boardMatches(
+  a: { fid?: string | number; stid?: string | number },
+  b: { fid?: string | number; stid?: string | number }
+): boolean {
+  return getBoardKey(a) === getBoardKey(b);
 }
 
 export interface BoardGroup {

@@ -3,6 +3,7 @@ import { useRouter } from 'expo-router';
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
+import { getCardShadow } from '../constants/ngaTheme';
 import { useApp } from '../context/AppContext';
 
 interface AuthRequiredCardProps {
@@ -24,6 +25,7 @@ export function AuthRequiredCard({
       <View
         style={[
           styles.card,
+          getCardShadow(palette, 'md'),
           { backgroundColor: palette.card, borderColor: palette.border },
         ]}
       >

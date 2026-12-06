@@ -1,4 +1,4 @@
-import { DEFAULT_PINNED_BOARDS, type BoardEntry } from '../constants/boards';
+import { DEFAULT_PINNED_BOARDS, getBoardKey, type BoardEntry } from '../constants/boards';
 import type { NgaHistoryItem, NgaSession, ThemePreference } from '../types/nga';
 
 export interface KeyValueStorage {
@@ -11,11 +11,30 @@ const KEYS = {
   SESSION: 'nga_app_session_v1',
   HISTORY: 'nga_app_history_v1',
   PINNED_BOARDS: 'nga_app_pinned_boards_v1',
+  VISITED_BOARDS: 'nga_app_visited_boards_v1',
+  BOARD_ORDER: 'nga_app_board_order_v1',
   THEME: 'nga_app_theme_v1',
   NOTI_READ_TS: 'nga_app_noti_read_ts_v1',
 } as const;
 
 const MAX_HISTORY_ITEMS = 300;
+const MAX_VISITED_BOARDS = 16;
+
+export function applyBoardOrder(boards: BoardEntry[], orderKeys: string[]): BoardEntry[] {
+  if (!orderKeys.length || boards.length <= 1) return boards;
+  const rank = new Map<string, number>();
+  orderKeys.forEach((k, idx) => {
+    if (!rank.has(k)) rank.set(k, idx);
+  });
+  return [...boards].sort((a, b) => {
+    const ra = rank.get(getBoardKey(a));
+    const rb = rank.get(getBoardKey(b));
+    if (ra !== undefined && rb !== undefined) return ra - rb;
+    if (ra !== undefined) return -1;
+    if (rb !== undefined) return 1;
+    return 0;
+  });
+}
 
 export function createNgaStorage(adapter: KeyValueStorage) {
   return {
@@ -83,6 +102,45 @@ export function createNgaStorage(adapter: KeyValueStorage) {
 
     async savePinnedBoards(boards: BoardEntry[]): Promise<void> {
       await adapter.setItem(KEYS.PINNED_BOARDS, JSON.stringify(boards));
+    },
+
+    async loadVisitedBoards(): Promise<BoardEntry[]> {
+      const raw = await adapter.getItem(KEYS.VISITED_BOARDS);
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    },
+
+    async upsertVisitedBoard(board: BoardEntry): Promise<BoardEntry[]> {
+      const list = await this.loadVisitedBoards();
+      const targetKey = getBoardKey(board);
+      const filtered = list.filter((x) => getBoardKey(x) !== targetKey);
+      const next = [board, ...filtered].slice(0, MAX_VISITED_BOARDS);
+      await adapter.setItem(KEYS.VISITED_BOARDS, JSON.stringify(next));
+      return next;
+    },
+
+    async clearVisitedBoards(): Promise<void> {
+      await adapter.removeItem(KEYS.VISITED_BOARDS);
+    },
+
+    async loadBoardOrder(): Promise<string[]> {
+      const raw = await adapter.getItem(KEYS.BOARD_ORDER);
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map(String) : [];
+      } catch {
+        return [];
+      }
+    },
+
+    async saveBoardOrder(keys: string[]): Promise<void> {
+      await adapter.setItem(KEYS.BOARD_ORDER, JSON.stringify(keys));
     },
 
     async loadThemePref(): Promise<ThemePreference> {

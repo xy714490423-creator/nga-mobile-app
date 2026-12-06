@@ -1,0 +1,95 @@
+import { Ionicons } from '@expo/vector-icons';
+import { Image as ExpoImage } from 'expo-image';
+import React, { useEffect, useMemo, useState } from 'react';
+import { StyleSheet, View } from 'react-native';
+
+import { useApp } from '@/context/AppContext';
+import { resolveBoardIconCandidates } from '@/services/ngaJson';
+
+interface BoardIconProps {
+  fid?: string | number;
+  stid?: string | number;
+  icon?: string;
+  size?: number;
+  borderRadius?: number;
+  variant?: 'tile' | 'plain' | 'circle';
+  tilePadding?: number;
+}
+
+export function BoardIcon({
+  fid,
+  stid,
+  icon,
+  size = 44,
+  borderRadius = 12,
+  variant = 'plain',
+  tilePadding = 5,
+}: BoardIconProps) {
+  const { palette } = useApp();
+  const candidates = useMemo(
+    () => resolveBoardIconCandidates(fid, stid, icon),
+    [fid, stid, icon]
+  );
+  const candidatesKey = candidates.join('|');
+  const [attemptIdx, setAttemptIdx] = useState(0);
+
+  useEffect(() => {
+    setAttemptIdx(0);
+  }, [candidatesKey]);
+
+  const activeUri = candidates[attemptIdx];
+  const radius = variant === 'circle' ? size / 2 : borderRadius;
+  const imgSize = variant === 'tile' ? Math.max(16, size - tilePadding * 2) : size;
+  const imgRadius =
+    variant === 'circle'
+      ? imgSize / 2
+      : variant === 'tile'
+        ? Math.max(6, radius - 3)
+        : Math.max(3, radius - 1);
+
+  return (
+    <View
+      style={[
+        styles.wrap,
+        {
+          width: size,
+          height: size,
+          borderRadius: radius,
+          backgroundColor: variant === 'tile' ? palette.iconTileBg : palette.surfaceAlt,
+          borderColor: palette.border,
+          borderWidth: variant === 'tile' ? StyleSheet.hairlineWidth : 1,
+        },
+      ]}
+    >
+      {activeUri ? (
+        <ExpoImage
+          source={{
+            uri: activeUri,
+            headers: { Referer: 'https://bbs.nga.cn/' },
+          }}
+          style={{ width: imgSize, height: imgSize, borderRadius: imgRadius }}
+          contentFit="contain"
+          cachePolicy="memory-disk"
+          transition={120}
+          onError={() => {
+            setAttemptIdx((prev) => prev + 1);
+          }}
+        />
+      ) : (
+        <Ionicons
+          name="paw"
+          size={Math.round(imgSize * 0.54)}
+          color={palette.gold}
+        />
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  wrap: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+});

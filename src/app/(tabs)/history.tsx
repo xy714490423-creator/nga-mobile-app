@@ -11,6 +11,8 @@ import {
   View,
 } from 'react-native';
 
+import { BoardIcon } from '@/components/BoardIcon';
+import { getCardShadow } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 import { formatNgaTime } from '@/services/ngaJson';
 
@@ -106,6 +108,7 @@ export default function HistoryScreen() {
             }
             style={({ pressed }) => [
               styles.card,
+              getCardShadow(palette, 'sm'),
               {
                 backgroundColor: pressed ? palette.surfaceAlt : palette.card,
                 borderColor: palette.border,
@@ -114,6 +117,7 @@ export default function HistoryScreen() {
           >
             <View style={styles.cardTop}>
               <View style={[styles.boardTag, { backgroundColor: palette.surfaceAlt }]}>
+                <BoardIcon fid={item.fid} size={17} borderRadius={5} />
                 <Text style={[styles.boardTagText, { color: palette.textSecondary }]}>
                   {item.forumName || `版面 ${item.fid}`}
                 </Text>
@@ -175,27 +179,27 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
     borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    borderRadius: 19,
+    paddingHorizontal: 12,
+    height: 36,
   },
   searchInput: {
     flex: 1,
     fontSize: 13,
-    paddingVertical: 2,
+    paddingVertical: 0,
   },
   clearBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
     borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
+    borderRadius: 18,
+    paddingHorizontal: 11,
+    height: 36,
   },
   clearText: {
-    fontSize: 13,
-    fontWeight: '600',
+    fontSize: 12.5,
+    fontWeight: '700',
   },
   listContent: {
     paddingVertical: 8,
@@ -207,9 +211,9 @@ const styles = StyleSheet.create({
   },
   card: {
     marginHorizontal: 12,
-    marginVertical: 5,
-    borderRadius: 12,
-    borderWidth: 1,
+    marginVertical: 4.5,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
     padding: 13,
     gap: 8,
   },
@@ -219,9 +223,13 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   boardTag: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingLeft: 3,
+    paddingRight: 8,
+    paddingVertical: 2.5,
+    borderRadius: 8,
   },
   boardTagText: {
     fontSize: 11,

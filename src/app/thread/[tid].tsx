@@ -253,7 +253,7 @@ export default function ThreadDetailScreen() {
                 <Ionicons
                   name={isFavorited ? 'star' : 'star-outline'}
                   size={21}
-                  color={isFavorited ? palette.accent : palette.text}
+                  color={isFavorited ? palette.gold : palette.text}
                 />
               </Pressable>
 
