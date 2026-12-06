@@ -11,7 +11,9 @@ import {
   type FlatList as RNFlatList,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
+  Modal,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -35,7 +37,7 @@ import { useApp } from '@/context/AppContext';
 import { extractImagesFromBbNodes, parseBbCode } from '@/services/bbcodeParser';
 import { ngaApi } from '@/services/ngaApi';
 import { formatNgaTime, resolveSwipePageTarget } from '@/services/ngaJson';
-import type { NgaPostItem, NgaThreadDetailResult } from '@/types/nga';
+import type { NgaFavorFolder, NgaPostItem, NgaThreadDetailResult } from '@/types/nga';
 
 function formatClientLabel(raw?: string): string {
   if (!raw) return '';
@@ -73,6 +75,10 @@ export default function ThreadDetailScreen() {
   const [page, setPage] = useState(initialPage);
   const [onlyOp, setOnlyOp] = useState(false);
   const [isFavorited, setIsFavorited] = useState(false);
+  const [favoritedFolderId, setFavoritedFolderId] = useState<string | null>(null);
+  const [favorFolders, setFavorFolders] = useState<NgaFavorFolder[]>([]);
+  const [favorModalVisible, setFavorModalVisible] = useState(false);
+  const [favorBusy, setFavorBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -283,6 +289,22 @@ export default function ThreadDetailScreen() {
     [allPageImages]
   );
 
+  const handleAddToFolder = async (folder: NgaFavorFolder) => {
+    if (!session || favorBusy) return;
+    setFavorBusy(true);
+    try {
+      await ngaApi.addFavoriteThread(session, tid, 0, folder.id);
+      setIsFavorited(true);
+      setFavoritedFolderId(folder.id);
+      setFavorModalVisible(false);
+      Alert.alert('收藏成功', `已添加到收藏夹「${folder.name}」。`);
+    } catch (err) {
+      Alert.alert('操作失败', err instanceof Error ? err.message : '收藏操作失败');
+    } finally {
+      setFavorBusy(false);
+    }
+  };
+
   const handleToggleFavorite = async () => {
     if (!session) {
       Alert.alert('需要登录', '收藏帖子需要先登录 NGA 账号，是否前往登录？', [
@@ -291,18 +313,38 @@ export default function ThreadDetailScreen() {
       ]);
       return;
     }
+    if (favorBusy) return;
     try {
       if (isFavorited) {
+        setFavorBusy(true);
         await ngaApi.removeFavoriteThread(session, tid, 0, 1);
         setIsFavorited(false);
-        Alert.alert('已取消收藏', '已从默认收藏夹移除该帖。');
-      } else {
-        await ngaApi.addFavoriteThread(session, tid, 0, '1');
+        setFavoritedFolderId(null);
+        Alert.alert('已取消收藏', '已从收藏夹移除该帖。');
+        return;
+      }
+
+      setFavorBusy(true);
+      const folders =
+        favorFolders.length > 0
+          ? favorFolders
+          : await ngaApi.fetchFavoriteFolders(session);
+      setFavorFolders(folders);
+
+      if (folders.length === 1) {
+        await ngaApi.addFavoriteThread(session, tid, 0, folders[0].id);
         setIsFavorited(true);
-        Alert.alert('收藏成功', '已添加到默认收藏夹。');
+        setFavoritedFolderId(folders[0].id);
+        Alert.alert('收藏成功', `已添加到收藏夹「${folders[0].name}」。`);
+      } else if (folders.length > 1) {
+        setFavorModalVisible(true);
+      } else {
+        Alert.alert('未找到收藏夹', '请先在网页端或「收藏」页确认你的 NGA 收藏夹列表。');
       }
     } catch (err) {
       Alert.alert('操作失败', err instanceof Error ? err.message : '收藏操作失败');
+    } finally {
+      setFavorBusy(false);
     }
   };
 
@@ -683,6 +725,16 @@ export default function ThreadDetailScreen() {
                           },
                         });
                       }}
+                      onBoardPress={(nextFid, nextStid, label) => {
+                        router.push({
+                          pathname: '/board/[fid]',
+                          params: {
+                            fid: nextFid || '0',
+                            stid: nextStid || '',
+                            name: label || '',
+                          },
+                        });
+                      }}
                     />
                   ) : (
                     <Text style={[styles.emptyContent, { color: palette.textMuted }]}>
@@ -730,6 +782,25 @@ export default function ThreadDetailScreen() {
                           content={cm.content}
                           attachBaseUrl={detail?.attachBaseUrl}
                           onImagePress={handleImagePress}
+                          onThreadPress={(nextTid, nextPid) => {
+                            router.push({
+                              pathname: '/thread/[tid]',
+                              params: {
+                                tid: String(nextTid),
+                                pid: nextPid ? String(nextPid) : '',
+                              },
+                            });
+                          }}
+                          onBoardPress={(nextFid, nextStid, label) => {
+                            router.push({
+                              pathname: '/board/[fid]',
+                              params: {
+                                fid: nextFid || '0',
+                                stid: nextStid || '',
+                                name: label || '',
+                              },
+                            });
+                          }}
                           compact
                         />
                       </View>
@@ -943,6 +1014,73 @@ export default function ThreadDetailScreen() {
         onJump={goPage}
         onClose={() => setJumpModalVisible(false)}
       />
+
+      {/* Favorite Folder Picker Modal */}
+      <Modal
+        visible={favorModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setFavorModalVisible(false)}
+      >
+        <Pressable style={styles.favorBackdrop} onPress={() => setFavorModalVisible(false)}>
+          <Pressable onPress={() => undefined} style={styles.favorSheetHost}>
+            <GlassSurface variant="floating" borderRadius={22} contentStyle={styles.favorSheetInner}>
+              <View style={styles.favorHeader}>
+                <View>
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.favorTitle, { color: palette.text }]}>
+                    选择收藏夹
+                  </Text>
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.favorSub, { color: palette.textMuted }]}>
+                    点击将本帖收藏到指定夹子
+                  </Text>
+                </View>
+                <Pressable onPress={() => setFavorModalVisible(false)} hitSlop={8}>
+                  <Ionicons name="close" size={20} color={palette.textSecondary} />
+                </Pressable>
+              </View>
+
+              <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ gap: 8 }}>
+                {favorFolders.map((folder) => {
+                  const selected = favoritedFolderId === folder.id;
+                  return (
+                    <Pressable
+                      key={folder.id}
+                      disabled={favorBusy}
+                      onPress={() => handleAddToFolder(folder)}
+                      style={({ pressed }) => [
+                        styles.favorRow,
+                        {
+                          backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                          borderColor: selected ? palette.accent : palette.glassBorder,
+                        },
+                      ]}
+                    >
+                      <Ionicons
+                        name={selected ? 'star' : 'folder-outline'}
+                        size={18}
+                        color={selected ? palette.gold : palette.accent}
+                      />
+                      <Text
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        style={[styles.favorRowName, { color: palette.text }]}
+                        numberOfLines={1}
+                      >
+                        {folder.name}
+                      </Text>
+                      {folder.count !== undefined ? (
+                        <Text style={{ fontSize: 12, color: palette.textMuted }}>
+                          {folder.count} 帖
+                        </Text>
+                      ) : null}
+                      <Ionicons name="chevron-forward" size={15} color={palette.textMuted} />
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </GlassSurface>
+          </Pressable>
+        </Pressable>
+      </Modal>
 
       <ImageViewerModal
         visible={viewerVisible}
@@ -1159,6 +1297,48 @@ const styles = StyleSheet.create({
   },
   swipeHintText: {
     fontSize: 13,
+    fontWeight: '700',
+  },
+  favorBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(8, 7, 12, 0.45)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
+  favorSheetHost: {
+    width: '100%',
+    maxWidth: 340,
+  },
+  favorSheetInner: {
+    padding: 18,
+    gap: 12,
+  },
+  favorHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  favorTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  favorSub: {
+    fontSize: 11.5,
+    marginTop: 2,
+  },
+  favorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 13,
+    paddingVertical: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  favorRowName: {
+    flex: 1,
+    fontSize: 14,
     fontWeight: '700',
   },
   floatingHudWrap: {

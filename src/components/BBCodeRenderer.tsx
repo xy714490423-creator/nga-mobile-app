@@ -14,7 +14,7 @@ import {
 
 import { getTextOutlineStyle } from '../constants/ngaTheme';
 import { useApp } from '../context/AppContext';
-import { parseBbCode, type BbNode } from '../services/bbcodeParser';
+import { parseBbCode, parseNgaInternalLink, type BbNode } from '../services/bbcodeParser';
 import { resolveImageCandidates } from '../services/ngaJson';
 
 interface BBCodeRendererProps {
@@ -22,6 +22,7 @@ interface BBCodeRendererProps {
   attachBaseUrl?: string;
   onImagePress?: (url: string) => void;
   onThreadPress?: (tid: number, pid?: number) => void;
+  onBoardPress?: (fid: string, stid?: string, label?: string) => void;
   compact?: boolean;
 }
 
@@ -66,11 +67,13 @@ function CollapseBlock({
   childrenNodes,
   onImagePress,
   onThreadPress,
+  onBoardPress,
 }: {
   title: string;
   childrenNodes: BbNode[];
   onImagePress?: (url: string) => void;
   onThreadPress?: (tid: number, pid?: number) => void;
+  onBoardPress?: (fid: string, stid?: string, label?: string) => void;
 }) {
   const { palette } = useApp();
   const [expanded, setExpanded] = useState(false);
@@ -101,6 +104,7 @@ function CollapseBlock({
             nodes={childrenNodes}
             onImagePress={onImagePress}
             onThreadPress={onThreadPress}
+            onBoardPress={onBoardPress}
           />
         </View>
       ) : null}
@@ -201,17 +205,37 @@ export function PostImageBlock({
   );
 }
 
+function extractPlainLabel(nodes: BbNode[]): string {
+  let out = '';
+  for (const n of nodes) {
+    if (n.type === 'text') out += n.text;
+    else if ('children' in n && Array.isArray(n.children)) {
+      out += extractPlainLabel(n.children);
+    }
+  }
+  return out.trim();
+}
+
 function handleHrefPress(
   href: string,
-  onThreadPress?: (tid: number, pid?: number) => void
+  onThreadPress?: (tid: number, pid?: number) => void,
+  onBoardPress?: (fid: string, stid?: string, label?: string) => void,
+  label?: string
 ) {
-  const tidMatch = href.match(/(?:bbs\.nga\.cn|ngabbs\.com|nga\.178\.com)\/read\.php\?(?:[^#]*&)?tid=(\d+)/i);
-  const pidMatch = href.match(/(?:bbs\.nga\.cn|ngabbs\.com|nga\.178\.com)\/read\.php\?(?:[^#]*&)?pid=(\d+)/i);
-  if (tidMatch && onThreadPress) {
-    onThreadPress(Number(tidMatch[1]), pidMatch ? Number(pidMatch[1]) : undefined);
+  const internal = parseNgaInternalLink(href);
+  if (internal?.kind === 'thread' && onThreadPress) {
+    onThreadPress(internal.tid, internal.pid);
     return;
   }
-  const normalized = href.startsWith('http') ? href : `https://${href}`;
+  if (internal?.kind === 'board' && onBoardPress) {
+    onBoardPress(internal.fid || '0', internal.stid, label);
+    return;
+  }
+  const normalized = href.startsWith('http')
+    ? href
+    : href.startsWith('/')
+      ? `https://bbs.nga.cn${href}`
+      : `https://${href}`;
   Linking.openURL(normalized).catch(() => undefined);
 }
 
@@ -220,7 +244,8 @@ function renderInlineNode(
   key: string,
   inheritedStyle: TextStyle,
   palette: ReturnType<typeof useApp>['palette'],
-  onThreadPress?: (tid: number, pid?: number) => void
+  onThreadPress?: (tid: number, pid?: number) => void,
+  onBoardPress?: (fid: string, stid?: string, label?: string) => void
 ): React.ReactNode {
   switch (node.type) {
     case 'text':
@@ -235,7 +260,7 @@ function renderInlineNode(
       return (
         <Text key={key} style={[inheritedStyle, { fontWeight: '700' }]}>
           {node.children.map((c, idx) =>
-            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, fontWeight: '700' }, palette, onThreadPress)
+            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, fontWeight: '700' }, palette, onThreadPress, onBoardPress)
           )}
         </Text>
       );
@@ -243,7 +268,7 @@ function renderInlineNode(
       return (
         <Text key={key} style={[inheritedStyle, { fontStyle: 'italic' }]}>
           {node.children.map((c, idx) =>
-            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, fontStyle: 'italic' }, palette, onThreadPress)
+            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, fontStyle: 'italic' }, palette, onThreadPress, onBoardPress)
           )}
         </Text>
       );
@@ -251,7 +276,7 @@ function renderInlineNode(
       return (
         <Text key={key} style={[inheritedStyle, { textDecorationLine: 'underline' }]}>
           {node.children.map((c, idx) =>
-            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, textDecorationLine: 'underline' }, palette, onThreadPress)
+            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, textDecorationLine: 'underline' }, palette, onThreadPress, onBoardPress)
           )}
         </Text>
       );
@@ -270,7 +295,8 @@ function renderInlineNode(
               `${key}_${idx}`,
               { ...inheritedStyle, textDecorationLine: 'line-through', color: palette.textMuted },
               palette,
-              onThreadPress
+              onThreadPress,
+              onBoardPress
             )
           )}
         </Text>
@@ -279,7 +305,7 @@ function renderInlineNode(
       return (
         <Text key={key} style={[inheritedStyle, { color: node.color }]}>
           {node.children.map((c, idx) =>
-            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, color: node.color }, palette, onThreadPress)
+            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, color: node.color }, palette, onThreadPress, onBoardPress)
           )}
         </Text>
       );
@@ -289,7 +315,7 @@ function renderInlineNode(
       return (
         <Text key={key} style={[inheritedStyle, { fontSize, lineHeight: Math.round(fontSize * 1.48) }]}>
           {node.children.map((c, idx) =>
-            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, fontSize }, palette, onThreadPress)
+            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, fontSize }, palette, onThreadPress, onBoardPress)
           )}
         </Text>
       );
@@ -303,21 +329,23 @@ function renderInlineNode(
           textColor={String(inheritedStyle.color || palette.text)}
         />
       );
-    case 'url':
+    case 'url': {
+      const linkLabel = extractPlainLabel(node.children);
       return (
         <Text
           key={key}
-          onPress={() => handleHrefPress(node.href, onThreadPress)}
+          onPress={() => handleHrefPress(node.href, onThreadPress, onBoardPress, linkLabel)}
           style={[
             inheritedStyle,
             { color: palette.link, textDecorationLine: 'underline' },
           ]}
         >
           {node.children.map((c, idx) =>
-            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, color: palette.link }, palette, onThreadPress)
+            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, color: palette.link }, palette, onThreadPress, onBoardPress)
           )}
         </Text>
       );
+    }
     case 'tid':
       return (
         <Text
@@ -363,11 +391,13 @@ function BbNodeList({
   nodes,
   onImagePress,
   onThreadPress,
+  onBoardPress,
   compact,
 }: {
   nodes: BbNode[];
   onImagePress?: (url: string) => void;
   onThreadPress?: (tid: number, pid?: number) => void;
+  onBoardPress?: (fid: string, stid?: string, label?: string) => void;
   compact?: boolean;
 }) {
   const { palette } = useApp();
@@ -397,7 +427,7 @@ function BbNodeList({
     elements.push(
       <Text key={`txt_${suffix}`} selectable style={baseTextStyle}>
         {chunk.map((n, idx) =>
-          renderInlineNode(n, `${suffix}_${idx}`, baseTextStyle, palette, onThreadPress)
+          renderInlineNode(n, `${suffix}_${idx}`, baseTextStyle, palette, onThreadPress, onBoardPress)
         )}
       </Text>
     );
@@ -419,6 +449,7 @@ function BbNodeList({
           nodes={node.children}
           onImagePress={onImagePress}
           onThreadPress={onThreadPress}
+          onBoardPress={onBoardPress}
           compact={compact}
         />
       );
@@ -441,7 +472,8 @@ function BbNodeList({
                   `h_${idx}_${ci}`,
                   { ...baseTextStyle, fontSize: 16, fontWeight: '700' },
                   palette,
-                  onThreadPress
+                  onThreadPress,
+                  onBoardPress
                 )
               )}
             </Text>
@@ -481,6 +513,7 @@ function BbNodeList({
               nodes={node.children}
               onImagePress={onImagePress}
               onThreadPress={onThreadPress}
+              onBoardPress={onBoardPress}
               compact
             />
           </View>
@@ -494,6 +527,7 @@ function BbNodeList({
             childrenNodes={node.children}
             onImagePress={onImagePress}
             onThreadPress={onThreadPress}
+            onBoardPress={onBoardPress}
           />
         );
         break;
@@ -534,6 +568,7 @@ function BbNodeList({
               nodes={node.children}
               onImagePress={onImagePress}
               onThreadPress={onThreadPress}
+              onBoardPress={onBoardPress}
               compact={compact}
             />
           </View>
@@ -550,6 +585,7 @@ function BbNodeList({
                     nodes={itemNodes}
                     onImagePress={onImagePress}
                     onThreadPress={onThreadPress}
+                    onBoardPress={onBoardPress}
                     compact={compact}
                   />
                 </View>
@@ -608,6 +644,7 @@ function BbNodeList({
                         nodes={cell.children}
                         onImagePress={onImagePress}
                         onThreadPress={onThreadPress}
+                        onBoardPress={onBoardPress}
                         compact
                       />
                     </View>
@@ -649,6 +686,7 @@ export function BBCodeRenderer({
   attachBaseUrl,
   onImagePress,
   onThreadPress,
+  onBoardPress,
   compact,
 }: BBCodeRendererProps) {
   const nodes = useMemo(
@@ -660,6 +698,7 @@ export function BBCodeRenderer({
       nodes={nodes}
       onImagePress={onImagePress}
       onThreadPress={onThreadPress}
+      onBoardPress={onBoardPress}
       compact={compact}
     />
   );

@@ -694,7 +694,7 @@ export default function ProfileScreen() {
         <MenuRow
           icon="globe-outline"
           title="打开 NGA 网页原站"
-          subtitle="https://bbs.nga.cn · 客户端 v1.1.3"
+          subtitle="https://bbs.nga.cn · 客户端 v1.1.4"
           onPress={() => WebBrowser.openBrowserAsync('https://bbs.nga.cn').catch(() => undefined)}
         />
       </View>

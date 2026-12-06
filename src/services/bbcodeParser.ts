@@ -109,23 +109,147 @@ function findClosingTag(input: string, tagName: string, fromIdx: number): { clos
   return null;
 }
 
+export type NgaInternalLink =
+  | { kind: 'thread'; tid: number; pid?: number }
+  | { kind: 'board'; fid?: string; stid?: string };
+
+export function parseNgaInternalLink(rawHref: string): NgaInternalLink | null {
+  const href = rawHref.trim();
+  if (!href) return null;
+  const hostPrefix =
+    '(?:https?:\\/\\/(?:[a-z0-9-]+\\.)?(?:nga\\.cn|ngabbs\\.com|nga\\.178\\.com|ngacn\\.cc))?\\/?';
+
+  const readRe = new RegExp(`^${hostPrefix}read\\.php\\?([^#]+)`, 'i');
+  const readMatch = href.match(readRe);
+  if (readMatch) {
+    const qs = readMatch[1];
+    const tidM = qs.match(/(?:^|&)tid=(\d+)/i);
+    const pidM = qs.match(/(?:^|&)pid=(\d+)/i);
+    if (tidM) {
+      return {
+        kind: 'thread',
+        tid: Number(tidM[1]),
+        pid: pidM ? Number(pidM[1]) : undefined,
+      };
+    }
+  }
+
+  const threadRe = new RegExp(`^${hostPrefix}thread\\.php\\?([^#]+)`, 'i');
+  const threadMatch = href.match(threadRe);
+  if (threadMatch) {
+    const qs = threadMatch[1];
+    const fidM = qs.match(/(?:^|&)fid=(-?\d+)/i);
+    const stidM = qs.match(/(?:^|&)stid=(\d+)/i);
+    if (fidM || stidM) {
+      return {
+        kind: 'board',
+        fid: fidM ? fidM[1] : undefined,
+        stid: stidM ? stidM[1] : undefined,
+      };
+    }
+  }
+
+  return null;
+}
+
+function normalizeNgaHtmlToBbCode(input: string): string {
+  // Protect [code]...[/code] blocks so literal HTML pasted inside code stays untouched
+  const codeBlocks: string[] = [];
+  let text = input.replace(/\[code(?:=[^\]]*)?\][\s\S]*?\[\/code\]/gi, (match) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(match);
+    return `__NGA_CODE_SLOT_${idx}__`;
+  });
+
+  text = text
+    .replace(/\r\n/g, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<hr\b[^>]*\/?>/gi, '\n[hr]\n')
+    // Strip table structural wrappers that NGA app_api emits around rows
+    .replace(/<\/?(?:tbody|thead|tfoot)\b[^>]*>/gi, '')
+    .replace(/<colgroup\b[^>]*>[\s\S]*?<\/colgroup>/gi, '')
+    // Convert HTML <table>/<tr>/<td>/<th> emitted by app_api.php back to BBCode
+    .replace(/<table\b[^>]*>/gi, '[table]')
+    .replace(/<\/table>/gi, '[/table]')
+    .replace(/<tr\b[^>]*>/gi, '[tr]')
+    .replace(/<\/tr>/gi, '[/tr]')
+    .replace(/<(?:td|th)\b([^>]*)>/gi, (_, attrs: string) => {
+      const colM = attrs.match(/colspan\s*=\s*["']?(\d+)["']?/i);
+      const wM = attrs.match(/width\s*[:=]\s*["']?(\d+)%?["']?/i);
+      if (colM && wM) return `[td colspan=${colM[1]} width=${wM[1]}]`;
+      if (colM) return `[td colspan=${colM[1]}]`;
+      if (wM) return `[td${wM[1]}]`;
+      return '[td]';
+    })
+    .replace(/<\/(?:td|th)>/gi, '[/td]')
+    // Convert headings (<h4 class='subtitle'>...</h4>), stripping empty heading tags
+    .replace(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/gi, (_, inner: string) => {
+      const trimmed = inner.trim();
+      return trimmed ? `\n[heading]${trimmed}[/heading]\n` : '';
+    })
+    // Convert basic inline formatting & links
+    .replace(/<(?:b|strong)\b[^>]*>([\s\S]*?)<\/(?:b|strong)>/gi, '[b]$1[/b]')
+    .replace(/<(?:i|em)\b[^>]*>([\s\S]*?)<\/(?:i|em)>/gi, '[i]$1[/i]')
+    .replace(/<u\b[^>]*>([\s\S]*?)<\/u>/gi, '[u]$1[/u]')
+    .replace(/<(?:del|s)\b[^>]*>([\s\S]*?)<\/(?:del|s)>/gi, '[del]$1[/del]')
+    .replace(/<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, '[url=$1]$2[/url]')
+    .replace(/<img\b[^>]+src\s*=\s*["']([^"']+)["'][^>]*\/?>/gi, '[img]$1[/img]')
+    .replace(/<font\b[^>]*color\s*=\s*["']?([^"'\s>]+)["']?[^>]*>([\s\S]*?)<\/font>/gi, '[color=$1]$2[/color]')
+    .replace(/<\/?font\b[^>]*>/gi, '');
+
+  // Iteratively convert innermost <span> tags (handles nested <span class="limegreen"> / style="color:...")
+  for (let pass = 0; pass < 6; pass++) {
+    let changed = false;
+    text = text.replace(
+      /<span\b([^>]*)>((?:(?!<span\b)[\s\S])*?)<\/span>/gi,
+      (_, attrs: string, inner: string) => {
+        changed = true;
+        const classM = attrs.match(/class\s*=\s*["']([^"']+)["']/i);
+        if (classM) {
+          const tokens = classM[1].toLowerCase().split(/\s+/);
+          const colorToken = tokens.find((t) => Boolean(SAFE_COLOR_MAP[t]));
+          if (colorToken) {
+            return `[color=${colorToken}]${inner}[/color]`;
+          }
+        }
+        const styleColorM = attrs.match(/style\s*=\s*["'][^"']*color\s*:\s*([^;"'\s]+)/i);
+        if (styleColorM) {
+          return `[color=${styleColorM[1]}]${inner}[/color]`;
+        }
+        const styleSizeM = attrs.match(/style\s*=\s*["'][^"']*font-size\s*:\s*(\d+)%/i);
+        if (styleSizeM) {
+          return `[size=${styleSizeM[1]}%]${inner}[/size]`;
+        }
+        return inner;
+      }
+    );
+    if (!changed) break;
+  }
+
+  // Strip stray block wrapper tags emitted by app_api.php (<div ...>, <p ...>)
+  text = text
+    .replace(/<\/?(?:div|p|span)\b[^>]*>/gi, '')
+    .replace(/\[h\]([\s\S]*?)\[\/h\]/gi, (_, inner: string) => {
+      const trimmed = inner.trim();
+      return trimmed ? `[heading]${trimmed}[/heading]` : '';
+    })
+    .replace(/^====+\s*$/gm, '[hr]')
+    .replace(/^===(.+?)===\s*$/gm, '[heading]$1[/heading]');
+
+  // Restore protected [code] blocks
+  if (codeBlocks.length > 0) {
+    text = text.replace(/__NGA_CODE_SLOT_(\d+)__/g, (_, idx) => codeBlocks[Number(idx)] ?? '');
+  }
+  return text;
+}
+
 export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', depth = 0): BbNode[] {
   if (!raw) return [];
   if (depth >= MAX_DEPTH) {
     return [{ type: 'text', text: normalizeTextChunk(raw) }];
   }
 
-  let text = raw
-    .replace(/\r\n/g, '\n')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<b>([\s\S]*?)<\/b>/gi, '[b]$1[/b]')
-    .replace(/<i>([\s\S]*?)<\/i>/gi, '[i]$1[/i]')
-    .replace(/<u>([\s\S]*?)<\/u>/gi, '[u]$1[/u]')
-    .replace(/<(?:del|s)>([\s\S]*?)<\/(?:del|s)>/gi, '[del]$1[/del]')
-    .replace(/<img[^>]+src=["']([^"']+)["'][^>]*\/?>/gi, '[img]$1[/img]')
-    .replace(/\[h\]([\s\S]*?)\[\/h\]/gi, (_, inner) => `[heading]${inner}[/heading]`)
-    .replace(/^====+\s*$/gm, '[hr]')
-    .replace(/^===(.+?)===\s*$/gm, '[heading]$1[/heading]');
+  let text = depth === 0 ? normalizeNgaHtmlToBbCode(raw) : raw.replace(/\r\n/g, '\n');
 
   // Normalize NGA reply prefix: [b]Reply to [pid=123,456,1]Reply[/pid] Post by [uid=789]Name[/uid] (2026-12-01 12:00)[/b]
   text = text.replace(

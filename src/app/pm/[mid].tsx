@@ -274,6 +274,16 @@ export default function PmDetailScreen() {
                         },
                       });
                     }}
+                    onBoardPress={(nextFid, nextStid, label) => {
+                      router.push({
+                        pathname: '/board/[fid]',
+                        params: {
+                          fid: nextFid || '0',
+                          stid: nextStid || '',
+                          name: label || '',
+                        },
+                      });
+                    }}
                   />
                 </View>
               </View>

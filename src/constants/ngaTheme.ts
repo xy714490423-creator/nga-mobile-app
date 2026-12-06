@@ -227,6 +227,11 @@ export function getTextOutlineStyle(
 }
 
 export function getCardShadow(palette: NgaPalette, level: 'sm' | 'md' | 'glass' = 'sm') {
+  // On Android, elevation > 0 on semi-transparent cards draws a hardware shadow silhouette
+  // directly behind the card that bleeds through frosted glass as an inner whitish/muddy box.
+  // Keep elevation = 0 on translucent sm/md cards so glass surfaces stay crystal clean.
+  const isTranslucent = palette.cardOpacity < 0.96;
+
   if (level === 'glass') {
     return {
       elevation: palette.isDark ? 10 : 6,
@@ -238,7 +243,7 @@ export function getCardShadow(palette: NgaPalette, level: 'sm' | 'md' | 'glass' 
   }
   if (palette.isDark) {
     return {
-      elevation: level === 'md' ? 4 : 1,
+      elevation: isTranslucent ? 0 : level === 'md' ? 4 : 1,
       shadowColor: '#000000',
       shadowOpacity: level === 'md' ? 0.35 : 0.2,
       shadowRadius: level === 'md' ? 10 : 4,
@@ -247,7 +252,7 @@ export function getCardShadow(palette: NgaPalette, level: 'sm' | 'md' | 'glass' 
   }
   if (level === 'md') {
     return {
-      elevation: 3,
+      elevation: isTranslucent ? 0 : 3,
       shadowColor: palette.shadowColor,
       shadowOpacity: 0.08,
       shadowRadius: 8,
@@ -255,7 +260,7 @@ export function getCardShadow(palette: NgaPalette, level: 'sm' | 'md' | 'glass' 
     };
   }
   return {
-    elevation: 1,
+    elevation: isTranslucent ? 0 : 1,
     shadowColor: palette.shadowColor,
     shadowOpacity: 0.05,
     shadowRadius: 4,

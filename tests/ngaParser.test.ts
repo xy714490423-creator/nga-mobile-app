@@ -3,12 +3,13 @@ import test from 'node:test';
 
 import { encodeGb18030 } from '../src/services/gb18030';
 
-import { buildNgaPalette, clampCardOpacity } from '../src/constants/ngaTheme';
+import { buildNgaPalette, clampCardOpacity, getCardShadow } from '../src/constants/ngaTheme';
 import { resolveNgaSmileUrl } from '../src/constants/smiles';
 import {
   bbCodeToPlainPreview,
   extractImagesFromBbNodes,
   parseBbCode,
+  parseNgaInternalLink,
 } from '../src/services/bbcodeParser';
 import {
   buildMultipartUploadBody,
@@ -724,4 +725,53 @@ test('computeHasMorePages keeps pagination alive on boards with <20 rows when to
   assert.equal(computeHasMorePages(10, 35, 2, 210040, 0), false);
   // Empty page -> stop
   assert.equal(computeHasMorePages(0, 35, 1, 100), false);
+});
+
+test('parseBbCode converts app_api.php HTML tables, color spans, h4 headings, and links without leaking raw HTML', () => {
+  const htmlTable =
+    "<table><tbody><tr><td style='border-left:1px solid #aaa;border-bottom:1px solid #aaa'>接入方式</td><td style='border-left:1px solid #aaa'>评价</td></tr><tr><td>Command Code</td><td>夯</td></tr></tbody></table>";
+  const tableNodes = parseBbCode(htmlTable);
+  const tbl = tableNodes.find((n) => n.type === 'table');
+  assert.ok(tbl && tbl.type === 'table');
+  assert.equal(tbl.rows.length, 2);
+  assert.equal(tbl.rows[0].length, 2);
+
+  const htmlSpans =
+    "/way #22 68.8 78.9<h4 class='subtitle'></h4><span class=\"limegreen\">被践踏过的洋娃娃</span>：<span class=\"royalblue\">御鬼蜡烛</span>";
+  const spanNodes = parseBbCode(htmlSpans);
+  const serialized = JSON.stringify(spanNodes);
+  assert.equal(serialized.includes('<h4'), false);
+  assert.equal(serialized.includes('<span'), false);
+  assert.equal(spanNodes.some((n) => n.type === 'color'), true);
+
+  // [code] block preserves literal HTML untouched
+  const codeNodes = parseBbCode('[code]<span class="red">raw</span>[/code]');
+  assert.equal(codeNodes[0]?.type, 'code');
+  if (codeNodes[0]?.type === 'code') {
+    assert.ok(codeNodes[0].code.includes('<span class="red">'));
+  }
+});
+
+test('parseNgaInternalLink intercepts NGA board/sub-forum links and getCardShadow removes Android elevation bleed on translucent glass', () => {
+  assert.deepEqual(
+    parseNgaInternalLink('https://bbs.nga.cn/thread.php?fid=620'),
+    { kind: 'board', fid: '620', stid: undefined }
+  );
+  assert.deepEqual(
+    parseNgaInternalLink('https://ngabbs.com/thread.php?fid=-7&order_by=postdatedesc'),
+    { kind: 'board', fid: '-7', stid: undefined }
+  );
+  assert.deepEqual(
+    parseNgaInternalLink('/thread.php?stid=31576766'),
+    { kind: 'board', fid: undefined, stid: '31576766' }
+  );
+  assert.deepEqual(
+    parseNgaInternalLink('https://bbs.nga.cn/read.php?tid=40674382&pid=12345'),
+    { kind: 'thread', tid: 40674382, pid: 12345 }
+  );
+  assert.equal(parseNgaInternalLink('https://github.com/example/repo'), null);
+
+  // Translucent card must use elevation: 0 on Android to avoid inner shadow white-box bleed
+  assert.equal(getCardShadow(buildNgaPalette(false, 0.72), 'sm').elevation, 0);
+  assert.equal(getCardShadow(buildNgaPalette(false, 1.0), 'sm').elevation, 1);
 });
