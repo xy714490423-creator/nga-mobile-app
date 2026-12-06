@@ -903,3 +903,50 @@ test('parseBbCode decodes NGA double-escaped numeric HTML entities like &amp;#17
   assert.equal(text, '《魔兽世界®》正式服。如果角色的等级不足®。');
   assert.equal(text.includes('&#'), false);
 });
+
+test('parsePmDetailPayload reads NGA nested data[0].allmsgs, allUsers fallback, and fixes system PM links', () => {
+  const res = parsePmDetailPayload(
+    {
+      data: {
+        '0': {
+          length: 2,
+          currentPage: 1,
+          nextPage: null,
+          allUsers: '1001\t小明\t2002\t小红',
+          userInfo: {
+            '1001': { uid: 1001, username: '小明', avatar: 'https://img.nga.cn/a.jpg' },
+          },
+          allmsgs: {
+            '0': {
+              id: 5001,
+              did: 9988,
+              subject: '版务系统通知',
+              content: '你的主题 [url]/read.php?tid=47798002][b]已加精[/b][/url]',
+              from: 0,
+              time: 1796570000,
+            },
+            '1': {
+              id: 5002,
+              did: 9988,
+              subject: '',
+              content: '收到啦，谢谢！',
+              from: 1001,
+              time: 1796570120,
+            },
+          },
+        },
+      },
+    },
+    9988,
+    1
+  );
+
+  assert.equal(res.mid, 9988);
+  assert.equal(res.subject, '版务系统通知');
+  assert.equal(res.messages.length, 2);
+  assert.equal(res.messages[0].fromUsername, '系统通知');
+  assert.equal(res.messages[0].content.includes('[url=/read.php?tid=47798002][b]'), true);
+  assert.equal(res.messages[1].fromUsername, '小明');
+  assert.equal(res.messages[1].content, '收到啦，谢谢！');
+  assert.equal(res.participants.length, 2);
+});

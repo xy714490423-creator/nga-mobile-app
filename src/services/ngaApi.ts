@@ -1121,6 +1121,7 @@ export function parsePmDetailPayload(
   // User info map may live at root.userInfo or data['1']
   const userInfoRaw = (root.userInfo || data['1'] || {}) as Record<string, Record<string, unknown>>;
   const participants: Array<{ uid: number; username: string; avatar?: string }> = [];
+  const participantUids = new Set<number>();
   const userMap = new Map<number, { username: string; avatar?: string }>();
 
   if (userInfoRaw && typeof userInfoRaw === 'object') {
@@ -1133,11 +1134,37 @@ export function parsePmDetailPayload(
       ).displayName;
       const avatar = resolveAvatarUrl(u.avatar);
       userMap.set(uid, { username, avatar });
-      participants.push({ uid, username, avatar });
+      if (!participantUids.has(uid)) {
+        participantUids.add(uid);
+        participants.push({ uid, username, avatar });
+      }
     }
   }
 
-  const rawRows = normalizeObjectList<Record<string, unknown>>(root);
+  // Fallback participants from tab-delimited `allUsers` ("uid\tname\tuid\tname...")
+  const rawAllUsers = typeof root.allUsers === 'string' ? root.allUsers : '';
+  if (rawAllUsers) {
+    const parts = rawAllUsers.split('\t');
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const uid = Number(parts[i].trim());
+      const uname = unescapeNgaHtml((parts[i + 1] || '').trim());
+      if (!Number.isFinite(uid) || uid === 0 || !uname) continue;
+      const display = getAnonyName(uname).displayName;
+      if (!userMap.has(uid)) {
+        userMap.set(uid, { username: display });
+      }
+      if (!participantUids.has(uid)) {
+        participantUids.add(uid);
+        participants.push({ uid, username: display, avatar: userMap.get(uid)?.avatar });
+      }
+    }
+  }
+
+  // NGA act=read returns conversation messages nested inside `data['0'].allmsgs`
+  // (fall back to `root` itself for legacy/flat mock payloads).
+  const msgContainer =
+    root.allmsgs && typeof root.allmsgs === 'object' ? root.allmsgs : root;
+  const rawRows = normalizeObjectList<Record<string, unknown>>(msgContainer);
   const messages: NgaPmMessage[] = [];
   let subject = '';
 
@@ -1150,16 +1177,29 @@ export function parsePmDetailPayload(
     const rowSubject = unescapeNgaHtml(String(row.subject || ''));
     if (!subject && rowSubject) subject = rowSubject;
 
+    let content = String(row.content || '');
+    if (fromUid === 0) {
+      // Fix NGA system PM broken BBCode link syntax: [url]/read.php?tid=123][b]
+      content = content.replace(
+        /\[url\]\/read\.php\?tid=(\d+)\]\[b\]/gi,
+        '[url=/read.php?tid=$1][b]'
+      );
+    }
+
+    const resolvedAuthor =
+      u?.username ||
+      (fromUid === 0
+        ? '系统通知'
+        : getAnonyName(unescapeNgaHtml(String(row.from_username || `UID:${fromUid}`))).displayName);
+
     messages.push({
       id: Number(row.id || messages.length + 1),
       mid: Number(row.did || row.mid || fallbackMid),
       fromUid,
-      fromUsername:
-        u?.username ||
-        getAnonyName(unescapeNgaHtml(String(row.from_username || `UID:${fromUid}`))).displayName,
+      fromUsername: resolvedAuthor,
       avatar: u?.avatar,
       subject: rowSubject,
-      content: String(row.content || ''),
+      content,
       time: Number(row.time || 0),
     });
   }
@@ -1747,12 +1787,22 @@ export const ngaApi = {
     mid: number,
     page = 1
   ): Promise<NgaPmDetailResult> {
-    const payload = await requestNga('/nuke.php', {
-      method: 'POST',
-      query: { __lib: 'message', __act: 'message', act: 'read', mid, page, __output: 11 },
-      session,
-    });
-    return parsePmDetailPayload(payload, mid, page);
+    try {
+      const payload = await requestNga('/nuke.php', {
+        method: 'GET',
+        query: { __lib: 'message', __act: 'message', act: 'read', mid, page, __output: 11 },
+        session,
+      });
+      return parsePmDetailPayload(payload, mid, page);
+    } catch (err) {
+      if (err instanceof NgaApiError && err.isAuthError) throw err;
+      const payload = await requestNga('/nuke.php', {
+        method: 'GET',
+        query: { __lib: 'message', __act: 'message', act: 'read', mid, page, __output: 8 },
+        session,
+      });
+      return parsePmDetailPayload(payload, mid, page);
+    }
   },
 
   async sendNewPm(params: {

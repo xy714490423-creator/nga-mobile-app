@@ -1,11 +1,11 @@
 {
-  "version": "1.1.7",
-  "versionCode": 17,
-  "tag": "v1.1.7",
-  "apkName": "nga-mobile-app-v1.1.7.apk",
-  "apkSize": 41488546,
-  "sha256": "C1AC019EA017CB9A2434C20F063032E889E9A163BFDA259640DB6F35C53790F8",
-  "githubUrl": "https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.1.7/nga-mobile-app-v1.1.7.apk",
-  "publishedAt": "2026-12-06T16:58:32.208Z",
-  "notes": "• 修复「检查应用更新」弹窗打开时反复闪烁问题，并提高弹窗底色可读性\n• 帖子详情页右上角按钮改为原生系统分享（支持微信/QQ/复制链接，长按仍可浏览器打开）\n• 修复 NGA 双重转义实体字符（如 &#174;、&#8203;）在帖子正文里原样暴露的问题"
+  "version": "1.1.8",
+  "versionCode": 18,
+  "tag": "v1.1.8",
+  "apkName": "nga-mobile-app-v1.1.8.apk",
+  "apkSize": 0,
+  "sha256": "",
+  "githubUrl": "https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.1.8/nga-mobile-app-v1.1.8.apk",
+  "publishedAt": "",
+  "notes": "• 修复私信点进去显示空白的问题（适配 NGA data['0'].allmsgs 对话结构、GET 请求与 __output=8 兜底）\n• 优化系统私信显示名称（「系统通知」）并自动修正系统私信内的残缺帖子链接\n• 补齐私信页空状态兜底提示"
 }

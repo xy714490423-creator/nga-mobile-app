@@ -211,6 +211,16 @@ export default function PmDetailScreen() {
               tintColor={palette.accent}
             />
           }
+          ListEmptyComponent={
+            <View style={styles.center}>
+              <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+                <Ionicons name="mail-open-outline" size={30} color={palette.textMuted} />
+                <Text style={[styles.hintText, subtleOutline, { color: palette.textSecondary }]}>
+                  暂无私信消息内容
+                </Text>
+              </View>
+            </View>
+          }
           renderItem={({ item }) => {
             const isMine = myUid > 0 && item.fromUid === myUid;
             return (
