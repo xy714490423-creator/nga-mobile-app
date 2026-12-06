@@ -18,6 +18,8 @@ import {
   parseFavoriteBoardsPayload,
   parseFavorFoldersPayload,
   parseNotificationsPayload,
+  parsePmDetailPayload,
+  parsePmListPayload,
   parseReadHtmlThreadDetail,
   parseThreadDetailPayload,
   parseThreadListPayload,
@@ -573,8 +575,8 @@ test('buildMultipartUploadBody constructs valid RFC 7578 multipart binary payloa
 });
 
 test('clampCardOpacity, buildNgaPalette, and background/opacity storage persist cleanly', async () => {
-  assert.equal(clampCardOpacity(0.1), 0.4);
-  assert.equal(clampCardOpacity(1.5), 0.95);
+  assert.equal(clampCardOpacity(0.1), 0.25);
+  assert.equal(clampCardOpacity(1.5), 1);
   assert.equal(clampCardOpacity(0.72), 0.72);
   const p = buildNgaPalette(false, 0.8);
   assert.equal(p.cardOpacity, 0.8);
@@ -594,4 +596,76 @@ test('clampCardOpacity, buildNgaPalette, and background/opacity storage persist 
   assert.deepEqual(await storage.loadBackgroundPref(), { kind: 'custom', uri: 'file:///custom.jpg' });
   await storage.saveCardOpacity(0.84);
   assert.equal(await storage.loadCardOpacity(), 0.84);
+});
+
+test('parsePmListPayload, parsePmDetailPayload, and subForum defaultSelected bitmask work cleanly', () => {
+  const list = parsePmListPayload({
+    data: {
+      '0': {
+        '0': {
+          mid: 900123,
+          subject: '组队开荒私信',
+          from: 1001,
+          from_username: '团长甲',
+          last_from: 1002,
+          last_from_username: '牧师乙',
+          all_user: '\t1001\t团长甲\t1002\t牧师乙\t',
+          posts: 4,
+          time: 1796540000,
+          last_modify: 1796543000,
+          bit: 1,
+        },
+        nextPage: 0,
+      },
+    },
+  });
+  assert.equal(list.threads.length, 1);
+  assert.equal(list.threads[0].mid, 900123);
+  assert.equal(list.threads[0].isUnread, true);
+  assert.deepEqual(list.threads[0].participants, ['团长甲', '牧师乙']);
+
+  const detail = parsePmDetailPayload(
+    {
+      data: {
+        '0': {
+          '0': {
+            id: 1,
+            did: 900123,
+            from: 1001,
+            subject: '组队开荒私信',
+            content: '今晚8点开组',
+            time: 1796540000,
+          },
+          userInfo: {
+            '1001': { uid: 1001, username: '团长甲' },
+          },
+          nextPage: 0,
+        },
+      },
+    },
+    900123,
+    1
+  );
+  assert.equal(detail.subject, '组队开荒私信');
+  assert.equal(detail.messages.length, 1);
+  assert.equal(detail.messages[0].fromUsername, '团长甲');
+
+  const board = parseThreadListPayload(
+    {
+      data: {
+        __F: {
+          fid: 7,
+          name: '艾泽拉斯议事厅',
+          sub_forums: {
+            '310': [310, '精英议会', '前瞻讨论', 14673826, 2606],
+            '533': [533, '大秘境集合石', null, 9810209, 40],
+          },
+        },
+        __T: {},
+      },
+    },
+    7
+  );
+  assert.equal(board.subForums.find((s) => s.key === '310')?.defaultSelected, true);
+  assert.equal(board.subForums.find((s) => s.key === '533')?.defaultSelected, false);
 });

@@ -1,10 +1,12 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Animated,
   FlatList,
+  Modal,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -16,24 +18,42 @@ import {
 
 import { BoardIcon } from '@/components/BoardIcon';
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
+import { GlassSurface } from '@/components/GlassSurface';
 import { ThreadRow } from '@/components/ThreadRow';
 import { getTextOutlineStyle } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 import { ngaApi } from '@/services/ngaApi';
+import { ngaStorage } from '@/services/storage';
 import type { NgaSubForum, NgaThreadItem } from '@/types/nga';
+
+type FilterMode = 'lastpost' | 'postdate' | 'digest';
 
 export default function BoardScreen() {
   const params = useLocalSearchParams<{ fid: string; stid?: string; name?: string }>();
   const router = useRouter();
-  const { session, palette, isBoardPinned, togglePinBoard, recordVisitedBoard, postMutationSignal } = useApp();
+  const {
+    session,
+    palette,
+    isBoardPinned,
+    togglePinBoard,
+    recordVisitedBoard,
+    postMutationSignal,
+  } = useApp();
+  const textOutline = getTextOutlineStyle(palette, 'normal');
+  const subtleOutline = getTextOutlineStyle(palette, 'subtle');
   const lastHandledPostTsRef = useRef<number>(postMutationSignal?.ts || 0);
 
   const fid = params.fid || '';
   const stid = params.stid || '';
+  const boardFilterKey = stid ? `stid:${stid}` : `fid:${fid}`;
   const [boardName, setBoardName] = useState(params.name || (stid ? `合集 ${stid}` : `版面 ${fid}`));
 
   const [threads, setThreads] = useState<NgaThreadItem[]>([]);
   const [subForums, setSubForums] = useState<NgaSubForum[]>([]);
+  const [hiddenSubKeys, setHiddenSubKeys] = useState<Set<string>>(new Set());
+  const [subFilterLoaded, setSubFilterLoaded] = useState(false);
+  const [subModalVisible, setSubModalVisible] = useState(false);
+
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
   const [orderBy, setOrderBy] = useState<'lastpostdesc' | 'postdatedesc'>('lastpostdesc');
@@ -45,6 +65,77 @@ export default function BoardScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const listRef = useRef<FlatList<NgaThreadItem>>(null);
+
+  // Spring-animated sliding indicator for 最新回复 / 最新发布 / 只看精华 + list switch transition
+  const filterMode: FilterMode = recommendOnly
+    ? 'digest'
+    : orderBy === 'postdatedesc'
+      ? 'postdate'
+      : 'lastpost';
+  const chipRectsRef = useRef<Record<string, { x: number; width: number }>>({});
+  const [chipTick, setChipTick] = useState(0);
+  const pillX = useRef(new Animated.Value(0)).current;
+  const pillW = useRef(new Animated.Value(0)).current;
+  const pillReadyRef = useRef(false);
+  const listAnim = useRef(new Animated.Value(1)).current;
+
+  useEffect(() => {
+    const rect = chipRectsRef.current[filterMode];
+    if (!rect || rect.width <= 0) return;
+    if (!pillReadyRef.current) {
+      pillReadyRef.current = true;
+      pillX.setValue(rect.x);
+      pillW.setValue(rect.width);
+    } else {
+      Animated.parallel([
+        Animated.spring(pillX, {
+          toValue: rect.x,
+          stiffness: 300,
+          damping: 25,
+          mass: 0.7,
+          useNativeDriver: false,
+        }),
+        Animated.spring(pillW, {
+          toValue: rect.width,
+          stiffness: 300,
+          damping: 25,
+          mass: 0.7,
+          useNativeDriver: false,
+        }),
+      ]).start();
+    }
+  }, [filterMode, chipTick, pillX, pillW]);
+
+  const animateListChange = useCallback(() => {
+    listAnim.setValue(0);
+    Animated.timing(listAnim, {
+      toValue: 1,
+      duration: 210,
+      useNativeDriver: true,
+    }).start();
+  }, [listAnim]);
+
+  // Load saved per-board sub-forum filter preferences
+  useEffect(() => {
+    let active = true;
+    setSubFilterLoaded(false);
+    ngaStorage
+      .loadSubForumHiddenMap()
+      .then((all) => {
+        if (!active) return;
+        const saved = all[boardFilterKey];
+        if (Array.isArray(saved)) {
+          setHiddenSubKeys(new Set(saved));
+          setSubFilterLoaded(true);
+        } else {
+          setSubFilterLoaded(false);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [boardFilterKey]);
 
   const loadThreads = useCallback(
     async (targetPage: number, append: boolean, qOverride?: string) => {
@@ -77,6 +168,13 @@ export default function BoardScreen() {
           }).catch(() => undefined);
         }
         setSubForums(res.subForums);
+        // Apply NGA server default checkmarks only if user hasn't customized this board yet
+        if (!subFilterLoaded && res.subForums.length > 0) {
+          const defaultHidden = res.subForums
+            .filter((sf) => sf.defaultSelected === false)
+            .map((sf) => sf.key);
+          setHiddenSubKeys(new Set(defaultHidden));
+        }
         setPage(targetPage);
         setHasMore(res.threads.length >= Math.min(20, res.perPage));
         setThreads((prev) => {
@@ -94,7 +192,7 @@ export default function BoardScreen() {
         setLoadingMore(false);
       }
     },
-    [fid, stid, params.name, recommendOnly, orderBy, activeQuery, session, recordVisitedBoard]
+    [fid, stid, params.name, recommendOnly, orderBy, activeQuery, session, recordVisitedBoard, subFilterLoaded]
   );
 
   useEffect(() => {
@@ -113,6 +211,61 @@ export default function BoardScreen() {
         loadThreads(1, false);
       }
     }, [postMutationSignal, fid, loadThreads])
+  );
+
+  const toggleSubForum = useCallback(
+    (sf: NgaSubForum) => {
+      setSubFilterLoaded(true);
+      setHiddenSubKeys((prev) => {
+        const next = new Set(prev);
+        if (next.has(sf.key)) next.delete(sf.key);
+        else next.add(sf.key);
+        ngaStorage.saveBoardHiddenSubForums(boardFilterKey, [...next]).catch(() => undefined);
+        return next;
+      });
+    },
+    [boardFilterKey]
+  );
+
+  const selectAllSubForums = useCallback(() => {
+    setSubFilterLoaded(true);
+    setHiddenSubKeys(new Set());
+    ngaStorage.saveBoardHiddenSubForums(boardFilterKey, []).catch(() => undefined);
+  }, [boardFilterKey]);
+
+  const resetDefaultSubForums = useCallback(() => {
+    setSubFilterLoaded(true);
+    const defaults = subForums.filter((sf) => sf.defaultSelected === false).map((sf) => sf.key);
+    setHiddenSubKeys(new Set(defaults));
+    ngaStorage.saveBoardHiddenSubForums(boardFilterKey, defaults).catch(() => undefined);
+  }, [boardFilterKey, subForums]);
+
+  // Filter displayed threads according to active sub-forum checkmarks
+  const visibleThreads = useMemo(() => {
+    if (hiddenSubKeys.size === 0 || subForums.length === 0) return threads;
+    const blockedFids = new Set<string>();
+    const blockedStids = new Set<number>();
+    const blockedMirrors = new Set<number>();
+    for (const sf of subForums) {
+      if (!hiddenSubKeys.has(sf.key)) continue;
+      if (sf.fid) blockedFids.add(String(sf.fid));
+      if (sf.stid) blockedStids.add(Number(sf.stid));
+      if (sf.mirrorId) blockedMirrors.add(sf.mirrorId);
+    }
+    return threads.filter((t) => {
+      // Never hide threads belonging strictly to the parent board itself unless matched by sub-forum stid/mirror
+      if (t.stid && blockedStids.has(t.stid)) return false;
+      if (t.tid && blockedMirrors.has(t.tid)) return false;
+      if (t.fid && String(t.fid) !== String(fid) && blockedFids.has(String(t.fid))) {
+        return false;
+      }
+      return true;
+    });
+  }, [threads, hiddenSubKeys, subForums, fid]);
+
+  const visibleSubForums = useMemo(
+    () => subForums.filter((sf) => !hiddenSubKeys.has(sf.key)),
+    [subForums, hiddenSubKeys]
   );
 
   const pinned = isBoardPinned(fid, stid || undefined);
@@ -136,6 +289,22 @@ export default function BoardScreen() {
     });
   };
 
+  const handleSelectFilter = (nextMode: FilterMode) => {
+    if (nextMode === filterMode) return;
+    animateListChange();
+    if (nextMode === 'lastpost') {
+      setRecommendOnly(false);
+      setOrderBy('lastpostdesc');
+    } else if (nextMode === 'postdate') {
+      setRecommendOnly(false);
+      setOrderBy('postdatedesc');
+    } else {
+      setRecommendOnly(true);
+    }
+  };
+
+  const activePillColor = filterMode === 'digest' ? palette.badgeDigest : palette.accent;
+
   return (
     <View style={[styles.container, { backgroundColor: 'transparent' }]}>
       <CatgirlBackdrop />
@@ -155,7 +324,7 @@ export default function BoardScreen() {
               <Text
                 style={[
                   { fontSize: 16.5, fontWeight: '800', color: palette.text, flexShrink: 1 },
-                  getTextOutlineStyle(palette, 'subtle'),
+                  subtleOutline,
                 ]}
                 numberOfLines={1}
               >
@@ -191,11 +360,11 @@ export default function BoardScreen() {
         }}
       />
 
-      {/* Search + Filters */}
+      {/* Search + Spring-Animated Filter Pills + Sub-Forum Filter Button */}
       <View
         style={[
           styles.controlBox,
-          { backgroundColor: palette.surface, borderBottomColor: palette.border },
+          { backgroundColor: palette.surface, borderBottomColor: palette.divider },
         ]}
       >
         <View
@@ -231,88 +400,99 @@ export default function BoardScreen() {
           ) : null}
         </View>
 
-        <View style={styles.filterRow}>
-          <Pressable
-            onPress={() => {
-              setRecommendOnly(false);
-              setOrderBy('lastpostdesc');
-            }}
-            style={[
-              styles.filterChip,
-              {
-                backgroundColor:
-                  orderBy === 'lastpostdesc' && !recommendOnly ? palette.accent : palette.surfaceAlt,
-              },
-            ]}
-          >
-            <Text
+        <View style={styles.filterHeaderRow}>
+          <View style={styles.filterRow}>
+            <Animated.View
+              pointerEvents="none"
               style={[
-                styles.filterText,
+                styles.filterActivePill,
                 {
-                  color:
-                    orderBy === 'lastpostdesc' && !recommendOnly
-                      ? palette.accentText
-                      : palette.textSecondary,
+                  backgroundColor: activePillColor,
+                  left: pillX,
+                  width: pillW,
+                },
+              ]}
+            />
+
+            {(
+              [
+                { key: 'lastpost', label: '最新回复' },
+                { key: 'postdate', label: '最新发布' },
+                { key: 'digest', label: '只看精华' },
+              ] as Array<{ key: FilterMode; label: string }>
+            ).map((opt) => {
+              const active = filterMode === opt.key;
+              return (
+                <Pressable
+                  key={opt.key}
+                  onLayout={(e) => {
+                    const { x, width } = e.nativeEvent.layout;
+                    const prev = chipRectsRef.current[opt.key];
+                    if (!prev || Math.abs(prev.x - x) > 1 || Math.abs(prev.width - width) > 1) {
+                      chipRectsRef.current[opt.key] = { x, width };
+                      setChipTick((n) => n + 1);
+                    }
+                  }}
+                  onPress={() => handleSelectFilter(opt.key)}
+                  style={[
+                    styles.filterChip,
+                    { backgroundColor: active ? 'transparent' : palette.surfaceAlt },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.filterText,
+                      !active && subtleOutline,
+                      { color: active ? '#FFFFFF' : palette.textSecondary },
+                    ]}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {/* Official-APP-Style Sub-Forum Filter Sheet Trigger */}
+          {subForums.length > 0 ? (
+            <Pressable
+              onPress={() => setSubModalVisible(true)}
+              style={({ pressed }) => [
+                styles.subTriggerBtn,
+                {
+                  backgroundColor:
+                    hiddenSubKeys.size > 0 ? palette.goldSoft : palette.glassBg,
+                  borderColor:
+                    hiddenSubKeys.size > 0 ? palette.gold : palette.glassBorder,
+                  opacity: pressed ? 0.78 : 1,
                 },
               ]}
             >
-              最新回复
-            </Text>
-          </Pressable>
-          <Pressable
-            onPress={() => {
-              setRecommendOnly(false);
-              setOrderBy('postdatedesc');
-            }}
-            style={[
-              styles.filterChip,
-              {
-                backgroundColor:
-                  orderBy === 'postdatedesc' && !recommendOnly ? palette.accent : palette.surfaceAlt,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                styles.filterText,
-                {
-                  color:
-                    orderBy === 'postdatedesc' && !recommendOnly
-                      ? palette.accentText
-                      : palette.textSecondary,
-                },
-              ]}
-            >
-              最新发布
-            </Text>
-          </Pressable>
-          <Pressable
-            onPress={() => setRecommendOnly((v) => !v)}
-            style={[
-              styles.filterChip,
-              {
-                backgroundColor: recommendOnly ? palette.badgeDigest : palette.surfaceAlt,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                styles.filterText,
-                { color: recommendOnly ? '#FFFFFF' : palette.textSecondary },
-              ]}
-            >
-              只看精华
-            </Text>
-          </Pressable>
+              <Text
+                style={[
+                  styles.subTriggerText,
+                  subtleOutline,
+                  { color: hiddenSubKeys.size > 0 ? palette.gold : palette.textSecondary },
+                ]}
+              >
+                子版面 {visibleSubForums.length}/{subForums.length}
+              </Text>
+              <Ionicons
+                name="chevron-forward"
+                size={13}
+                color={hiddenSubKeys.size > 0 ? palette.gold : palette.textMuted}
+              />
+            </Pressable>
+          ) : null}
         </View>
 
-        {subForums.length > 0 ? (
+        {visibleSubForums.length > 0 ? (
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.subForumRow}
           >
-            {subForums.map((sf) => (
+            {visibleSubForums.map((sf) => (
               <Pressable
                 key={sf.key}
                 onPress={() =>
@@ -327,7 +507,7 @@ export default function BoardScreen() {
                 }
                 style={[
                   styles.subChip,
-                  { backgroundColor: palette.card, borderColor: palette.border },
+                  { backgroundColor: palette.card, borderColor: palette.glassBorder },
                 ]}
               >
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
@@ -337,7 +517,7 @@ export default function BoardScreen() {
                     size={16}
                     borderRadius={4}
                   />
-                  <Text style={[styles.subText, { color: palette.textSecondary }]}>
+                  <Text style={[styles.subText, subtleOutline, { color: palette.textSecondary }]}>
                     {sf.name}
                   </Text>
                 </View>
@@ -347,80 +527,222 @@ export default function BoardScreen() {
         ) : null}
       </View>
 
-      {loading && threads.length === 0 ? (
-        <View style={styles.center}>
-          <ActivityIndicator size="large" color={palette.accent} />
-          <Text style={[styles.hintText, { color: palette.textMuted }]}>正在加载帖子列表…</Text>
-        </View>
-      ) : (
-        <FlatList
-          ref={listRef}
-          data={threads}
-          keyExtractor={(item, idx) => `${item.tid}_${idx}`}
-          contentContainerStyle={threads.length === 0 ? styles.emptyList : styles.listContent}
-          refreshControl={
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={async () => {
-                setRefreshing(true);
-                await loadThreads(1, false);
-                setRefreshing(false);
-              }}
-              tintColor={palette.accent}
-            />
-          }
-          renderItem={({ item }) => (
-            <ThreadRow
-              item={item}
-              onPress={() => {
-                if (item.isCollection) {
-                  router.push({
-                    pathname: '/board/[fid]',
-                    params: { fid: '0', stid: String(item.tid), name: item.subject },
-                  });
-                } else {
-                  router.push({
-                    pathname: '/thread/[tid]',
-                    params: {
-                      tid: String(item.tid),
-                      subject: item.subject,
-                      forumName: boardName,
-                    },
-                  });
-                }
-              }}
-            />
-          )}
-          onEndReachedThreshold={0.4}
-          onEndReached={() => {
-            if (hasMore && !loadingMore && !loading) {
-              loadThreads(page + 1, true);
-            }
-          }}
-          ListEmptyComponent={
-            <View style={styles.center}>
-              <Ionicons name="newspaper-outline" size={40} color={palette.textMuted} />
-              <Text style={[styles.hintText, { color: palette.textMuted }]}>
-                {errorMsg || '该版面暂无可显示的帖子'}
+      <Animated.View
+        style={[
+          styles.animatedListHost,
+          {
+            opacity: listAnim,
+            transform: [
+              {
+                translateY: listAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [10, 0],
+                }),
+              },
+            ],
+          },
+        ]}
+      >
+        {loading && threads.length === 0 ? (
+          <View style={styles.center}>
+            <View style={[styles.emptyPill, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+              <ActivityIndicator size="large" color={palette.accent} />
+              <Text style={[styles.hintText, subtleOutline, { color: palette.textSecondary }]}>
+                正在加载帖子列表…
               </Text>
-              <Pressable
-                onPress={() => loadThreads(1, false)}
-                style={[styles.retryBtn, { borderColor: palette.accent }]}
-              >
-                <Text style={{ color: palette.accent, fontWeight: '600' }}>重新加载</Text>
-              </Pressable>
             </View>
-          }
-          ListFooterComponent={
-            loadingMore ? (
-              <View style={styles.footerLoader}>
-                <ActivityIndicator size="small" color={palette.accent} />
-                <Text style={[styles.hintText, { color: palette.textMuted }]}>加载下一页…</Text>
+          </View>
+        ) : (
+          <FlatList
+            ref={listRef}
+            data={visibleThreads}
+            keyExtractor={(item, idx) => `${item.tid}_${idx}`}
+            contentContainerStyle={visibleThreads.length === 0 ? styles.emptyList : styles.listContent}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={async () => {
+                  setRefreshing(true);
+                  await loadThreads(1, false);
+                  setRefreshing(false);
+                }}
+                tintColor={palette.accent}
+              />
+            }
+            renderItem={({ item }) => (
+              <ThreadRow
+                item={item}
+                onPress={() => {
+                  if (item.isCollection) {
+                    router.push({
+                      pathname: '/board/[fid]',
+                      params: { fid: '0', stid: String(item.tid), name: item.subject },
+                    });
+                  } else {
+                    router.push({
+                      pathname: '/thread/[tid]',
+                      params: {
+                        tid: String(item.tid),
+                        subject: item.subject,
+                        forumName: boardName,
+                      },
+                    });
+                  }
+                }}
+              />
+            )}
+            onEndReachedThreshold={0.4}
+            onEndReached={() => {
+              if (hasMore && !loadingMore && !loading) {
+                loadThreads(page + 1, true);
+              }
+            }}
+            ListEmptyComponent={
+              <View style={styles.center}>
+                <View style={[styles.emptyPill, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+                  <Ionicons name="newspaper-outline" size={34} color={palette.textSecondary} />
+                  <Text style={[styles.hintText, textOutline, { color: palette.text }]}>
+                    {errorMsg || '当前筛选条件下暂无可显示的帖子'}
+                  </Text>
+                  <Pressable
+                    onPress={() => loadThreads(1, false)}
+                    style={[styles.retryBtn, { borderColor: palette.accent }]}
+                  >
+                    <Text style={{ color: palette.accent, fontWeight: '700' }}>重新加载</Text>
+                  </Pressable>
+                </View>
               </View>
-            ) : undefined
-          }
-        />
-      )}
+            }
+            ListFooterComponent={
+              loadingMore ? (
+                <View style={styles.footerLoader}>
+                  <ActivityIndicator size="small" color={palette.accent} />
+                  <Text style={[styles.hintText, subtleOutline, { color: palette.textSecondary }]}>
+                    加载下一页…
+                  </Text>
+                </View>
+              ) : undefined
+            }
+          />
+        )}
+      </Animated.View>
+
+      {/* Official-APP-Style Sub-Forum Filter Sheet Modal */}
+      <Modal
+        visible={subModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setSubModalVisible(false)}
+      >
+        <Pressable style={styles.sheetBackdrop} onPress={() => setSubModalVisible(false)}>
+          <Pressable onPress={() => undefined} style={styles.sheetHost}>
+            <GlassSurface variant="floating" borderRadius={26} contentStyle={styles.sheetInner}>
+              <View style={styles.sheetHeader}>
+                <View>
+                  <Text style={[styles.sheetTitle, textOutline, { color: palette.text }]}>
+                    子版面筛选 ({visibleSubForums.length}/{subForums.length})
+                  </Text>
+                  <Text style={[styles.sheetSub, subtleOutline, { color: palette.textMuted }]}>
+                    勾选控制是否在本版显示，点名称可直接进入子版
+                  </Text>
+                </View>
+                <Pressable onPress={() => setSubModalVisible(false)} hitSlop={8}>
+                  <Ionicons name="close" size={20} color={palette.textSecondary} />
+                </Pressable>
+              </View>
+
+              <View style={styles.sheetQuickRow}>
+                <Pressable
+                  onPress={selectAllSubForums}
+                  style={[styles.sheetQuickBtn, { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder }]}
+                >
+                  <Text style={[styles.sheetQuickText, subtleOutline, { color: palette.textSecondary }]}>
+                    全部勾选
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={resetDefaultSubForums}
+                  style={[styles.sheetQuickBtn, { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder }]}
+                >
+                  <Text style={[styles.sheetQuickText, subtleOutline, { color: palette.textSecondary }]}>
+                    恢复默认
+                  </Text>
+                </Pressable>
+              </View>
+
+              <ScrollView style={styles.sheetScroll} showsVerticalScrollIndicator={false}>
+                {subForums.map((sf, idx) => {
+                  const checked = !hiddenSubKeys.has(sf.key);
+                  return (
+                    <View
+                      key={sf.key}
+                      style={[
+                        styles.sheetRow,
+                        idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: palette.divider },
+                      ]}
+                    >
+                      <Pressable
+                        onPress={() => {
+                          setSubModalVisible(false);
+                          router.push({
+                            pathname: '/board/[fid]',
+                            params: {
+                              fid: sf.fid || '0',
+                              stid: sf.stid || '',
+                              name: sf.name,
+                            },
+                          });
+                        }}
+                        style={styles.sheetRowLeft}
+                      >
+                        <BoardIcon
+                          fid={sf.fid || fid}
+                          stid={sf.stid}
+                          size={38}
+                          borderRadius={11}
+                          variant="tile"
+                          tilePadding={3}
+                        />
+                        <View style={styles.sheetRowText}>
+                          <Text style={[styles.sheetRowName, textOutline, { color: palette.text }]} numberOfLines={1}>
+                            {sf.name}
+                          </Text>
+                          {sf.info ? (
+                            <Text style={[styles.sheetRowInfo, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
+                              {sf.info}
+                            </Text>
+                          ) : null}
+                        </View>
+                      </Pressable>
+
+                      <Pressable
+                        onPress={() => toggleSubForum(sf)}
+                        hitSlop={10}
+                        style={[
+                          styles.checkCircle,
+                          {
+                            backgroundColor: checked
+                              ? '#F59E0B'
+                              : palette.isDark
+                                ? 'rgba(255,255,255,0.14)'
+                                : 'rgba(180,170,155,0.35)',
+                          },
+                        ]}
+                      >
+                        <Ionicons
+                          name="checkmark"
+                          size={15}
+                          color={checked ? '#FFFFFF' : 'rgba(255,255,255,0.75)'}
+                        />
+                      </Pressable>
+                    </View>
+                  );
+                })}
+              </ScrollView>
+            </GlassSurface>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </View>
   );
 }
@@ -453,18 +775,48 @@ const styles = StyleSheet.create({
     fontSize: 13,
     paddingVertical: 0,
   },
-  filterRow: {
+  filterHeaderRow: {
     flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     gap: 8,
   },
+  filterRow: {
+    flexDirection: 'row',
+    gap: 6,
+    position: 'relative',
+    alignItems: 'center',
+  },
+  filterActivePill: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    borderRadius: 14,
+    zIndex: 1,
+  },
   filterChip: {
-    paddingHorizontal: 12,
+    paddingHorizontal: 11,
     paddingVertical: 6,
     borderRadius: 14,
+    zIndex: 2,
   },
   filterText: {
     fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '700',
+  },
+  subTriggerBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  subTriggerText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   subForumRow: {
     gap: 6,
@@ -473,12 +825,15 @@ const styles = StyleSheet.create({
   subChip: {
     paddingHorizontal: 10,
     paddingVertical: 5,
-    borderRadius: 8,
+    borderRadius: 10,
     borderWidth: 1,
   },
   subText: {
     fontSize: 12,
-    fontWeight: '500',
+    fontWeight: '600',
+  },
+  animatedListHost: {
+    flex: 1,
   },
   listContent: {
     paddingVertical: 8,
@@ -492,24 +847,112 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     padding: 32,
-    gap: 10,
+    gap: 12,
+  },
+  emptyPill: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 24,
+    paddingVertical: 18,
+    borderRadius: 20,
+    borderWidth: 1,
+    gap: 8,
   },
   hintText: {
-    fontSize: 13,
+    fontSize: 14,
     textAlign: 'center',
+    fontWeight: '600',
   },
   retryBtn: {
     borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    marginTop: 4,
+    borderRadius: 10,
+    paddingHorizontal: 18,
+    paddingVertical: 7,
   },
   footerLoader: {
+    paddingVertical: 16,
+    flexDirection: 'row',
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 8,
+  },
+  sheetBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(8, 7, 12, 0.45)',
+    justifyContent: 'flex-end',
+    paddingHorizontal: 10,
+    paddingBottom: 14,
+  },
+  sheetHost: {
+    width: '100%',
+    maxHeight: '72%',
+  },
+  sheetInner: {
+    paddingHorizontal: 16,
+    paddingTop: 16,
+    paddingBottom: 12,
+    gap: 10,
+  },
+  sheetHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  sheetTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  sheetSub: {
+    fontSize: 11.5,
+    marginTop: 2,
+  },
+  sheetQuickRow: {
+    flexDirection: 'row',
     gap: 8,
-    paddingVertical: 16,
+  },
+  sheetQuickBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  sheetQuickText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  sheetScroll: {
+    maxHeight: 380,
+  },
+  sheetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 11,
+    gap: 10,
+  },
+  sheetRowLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+  },
+  sheetRowText: {
+    flex: 1,
+    gap: 2,
+  },
+  sheetRowName: {
+    fontSize: 14.5,
+    fontWeight: '700',
+  },
+  sheetRowInfo: {
+    fontSize: 11.5,
+  },
+  checkCircle: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

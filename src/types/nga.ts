@@ -29,6 +29,7 @@ export interface NgaSubForum {
   name: string;
   info?: string;
   mirrorId?: number;
+  defaultSelected?: boolean;
 }
 
 export interface NgaThreadItem {
@@ -154,6 +155,40 @@ export interface NgaNotificationsResult {
   replies: NgaReplyNotification[];
   pms: NgaReplyNotification[];
   approbations: NgaReplyNotification[];
+}
+
+export interface NgaPmThread {
+  mid: number;
+  subject: string;
+  fromUid: number;
+  fromUsername: string;
+  lastFromUid: number;
+  lastFromUsername: string;
+  participants: string[];
+  postsCount: number;
+  time: number;
+  lastModify: number;
+  isUnread: boolean;
+}
+
+export interface NgaPmMessage {
+  id: number;
+  mid: number;
+  fromUid: number;
+  fromUsername: string;
+  avatar?: string;
+  subject: string;
+  content: string;
+  time: number;
+}
+
+export interface NgaPmDetailResult {
+  mid: number;
+  subject: string;
+  participants: Array<{ uid: number; username: string; avatar?: string }>;
+  messages: NgaPmMessage[];
+  currentPage: number;
+  hasNextPage: boolean;
 }
 
 export interface NgaHistoryItem {

@@ -25,6 +25,7 @@ const KEYS = {
   LAST_AUTO_CHECKIN: 'nga_app_last_auto_checkin_v1',
   BACKGROUND_PREF: 'nga_app_background_pref_v1',
   CARD_OPACITY: 'nga_app_card_opacity_v1',
+  SUBFORUM_FILTERS: 'nga_app_subforum_filters_v1',
 } as const;
 
 export function getBjtDayKey(nowMs = Date.now()): string {
@@ -229,6 +230,23 @@ export function createNgaStorage(adapter: KeyValueStorage) {
 
     async saveCardOpacity(opacity: number): Promise<void> {
       await adapter.setItem(KEYS.CARD_OPACITY, String(clampCardOpacity(opacity)));
+    },
+
+    async loadSubForumHiddenMap(): Promise<Record<string, string[]>> {
+      const raw = await adapter.getItem(KEYS.SUBFORUM_FILTERS);
+      if (!raw) return {};
+      try {
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? (parsed as Record<string, string[]>) : {};
+      } catch {
+        return {};
+      }
+    },
+
+    async saveBoardHiddenSubForums(boardKey: string, hiddenKeys: string[]): Promise<void> {
+      const all = await this.loadSubForumHiddenMap();
+      all[boardKey] = hiddenKeys;
+      await adapter.setItem(KEYS.SUBFORUM_FILTERS, JSON.stringify(all));
     },
   };
 }

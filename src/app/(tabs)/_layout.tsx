@@ -1,12 +1,12 @@
 import { Ionicons } from '@expo/vector-icons';
+import { BlurTargetView, BlurView } from 'expo-blur';
 import { Tabs } from 'expo-router';
 import React, { useEffect, useRef, useState } from 'react';
 import { Animated, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
-import { GlassSurface } from '@/components/GlassSurface';
-import { getTextOutlineStyle } from '@/constants/ngaTheme';
+import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 
 type CustomTabBarProps = Parameters<NonNullable<React.ComponentProps<typeof Tabs>['tabBar']>>[0];
@@ -29,10 +29,11 @@ function LiquidGlassTabBar({
   descriptors,
   navigateToTab,
   insets: tabInsets,
-}: CustomTabBarProps) {
-  const { palette } = useApp();
+  blurTargetRef,
+}: CustomTabBarProps & { blurTargetRef: React.RefObject<React.ComponentRef<typeof View> | null> }) {
+  const { palette, isDark, unreadNotiCount } = useApp();
   const safeInsets = useSafeAreaInsets();
-  const bottomOffset = Math.max(8, Math.max(tabInsets.bottom, safeInsets.bottom) + 4);
+  const bottomOffset = Math.max(10, Math.max(tabInsets.bottom, safeInsets.bottom) + 6);
   const [rowWidth, setRowWidth] = useState(0);
 
   const count = Math.max(1, state.routes.length);
@@ -56,7 +57,7 @@ function LiquidGlassTabBar({
       Animated.spring(pillX, {
         toValue: targetX,
         stiffness: 280,
-        damping: 25,
+        damping: 24,
         mass: 0.72,
         useNativeDriver: true,
       }).start();
@@ -72,14 +73,50 @@ function LiquidGlassTabBar({
     });
   }, [state.index, itemWidth, pillX]);
 
+  const badgeLabel = unreadNotiCount > 99 ? '99+' : String(unreadNotiCount);
+
   return (
-    <View style={[styles.dockBarSlot, { paddingBottom: bottomOffset }]}>
-      <GlassSurface
-        variant="dock"
-        borderRadius={28}
-        style={styles.dockSurface}
-        contentStyle={styles.dockRowHost}
+    <View pointerEvents="box-none" style={[styles.dockFloatingWrap, { bottom: bottomOffset }]}>
+      <View
+        style={[
+          styles.dockGlassShell,
+          getCardShadow(palette, 'glass'),
+          {
+            borderColor: palette.isDark ? palette.glassBorder : palette.glassRim,
+          },
+        ]}
       >
+        {/* Real Hardware Gaussian Blur behind floating dock */}
+        <BlurView
+          blurTarget={blurTargetRef}
+          blurMethod="dimezisBlurView"
+          intensity={isDark ? 50 : 62}
+          blurReductionFactor={4}
+          tint={isDark ? 'dark' : 'light'}
+          style={[styles.blurFill, { borderRadius: 30 }]}
+        />
+
+        {/* Subtle frosted tint + Liquid Glass top specular sheen */}
+        <View
+          pointerEvents="none"
+          style={[
+            styles.blurTint,
+            {
+              backgroundColor: isDark
+                ? 'rgba(24, 21, 30, 0.42)'
+                : 'rgba(244, 240, 234, 0.46)',
+            },
+          ]}
+        />
+        <View
+          pointerEvents="none"
+          style={[styles.dockSheen, { backgroundColor: palette.glassSheen }]}
+        />
+        <View
+          pointerEvents="none"
+          style={[styles.dockTopSpecular, { backgroundColor: palette.glassTopHighlight }]}
+        />
+
         <View
           style={styles.dockRow}
           onLayout={(e) => {
@@ -99,8 +136,8 @@ function LiquidGlassTabBar({
                   width: itemWidth,
                   backgroundColor: palette.dockActivePill,
                   borderColor: palette.isDark
-                    ? 'rgba(255, 255, 255, 0.18)'
-                    : 'rgba(255, 255, 255, 0.78)',
+                    ? 'rgba(255, 255, 255, 0.20)'
+                    : 'rgba(255, 255, 255, 0.80)',
                   transform: [{ translateX: pillX }],
                 },
               ]}
@@ -116,6 +153,7 @@ function LiquidGlassTabBar({
               label: options.title || route.name,
             };
             const scaleAnim = scaleAnimsRef.current[index] || scaleAnimsRef.current[0];
+            const showUnreadBadge = route.name === 'messages' && unreadNotiCount > 0;
 
             const onPress = () => {
               if (!focused) {
@@ -137,11 +175,20 @@ function LiquidGlassTabBar({
                 <Animated.View
                   style={[styles.dockItemInner, { transform: [{ scale: scaleAnim }] }]}
                 >
-                  <Ionicons
-                    name={focused ? meta.active : meta.inactive}
-                    size={21}
-                    color={focused ? palette.accent : palette.textSecondary}
-                  />
+                  <View style={styles.iconWrap}>
+                    <Ionicons
+                      name={focused ? meta.active : meta.inactive}
+                      size={21}
+                      color={focused ? palette.accent : palette.textSecondary}
+                    />
+                    {showUnreadBadge ? (
+                      <View style={styles.unreadBadge}>
+                        <Text style={styles.unreadBadgeText} numberOfLines={1}>
+                          {badgeLabel}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
                   <Text
                     style={[
                       styles.dockLabel,
@@ -160,87 +207,137 @@ function LiquidGlassTabBar({
             );
           })}
         </View>
-      </GlassSurface>
+      </View>
     </View>
   );
 }
 
+function TabBarBridge({
+  barProps,
+  onSync,
+}: {
+  barProps: CustomTabBarProps;
+  onSync: (p: CustomTabBarProps) => void;
+}) {
+  useEffect(() => {
+    onSync(barProps);
+  }, [barProps, onSync]);
+  return null;
+}
+
 export default function TabsLayout() {
   const { palette } = useApp();
+  const blurTargetRef = useRef<React.ComponentRef<typeof View> | null>(null);
+  const [barProps, setBarProps] = useState<CustomTabBarProps | null>(null);
 
   return (
     <View style={{ flex: 1 }}>
-      <CatgirlBackdrop />
-      <Tabs
-        tabBar={(props) => <LiquidGlassTabBar {...props} />}
-        screenOptions={{
-          animation: 'shift',
-          sceneStyle: { backgroundColor: 'transparent' },
-          headerStyle: {
-            backgroundColor: palette.surface,
-          },
-          headerTintColor: palette.text,
-          headerTitleStyle: {
-            fontWeight: '800',
-            fontSize: 18,
-            letterSpacing: 0.1,
-            ...getTextOutlineStyle(palette, 'subtle'),
-          },
-          headerShadowVisible: false,
-        }}
-      >
-        <Tabs.Screen
-          name="index"
-          options={{
-            title: '论坛',
-            headerShown: false,
+      {/* BlurTargetView strictly wraps only the background + tab scenes (never BlurView itself) */}
+      <BlurTargetView ref={blurTargetRef} style={{ flex: 1 }}>
+        <CatgirlBackdrop />
+        <Tabs
+          tabBar={(props) => <TabBarBridge barProps={props} onSync={setBarProps} />}
+          screenOptions={{
+            animation: 'shift',
+            sceneStyle: { backgroundColor: 'transparent' },
+            headerStyle: {
+              backgroundColor: palette.surface,
+            },
+            headerTintColor: palette.text,
+            headerTitleStyle: {
+              fontWeight: '800',
+              fontSize: 18,
+              letterSpacing: 0.1,
+              ...getTextOutlineStyle(palette, 'subtle'),
+            },
+            headerShadowVisible: false,
           }}
-        />
-        <Tabs.Screen
-          name="favorites"
-          options={{
-            title: '收藏',
-            headerTitle: '我的收藏夹',
-          }}
-        />
-        <Tabs.Screen
-          name="history"
-          options={{
-            title: '历史',
-            headerTitle: '历史浏览',
-          }}
-        />
-        <Tabs.Screen
-          name="messages"
-          options={{
-            title: '消息',
-            headerTitle: '回复与互动',
-          }}
-        />
-        <Tabs.Screen
-          name="profile"
-          options={{
-            title: '我的',
-            headerTitle: '账号与设置',
-          }}
-        />
-      </Tabs>
+        >
+          <Tabs.Screen
+            name="index"
+            options={{
+              title: '论坛',
+              headerShown: false,
+            }}
+          />
+          <Tabs.Screen
+            name="favorites"
+            options={{
+              title: '收藏',
+              headerTitle: '我的收藏夹',
+            }}
+          />
+          <Tabs.Screen
+            name="history"
+            options={{
+              title: '历史',
+              headerTitle: '历史浏览',
+            }}
+          />
+          <Tabs.Screen
+            name="messages"
+            options={{
+              title: '消息',
+              headerTitle: '回复与私信',
+            }}
+          />
+          <Tabs.Screen
+            name="profile"
+            options={{
+              title: '我的',
+              headerTitle: '账号与设置',
+            }}
+          />
+        </Tabs>
+      </BlurTargetView>
+
+      {/* Sibling Floating Gaussian-Blur Liquid Glass Dock */}
+      {barProps ? <LiquidGlassTabBar {...barProps} blurTargetRef={blurTargetRef} /> : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  // Dedicated non-overlapping bottom dock container below tab scenes
-  dockBarSlot: {
-    paddingHorizontal: 12,
-    paddingTop: 6,
-    backgroundColor: 'transparent',
+  dockFloatingWrap: {
+    position: 'absolute',
+    left: 14,
+    right: 14,
+    zIndex: 30,
   },
-  dockSurface: {
+  dockGlassShell: {
     width: '100%',
+    borderRadius: 30,
+    borderWidth: 1,
+    overflow: 'hidden',
+    position: 'relative',
   },
-  dockRowHost: {
-    width: '100%',
+  blurFill: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+  },
+  blurTint: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+  },
+  dockSheen: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: '44%',
+  },
+  dockTopSpecular: {
+    position: 'absolute',
+    top: 0,
+    left: 20,
+    right: 20,
+    height: 1,
   },
   dockRow: {
     flexDirection: 'row',
@@ -255,7 +352,7 @@ const styles = StyleSheet.create({
     top: 5,
     bottom: 5,
     left: DOCK_ROW_PAD,
-    borderRadius: 23,
+    borderRadius: 24,
     borderWidth: StyleSheet.hairlineWidth,
   },
   dockItem: {
@@ -269,6 +366,34 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 2,
+  },
+  iconWrap: {
+    position: 'relative',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 30,
+    height: 24,
+  },
+  unreadBadge: {
+    position: 'absolute',
+    top: -5,
+    right: -10,
+    minWidth: 17,
+    height: 17,
+    paddingHorizontal: 4,
+    borderRadius: 8.5,
+    backgroundColor: '#F03E2F',
+    borderWidth: 1.4,
+    borderColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  unreadBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 9.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+    lineHeight: 11,
   },
   dockLabel: {
     fontSize: 10.5,

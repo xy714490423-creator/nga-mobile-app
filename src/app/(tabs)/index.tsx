@@ -1,10 +1,11 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
 import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Animated,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -65,6 +66,55 @@ export default function ForumHomeScreen() {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [checkingIn, setCheckingIn] = useState(false);
   const checkedInToday = Boolean(checkInStat?.checkedInToday);
+
+  // Spring-animated left category rail indicator + right pane switch transition
+  const railRectsRef = useRef<Record<string, { y: number; height: number }>>({});
+  const [railLayoutTick, setRailLayoutTick] = useState(0);
+  const railBarY = useRef(new Animated.Value(0)).current;
+  const railBarH = useRef(new Animated.Value(0)).current;
+  const railReadyRef = useRef(false);
+  const paneAnim = useRef(new Animated.Value(1)).current;
+
+  useEffect(() => {
+    const rect = railRectsRef.current[selectedRailId];
+    if (!rect || rect.height <= 0) return;
+    if (!railReadyRef.current) {
+      railReadyRef.current = true;
+      railBarY.setValue(rect.y);
+      railBarH.setValue(rect.height);
+    } else {
+      Animated.parallel([
+        Animated.spring(railBarY, {
+          toValue: rect.y,
+          stiffness: 300,
+          damping: 26,
+          mass: 0.72,
+          useNativeDriver: false,
+        }),
+        Animated.spring(railBarH, {
+          toValue: rect.height,
+          stiffness: 300,
+          damping: 26,
+          mass: 0.72,
+          useNativeDriver: false,
+        }),
+      ]).start();
+    }
+  }, [selectedRailId, railLayoutTick, railBarY, railBarH]);
+
+  const switchRailCategory = useCallback(
+    (nextId: string) => {
+      if (nextId === selectedRailId) return;
+      setSelectedRailId(nextId);
+      paneAnim.setValue(0);
+      Animated.timing(paneAnim, {
+        toValue: 1,
+        duration: 210,
+        useNativeDriver: true,
+      }).start();
+    },
+    [selectedRailId, paneAnim]
+  );
 
   const loadRemoteData = useCallback(async () => {
     try {
@@ -492,21 +542,35 @@ export default function ForumHomeScreen() {
               contentContainerStyle={styles.leftRailContent}
               showsVerticalScrollIndicator={false}
             >
-            <Pressable
-              onPress={() => {
-                setSelectedRailId(FAVORITES_TAB_ID);
-              }}
+            {/* Spring-animated sliding active highlight & crimson bar */}
+            <Animated.View
+              pointerEvents="none"
               style={[
-                styles.railItem,
-                styles.railFavItem,
-                selectedRailId === FAVORITES_TAB_ID && {
-                  backgroundColor: palette.railActiveBg,
+                styles.railSlidingHighlight,
+                {
+                  top: railBarY,
+                  height: railBarH,
+                  backgroundColor: palette.card,
                 },
               ]}
             >
-              {selectedRailId === FAVORITES_TAB_ID ? (
-                <View style={[styles.railIndicator, { backgroundColor: palette.accent }]} />
-              ) : null}
+              <View style={[styles.railIndicator, { backgroundColor: palette.accent }]} />
+            </Animated.View>
+
+            <Pressable
+              onLayout={(e) => {
+                const { y, height } = e.nativeEvent.layout;
+                const prev = railRectsRef.current[FAVORITES_TAB_ID];
+                if (!prev || Math.abs(prev.y - y) > 1 || Math.abs(prev.height - height) > 1) {
+                  railRectsRef.current[FAVORITES_TAB_ID] = { y, height };
+                  setRailLayoutTick((n) => n + 1);
+                }
+              }}
+              onPress={() => {
+                switchRailCategory(FAVORITES_TAB_ID);
+              }}
+              style={[styles.railItem, styles.railFavItem]}
+            >
               <View
                 style={[
                   styles.railBadgeCircle,
@@ -531,12 +595,13 @@ export default function ForumHomeScreen() {
               <Text
                 style={[
                   styles.railText,
+                  getTextOutlineStyle(palette, 'subtle'),
                   {
                     color:
                       selectedRailId === FAVORITES_TAB_ID
-                        ? palette.text
+                        ? palette.accent
                         : palette.textSecondary,
-                    fontWeight: selectedRailId === FAVORITES_TAB_ID ? '800' : '500',
+                    fontWeight: selectedRailId === FAVORITES_TAB_ID ? '800' : '600',
                   },
                 ]}
               >
@@ -549,28 +614,31 @@ export default function ForumHomeScreen() {
               return (
                 <Pressable
                   key={cat.id}
+                  onLayout={(e) => {
+                    const { y, height } = e.nativeEvent.layout;
+                    const prev = railRectsRef.current[cat.id];
+                    if (!prev || Math.abs(prev.y - y) > 1 || Math.abs(prev.height - height) > 1) {
+                      railRectsRef.current[cat.id] = { y, height };
+                      setRailLayoutTick((n) => n + 1);
+                    }
+                  }}
                   onPress={() => {
-                    setSelectedRailId(cat.id);
+                    switchRailCategory(cat.id);
                     if (editingFavorites) {
                       setEditingFavorites(false);
                       setSelectedEditKey(null);
                     }
                   }}
-                  style={[
-                    styles.railItem,
-                    active && { backgroundColor: palette.railActiveBg },
-                  ]}
+                  style={styles.railItem}
                 >
-                  {active ? (
-                    <View style={[styles.railIndicator, { backgroundColor: palette.accent }]} />
-                  ) : null}
                   <Text
                     numberOfLines={2}
                     style={[
                       styles.railText,
+                      getTextOutlineStyle(palette, 'subtle'),
                       {
-                        color: active ? palette.text : palette.textSecondary,
-                        fontWeight: active ? '800' : '500',
+                        color: active ? palette.accent : palette.textSecondary,
+                        fontWeight: active ? '800' : '600',
                       },
                     ]}
                   >
@@ -582,7 +650,23 @@ export default function ForumHomeScreen() {
             </ScrollView>
           </View>
 
-          {/* Right Scrollable Content Pane */}
+          {/* Right Scrollable Content Pane with smooth transition */}
+          <Animated.View
+            style={[
+              styles.rightPane,
+              {
+                opacity: paneAnim,
+                transform: [
+                  {
+                    translateY: paneAnim.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [12, 0],
+                    }),
+                  },
+                ],
+              },
+            ]}
+          >
           <ScrollView
             style={[styles.rightPane, { backgroundColor: palette.railActiveBg }]}
             contentContainerStyle={styles.rightPaneContent}
@@ -956,6 +1040,7 @@ export default function ForumHomeScreen() {
               </View>
             ) : null}
           </ScrollView>
+          </Animated.View>
         </View>
       )}
 
@@ -1245,7 +1330,15 @@ const styles = StyleSheet.create({
     borderRightWidth: StyleSheet.hairlineWidth,
   },
   leftRailContent: {
-    paddingBottom: 20,
+    paddingBottom: 94,
+    position: 'relative',
+  },
+  railSlidingHighlight: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    justifyContent: 'center',
+    zIndex: 0,
   },
   railItem: {
     minHeight: 54,
@@ -1289,7 +1382,7 @@ const styles = StyleSheet.create({
   rightPaneContent: {
     paddingHorizontal: 10,
     paddingTop: 14,
-    paddingBottom: 20,
+    paddingBottom: 94,
     gap: 14,
   },
   paneSection: {
@@ -1581,7 +1674,7 @@ const styles = StyleSheet.create({
   },
   searchScrollContent: {
     padding: 12,
-    paddingBottom: 20,
+    paddingBottom: 94,
     gap: 12,
   },
   directRowWrap: {

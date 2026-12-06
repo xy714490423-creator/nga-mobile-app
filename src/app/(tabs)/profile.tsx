@@ -8,14 +8,21 @@ import React, { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  LayoutAnimation,
   PanResponder,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Switch,
   Text,
+  UIManager,
   View,
 } from 'react-native';
+
+if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
+  UIManager.setLayoutAnimationEnabledExperimental(true);
+}
 
 import {
   clampCardOpacity,
@@ -55,6 +62,19 @@ export default function ProfileScreen() {
   } = useApp();
 
   const [pickingWallpaper, setPickingWallpaper] = useState(false);
+  const [themeExpanded, setThemeExpanded] = useState(false);
+
+  const toggleThemeSection = () => {
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    setThemeExpanded((prev) => !prev);
+  };
+
+  const currentWallpaperLabel =
+    backgroundPref.kind === 'custom'
+      ? '自定义壁纸'
+      : CATGIRL_WALLPAPER_PRESETS.find((w) => w.id === backgroundPref.id)?.label ||
+        SOLID_WALLPAPER_PRESETS.find((s) => s.id === backgroundPref.id)?.label ||
+        '潮牌街头';
 
   const handlePickCustomWallpaper = async () => {
     try {
@@ -363,7 +383,7 @@ export default function ProfileScreen() {
         </View>
       ) : null}
 
-      {/* Theme, Wallpapers & Glass Opacity Studio */}
+      {/* Theme, Wallpapers & Glass Opacity Studio (Collapsed by default to prevent accidental touches) */}
       <View
         style={[
           styles.card,
@@ -371,10 +391,38 @@ export default function ProfileScreen() {
           { backgroundColor: palette.card, borderColor: palette.glassBorder },
         ]}
       >
-        <Text style={[styles.sectionTitle, textOutline, { color: palette.text }]}>
-          主题模式与背景壁纸
-        </Text>
+        <Pressable
+          onPress={toggleThemeSection}
+          style={styles.collapsibleHeader}
+          hitSlop={6}
+        >
+          <View style={styles.collapsibleTitleGroup}>
+            <View style={[styles.themeIconBadge, { backgroundColor: palette.accentSoft }]}>
+              <Ionicons name="color-palette-outline" size={16} color={palette.accent} />
+            </View>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={[styles.sectionTitle, textOutline, { color: palette.text }]}>
+                主题模式与背景壁纸
+              </Text>
+              <Text style={[styles.collapsibleSummary, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
+                当前：{currentWallpaperLabel} · 不透明度 {Math.round(cardOpacity * 100)}%
+              </Text>
+            </View>
+          </View>
+          <View style={[styles.expandBadge, { backgroundColor: palette.surfaceAlt, borderColor: palette.glassBorder }]}>
+            <Text style={[styles.expandBadgeText, subtleOutline, { color: palette.textSecondary }]}>
+              {themeExpanded ? '收起' : '展开'}
+            </Text>
+            <Ionicons
+              name={themeExpanded ? 'chevron-up' : 'chevron-down'}
+              size={14}
+              color={palette.textSecondary}
+            />
+          </View>
+        </Pressable>
 
+        {themeExpanded ? (
+          <>
         {/* Light / Dark / Auto */}
         <View style={styles.themeRow}>
           {(
@@ -610,6 +658,8 @@ export default function ProfileScreen() {
             </Text>
           </View>
         </View>
+          </>
+        ) : null}
       </View>
 
       {/* Shortcuts */}
@@ -643,7 +693,7 @@ export default function ProfileScreen() {
         <MenuRow
           icon="globe-outline"
           title="打开 NGA 网页原站"
-          subtitle="https://bbs.nga.cn · 客户端 v1.1.0"
+          subtitle="https://bbs.nga.cn · 客户端 v1.1.1"
           onPress={() => WebBrowser.openBrowserAsync('https://bbs.nga.cn').catch(() => undefined)}
         />
       </View>
@@ -659,14 +709,25 @@ function GlassOpacitySlider({
   onChange: (next: number) => void;
 }) {
   const { palette } = useApp();
-  const trackWidthRef = useRef(0);
+  const trackRef = useRef<React.ComponentRef<typeof View> | null>(null);
+  const trackMetricsRef = useRef<{ pageX: number; width: number }>({ pageX: 0, width: 0 });
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
-  const updateFromX = useCallback((locationX: number) => {
-    const w = trackWidthRef.current;
-    if (w <= 0) return;
-    const ratio = Math.max(0, Math.min(1, locationX / w));
+  const measureTrack = useCallback((cb?: () => void) => {
+    trackRef.current?.measureInWindow((x: number, _y: number, width: number) => {
+      if (width > 0) {
+        trackMetricsRef.current = { pageX: x, width };
+      }
+      cb?.();
+    });
+  }, []);
+
+  const updateFromPageX = useCallback((pageX: number) => {
+    const { pageX: trackLeft, width } = trackMetricsRef.current;
+    if (width <= 0) return;
+    const clampedX = Math.max(trackLeft, Math.min(trackLeft + width, pageX));
+    const ratio = (clampedX - trackLeft) / width;
     const raw = MIN_CARD_OPACITY + ratio * (MAX_CARD_OPACITY - MIN_CARD_OPACITY);
     onChangeRef.current(clampCardOpacity(raw));
   }, []);
@@ -675,8 +736,14 @@ function GlassOpacitySlider({
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
-      onPanResponderGrant: (e) => updateFromX(e.nativeEvent.locationX),
-      onPanResponderMove: (e) => updateFromX(e.nativeEvent.locationX),
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: (e) => {
+        const px = e.nativeEvent.pageX;
+        measureTrack(() => updateFromPageX(px));
+      },
+      onPanResponderMove: (e) => {
+        updateFromPageX(e.nativeEvent.pageX);
+      },
     })
   ).current;
 
@@ -699,14 +766,15 @@ function GlassOpacitySlider({
       </Pressable>
 
       <View
+        ref={trackRef}
+        collapsable={false}
         style={styles.sliderTouchArea}
-        onLayout={(e) => {
-          trackWidthRef.current = e.nativeEvent.layout.width;
-        }}
+        onLayout={() => measureTrack()}
         {...panResponder.panHandlers}
       >
-        <View style={[styles.sliderTrack, { backgroundColor: palette.surfaceAlt }]}>
+        <View pointerEvents="none" style={[styles.sliderTrack, { backgroundColor: palette.surfaceAlt }]}>
           <View
+            pointerEvents="none"
             style={[
               styles.sliderFill,
               {
@@ -782,7 +850,7 @@ const styles = StyleSheet.create({
   container: { flex: 1 },
   content: {
     padding: 12,
-    paddingBottom: 20,
+    paddingBottom: 96,
     gap: 12,
   },
   card: {
@@ -953,6 +1021,42 @@ const styles = StyleSheet.create({
   subBlock: {
     gap: 8,
     marginTop: 2,
+  },
+  collapsibleHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  collapsibleTitleGroup: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  themeIconBadge: {
+    width: 34,
+    height: 34,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  collapsibleSummary: {
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  expandBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  expandBadgeText: {
+    fontSize: 11.5,
+    fontWeight: '700',
   },
   subHeaderRow: {
     flexDirection: 'row',

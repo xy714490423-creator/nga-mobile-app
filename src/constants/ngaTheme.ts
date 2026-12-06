@@ -18,8 +18,8 @@ export const DEFAULT_BACKGROUND_PREF: BackgroundPreference = {
 };
 
 export const DEFAULT_CARD_OPACITY = 0.72;
-export const MIN_CARD_OPACITY = 0.4;
-export const MAX_CARD_OPACITY = 0.95;
+export const MIN_CARD_OPACITY = 0.25;
+export const MAX_CARD_OPACITY = 1.0;
 
 export function clampCardOpacity(raw: number): number {
   if (!Number.isFinite(raw)) return DEFAULT_CARD_OPACITY;

@@ -1,33 +1,53 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Animated,
   FlatList,
+  Modal,
   Pressable,
   RefreshControl,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 
 import { AuthRequiredCard } from '@/components/AuthRequiredCard';
+import { GlassSurface } from '@/components/GlassSurface';
 import { ThreadRow } from '@/components/ThreadRow';
-import { getCardShadow } from '@/constants/ngaTheme';
+import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 import { NgaApiError, ngaApi } from '@/services/ngaApi';
 import { formatNgaTime } from '@/services/ngaJson';
-import type { NgaReplyNotification, NgaThreadItem } from '@/types/nga';
+import type { NgaPmThread, NgaReplyNotification, NgaThreadItem } from '@/types/nga';
 
-type MsgTab = 'repliesToMe' | 'myReplies' | 'myThreads';
+type MsgTab = 'repliesToMe' | 'pms' | 'myReplies' | 'myThreads';
+
+const SEG_TABS: Array<{ key: MsgTab; label: string }> = [
+  { key: 'repliesToMe', label: '回复我' },
+  { key: 'pms', label: '私信' },
+  { key: 'myReplies', label: '我回复的' },
+  { key: 'myThreads', label: '我发布的' },
+];
 
 export default function MessagesScreen() {
   const router = useRouter();
-  const { session, palette, notiReadTs, markNotificationsRead } = useApp();
+  const {
+    session,
+    palette,
+    notiReadTs,
+    markNotificationsRead,
+    syncUnreadCountFromItems,
+  } = useApp();
+  const textOutline = getTextOutlineStyle(palette, 'normal');
+  const subtleOutline = getTextOutlineStyle(palette, 'subtle');
 
   const [activeTab, setActiveTab] = useState<MsgTab>('repliesToMe');
   const [notifications, setNotifications] = useState<NgaReplyNotification[]>([]);
+  const [pmThreads, setPmThreads] = useState<NgaPmThread[]>([]);
   const [myThreads, setMyThreads] = useState<NgaThreadItem[]>([]);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
@@ -35,6 +55,49 @@ export default function MessagesScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [authExpired, setAuthExpired] = useState(false);
+
+  // New PM modal state
+  const [newPmVisible, setNewPmVisible] = useState(false);
+  const [pmTo, setPmTo] = useState('');
+  const [pmSubject, setPmSubject] = useState('');
+  const [pmContent, setPmContent] = useState('');
+  const [sendingPm, setSendingPm] = useState(false);
+
+  // Spring animated segmented indicator + content transition
+  const [trackWidth, setTrackWidth] = useState(0);
+  const segX = useRef(new Animated.Value(0)).current;
+  const segReadyRef = useRef(false);
+  const contentAnim = useRef(new Animated.Value(1)).current;
+  const prevTabIdxRef = useRef(0);
+
+  const activeIdx = SEG_TABS.findIndex((t) => t.key === activeTab);
+  const segWidth = trackWidth > 6 ? (trackWidth - 6) / SEG_TABS.length : 0;
+
+  useEffect(() => {
+    if (segWidth <= 0) return;
+    const targetX = activeIdx * segWidth;
+    if (!segReadyRef.current) {
+      segReadyRef.current = true;
+      segX.setValue(targetX);
+    } else {
+      Animated.spring(segX, {
+        toValue: targetX,
+        stiffness: 300,
+        damping: 26,
+        mass: 0.7,
+        useNativeDriver: true,
+      }).start();
+    }
+  }, [activeIdx, segWidth, segX]);
+
+  const animateContentSwitch = useCallback(() => {
+    contentAnim.setValue(0);
+    Animated.timing(contentAnim, {
+      toValue: 1,
+      duration: 210,
+      useNativeDriver: true,
+    }).start();
+  }, [contentAnim]);
 
   const loadData = useCallback(
     async (tab: MsgTab, targetPage = 1, append = false) => {
@@ -50,7 +113,17 @@ export default function MessagesScreen() {
             (a, b) => b.timestamp - a.timestamp
           );
           setNotifications(merged);
+          syncUnreadCountFromItems(merged.map((m) => m.timestamp));
           setHasMore(false);
+        } else if (tab === 'pms') {
+          const res = await ngaApi.fetchPmList(session, targetPage);
+          setPage(targetPage);
+          setHasMore(res.hasNextPage);
+          setPmThreads((prev) => {
+            if (!append) return res.threads;
+            const seen = new Set(prev.map((x) => x.mid));
+            return [...prev, ...res.threads.filter((x) => !seen.has(x.mid))];
+          });
         } else if (tab === 'myReplies') {
           const res = await ngaApi.fetchMyReplies(session, targetPage);
           setPage(targetPage);
@@ -82,7 +155,7 @@ export default function MessagesScreen() {
         setLoading(false);
       }
     },
-    [session]
+    [session, syncUnreadCountFromItems]
   );
 
   useFocusEffect(
@@ -96,8 +169,8 @@ export default function MessagesScreen() {
   if (!session) {
     return (
       <AuthRequiredCard
-        title="登录后查看回复与通知"
-        description="登录 NGA 账号后，可在此集中查看「别人回复我的帖子」以及「我回复的帖子 / 发布的主题」。"
+        title="登录后查看回复与私信"
+        description="登录 NGA 账号后，可在此集中查看「回复通知」、「站内私信（短消息）」以及「我回复的 / 发布的主题」。"
         iconName="chatbubbles-outline"
       />
     );
@@ -107,7 +180,7 @@ export default function MessagesScreen() {
     return (
       <AuthRequiredCard
         title="登录凭证已失效"
-        description={errorMsg || '请重新登录 NGA 账号以同步最新回复通知。'}
+        description={errorMsg || '请重新登录 NGA 账号以同步最新回复与私信。'}
         iconName="refresh-circle-outline"
       />
     );
@@ -127,6 +200,7 @@ export default function MessagesScreen() {
           try {
             await ngaApi.clearNotifications(session);
             setNotifications([]);
+            markNotificationsRead();
           } catch (err) {
             Alert.alert('操作失败', err instanceof Error ? err.message : '清空失败');
           }
@@ -135,215 +209,478 @@ export default function MessagesScreen() {
     ]);
   };
 
+  const handleSendNewPm = async () => {
+    if (!pmTo.trim() || !pmSubject.trim() || !pmContent.trim()) {
+      Alert.alert('请填写完整', '收件人（UID或用户名）、标题和内容均不能为空。');
+      return;
+    }
+    setSendingPm(true);
+    try {
+      const msg = await ngaApi.sendNewPm({
+        session,
+        to: pmTo,
+        subject: pmSubject,
+        content: pmContent,
+      });
+      setNewPmVisible(false);
+      setPmTo('');
+      setPmSubject('');
+      setPmContent('');
+      Alert.alert('发送成功', msg);
+      loadData('pms', 1, false);
+    } catch (err) {
+      Alert.alert('发送私信失败', err instanceof Error ? err.message : '请稍后重试');
+    } finally {
+      setSendingPm(false);
+    }
+  };
+
+  const handleSwitchTab = (nextTab: MsgTab, nextIdx: number) => {
+    if (nextTab === activeTab) return;
+    prevTabIdxRef.current = activeIdx;
+    setActiveTab(nextTab);
+    animateContentSwitch();
+    loadData(nextTab, 1, false);
+  };
+
+  const slideDir = activeIdx >= prevTabIdxRef.current ? 1 : -1;
+  const unreadPmCount = pmThreads.filter((p) => p.isUnread).length;
+
   return (
     <View style={[styles.container, { backgroundColor: palette.background }]}>
-      {/* Segmented Tabs */}
+      {/* Spring-Animated Liquid Glass Segmented Tabs */}
       <View
         style={[
           styles.tabBar,
           { backgroundColor: palette.surface, borderBottomColor: palette.divider },
         ]}
       >
-        <View style={[styles.segTrack, { backgroundColor: palette.surfaceAlt }]}>
-          {(
-            [
-              { key: 'repliesToMe', label: '别人回复我' },
-              { key: 'myReplies', label: '我回复的' },
-              { key: 'myThreads', label: '我发布的' },
-            ] as const
-          ).map((tab) => {
+        <View
+          style={[styles.segTrack, { backgroundColor: palette.surfaceAlt }]}
+          onLayout={(e) => {
+            const w = e.nativeEvent.layout.width;
+            if (w > 0 && Math.abs(w - trackWidth) > 1) setTrackWidth(w);
+          }}
+        >
+          {segWidth > 0 ? (
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                styles.segSlider,
+                getCardShadow(palette, 'sm'),
+                {
+                  width: segWidth,
+                  backgroundColor: palette.card,
+                  borderColor: palette.glassBorder,
+                  transform: [{ translateX: segX }],
+                },
+              ]}
+            />
+          ) : null}
+
+          {SEG_TABS.map((tab, idx) => {
             const active = activeTab === tab.key;
             return (
               <Pressable
                 key={tab.key}
-                onPress={() => {
-                  setActiveTab(tab.key);
-                  loadData(tab.key, 1, false);
-                }}
-                style={[
-                  styles.segBtn,
-                  active && getCardShadow(palette, 'sm'),
-                  {
-                    backgroundColor: active ? palette.card : 'transparent',
-                  },
-                ]}
+                onPress={() => handleSwitchTab(tab.key, idx)}
+                style={styles.segBtn}
               >
-                <Text
-                  style={[
-                    styles.segText,
-                    { color: active ? palette.accent : palette.textSecondary },
-                  ]}
-                >
-                  {tab.label}
-                </Text>
+                <View style={styles.segLabelRow}>
+                  <Text
+                    style={[
+                      styles.segText,
+                      subtleOutline,
+                      {
+                        color: active ? palette.accent : palette.textSecondary,
+                        fontWeight: active ? '800' : '700',
+                      },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {tab.label}
+                  </Text>
+                  {tab.key === 'pms' && unreadPmCount > 0 ? (
+                    <View style={styles.miniDot} />
+                  ) : null}
+                </View>
               </Pressable>
             );
           })}
         </View>
       </View>
 
+      {/* Contextual Action Bar */}
       {activeTab === 'repliesToMe' && notifications.length > 0 ? (
-        <View style={[styles.notiActions, { borderBottomColor: palette.border }]}>
+        <View style={[styles.notiActions, { backgroundColor: palette.glassBg, borderBottomColor: palette.divider }]}>
           <Pressable onPress={handleMarkAllRead} style={styles.notiActionBtn}>
             <Ionicons name="checkmark-done-outline" size={16} color={palette.accent} />
-            <Text style={[styles.notiActionText, { color: palette.accent }]}>全部标为已读</Text>
+            <Text style={[styles.notiActionText, subtleOutline, { color: palette.accent }]}>全部标为已读</Text>
           </Pressable>
           <Pressable onPress={handleClearServerNoti} style={styles.notiActionBtn}>
             <Ionicons name="trash-outline" size={15} color={palette.textMuted} />
-            <Text style={[styles.notiActionText, { color: palette.textMuted }]}>清空通知</Text>
+            <Text style={[styles.notiActionText, subtleOutline, { color: palette.textMuted }]}>清空通知</Text>
+          </Pressable>
+        </View>
+      ) : activeTab === 'pms' ? (
+        <View style={[styles.notiActions, { backgroundColor: palette.glassBg, borderBottomColor: palette.divider }]}>
+          <Text style={[styles.pmHintText, subtleOutline, { color: palette.textSecondary }]}>
+            站内短消息会话 ({pmThreads.length})
+          </Text>
+          <Pressable
+            onPress={() => setNewPmVisible(true)}
+            style={[styles.newPmBtn, { backgroundColor: palette.accent }]}
+          >
+            <Ionicons name="create-outline" size={14} color={palette.accentText} />
+            <Text style={[styles.newPmBtnText, { color: palette.accentText }]}>发私信</Text>
           </Pressable>
         </View>
       ) : null}
 
-      {loading && (activeTab === 'repliesToMe' ? notifications.length === 0 : myThreads.length === 0) ? (
-        <View style={styles.center}>
-          <ActivityIndicator size="large" color={palette.accent} />
-          <Text style={[styles.hintText, { color: palette.textMuted }]}>正在加载…</Text>
-        </View>
-      ) : activeTab === 'repliesToMe' ? (
-        <FlatList
-          data={notifications}
-          keyExtractor={(item) => item.id}
-          contentContainerStyle={notifications.length === 0 ? styles.emptyList : styles.listContent}
-          refreshControl={
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={async () => {
-                setRefreshing(true);
-                await loadData('repliesToMe', 1, false);
-                setRefreshing(false);
-              }}
-              tintColor={palette.accent}
-            />
-          }
-          renderItem={({ item }) => {
-            const isUnread = item.timestamp > notiReadTs;
-            const kindLabel =
-              item.kind === 'reply'
-                ? '回复了你'
-                : item.kind === 'approbation'
-                ? '赞了你的发言'
-                : '发送了私信';
-            return (
-              <Pressable
-                onPress={() => {
-                  if (item.timestamp > notiReadTs) {
-                    markNotificationsRead(item.timestamp);
-                  }
-                  if (item.tid > 0) {
-                    router.push({
-                      pathname: '/thread/[tid]',
-                      params: {
-                        tid: String(item.tid),
-                        pid: item.replyPid ? String(item.replyPid) : '',
-                        page: String(item.page || 1),
-                        subject: item.threadSubject,
-                      },
-                    });
-                  }
+      {/* Animated Tab Body */}
+      <Animated.View
+        style={[
+          styles.animatedBody,
+          {
+            opacity: contentAnim,
+            transform: [
+              {
+                translateX: contentAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [slideDir * 14, 0],
+                }),
+              },
+            ],
+          },
+        ]}
+      >
+        {loading &&
+        (activeTab === 'repliesToMe'
+          ? notifications.length === 0
+          : activeTab === 'pms'
+            ? pmThreads.length === 0
+            : myThreads.length === 0) ? (
+          <View style={styles.center}>
+            <View style={[styles.emptyPill, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+              <ActivityIndicator size="large" color={palette.accent} />
+              <Text style={[styles.hintText, subtleOutline, { color: palette.textSecondary }]}>
+                正在加载…
+              </Text>
+            </View>
+          </View>
+        ) : activeTab === 'repliesToMe' ? (
+          <FlatList
+            data={notifications}
+            keyExtractor={(item) => item.id}
+            contentContainerStyle={notifications.length === 0 ? styles.emptyList : styles.listContent}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={async () => {
+                  setRefreshing(true);
+                  await loadData('repliesToMe', 1, false);
+                  setRefreshing(false);
                 }}
+                tintColor={palette.accent}
+              />
+            }
+            renderItem={({ item }) => {
+              const isUnread = item.timestamp > notiReadTs;
+              const kindLabel =
+                item.kind === 'reply'
+                  ? '回复了你'
+                  : item.kind === 'approbation'
+                    ? '赞了你的发言'
+                    : '发送了私信';
+              return (
+                <Pressable
+                  onPress={() => {
+                    if (item.timestamp > notiReadTs) {
+                      markNotificationsRead(item.timestamp);
+                    }
+                    if (item.kind === 'pm' && item.tid > 0) {
+                      router.push({
+                        pathname: '/pm/[mid]',
+                        params: { mid: String(item.tid), subject: item.threadSubject },
+                      });
+                    } else if (item.tid > 0) {
+                      router.push({
+                        pathname: '/thread/[tid]',
+                        params: {
+                          tid: String(item.tid),
+                          pid: item.replyPid ? String(item.replyPid) : '',
+                          page: String(item.page || 1),
+                          subject: item.threadSubject,
+                        },
+                      });
+                    }
+                  }}
+                  style={({ pressed }) => [
+                    styles.notiCard,
+                    getCardShadow(palette, 'sm'),
+                    {
+                      backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                      borderColor: isUnread ? palette.accent : palette.glassBorder,
+                    },
+                  ]}
+                >
+                  <View style={styles.notiTop}>
+                    <View style={styles.notiAuthorRow}>
+                      {isUnread ? (
+                        <View style={[styles.unreadDot, { backgroundColor: palette.accent }]} />
+                      ) : null}
+                      <Text style={[styles.notiAuthor, subtleOutline, { color: palette.accent }]}>
+                        {item.kind === 'approbation' ? '有坛友' : item.authorName}
+                      </Text>
+                      <Text style={[styles.notiVerb, subtleOutline, { color: palette.textSecondary }]}>
+                        {kindLabel}
+                      </Text>
+                    </View>
+                    <Text style={[styles.notiTime, subtleOutline, { color: palette.textMuted }]}>
+                      {formatNgaTime(item.timestamp)}
+                    </Text>
+                  </View>
+
+                  <Text style={[styles.notiSubject, textOutline, { color: palette.text }]} numberOfLines={2}>
+                    {item.threadSubject}
+                  </Text>
+
+                  {item.kind === 'pm' ? (
+                    <Text style={[styles.notiFoot, subtleOutline, { color: palette.accent }]}>
+                      点击进入私信对话
+                    </Text>
+                  ) : item.page > 1 || item.replyPid > 0 ? (
+                    <Text style={[styles.notiFoot, subtleOutline, { color: palette.textMuted }]}>
+                      点击直达第 {item.page} 页 {item.replyPid ? `#${item.replyPid}` : ''}
+                    </Text>
+                  ) : null}
+                </Pressable>
+              );
+            }}
+            ListEmptyComponent={
+              <View style={styles.center}>
+                <View style={[styles.emptyPill, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+                  <Ionicons name="notifications-off-outline" size={34} color={palette.textSecondary} />
+                  <Text style={[styles.hintText, textOutline, { color: palette.text }]}>
+                    {errorMsg || '暂时没有收到新的回复通知'}
+                  </Text>
+                </View>
+              </View>
+            }
+          />
+        ) : activeTab === 'pms' ? (
+          <FlatList
+            data={pmThreads}
+            keyExtractor={(item) => `pm_${item.mid}`}
+            contentContainerStyle={pmThreads.length === 0 ? styles.emptyList : styles.listContent}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={async () => {
+                  setRefreshing(true);
+                  await loadData('pms', 1, false);
+                  setRefreshing(false);
+                }}
+                tintColor={palette.accent}
+              />
+            }
+            renderItem={({ item }) => (
+              <Pressable
+                onPress={() =>
+                  router.push({
+                    pathname: '/pm/[mid]',
+                    params: { mid: String(item.mid), subject: item.subject },
+                  })
+                }
                 style={({ pressed }) => [
                   styles.notiCard,
                   getCardShadow(palette, 'sm'),
                   {
                     backgroundColor: pressed ? palette.surfaceAlt : palette.card,
-                    borderColor: isUnread ? palette.accent : palette.border,
+                    borderColor: item.isUnread ? palette.accent : palette.glassBorder,
                   },
                 ]}
               >
                 <View style={styles.notiTop}>
                   <View style={styles.notiAuthorRow}>
-                    {isUnread ? (
-                      <View style={[styles.unreadDot, { backgroundColor: palette.accent }]} />
+                    {item.isUnread ? (
+                      <View style={[styles.unreadDot, { backgroundColor: '#F03E2F' }]} />
                     ) : null}
-                    <Text style={[styles.notiAuthor, { color: palette.accent }]}>
-                      {item.kind === 'approbation' ? '有坛友' : item.authorName}
-                    </Text>
-                    <Text style={[styles.notiVerb, { color: palette.textSecondary }]}>
-                      {kindLabel}
+                    <Ionicons name="mail-outline" size={14} color={palette.accent} />
+                    <Text style={[styles.notiAuthor, subtleOutline, { color: palette.accent }]} numberOfLines={1}>
+                      {item.lastFromUsername}
                     </Text>
                   </View>
-                  <Text style={[styles.notiTime, { color: palette.textMuted }]}>
-                    {formatNgaTime(item.timestamp)}
+                  <Text style={[styles.notiTime, subtleOutline, { color: palette.textMuted }]}>
+                    {formatNgaTime(item.lastModify)}
                   </Text>
                 </View>
 
-                <Text style={[styles.notiSubject, { color: palette.text }]} numberOfLines={2}>
-                  {item.threadSubject}
+                <Text style={[styles.notiSubject, textOutline, { color: palette.text }]} numberOfLines={2}>
+                  {item.subject}
                 </Text>
 
-                {item.page > 1 || item.replyPid > 0 ? (
-                  <Text style={[styles.notiFoot, { color: palette.textMuted }]}>
-                    点击直达第 {item.page} 页 {item.replyPid ? `#${item.replyPid}` : ''}
+                <View style={styles.pmMetaRow}>
+                  <Text style={[styles.notiFoot, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
+                    {item.participants.length > 0
+                      ? `参与：${item.participants.slice(0, 3).join('、')}`
+                      : `发起人：${item.fromUsername}`}
                   </Text>
-                ) : null}
+                  <Text style={[styles.pmCountTag, subtleOutline, { color: palette.textSecondary }]}>
+                    {item.postsCount} 条消息
+                  </Text>
+                </View>
               </Pressable>
-            );
-          }}
-          ListEmptyComponent={
-            <View style={styles.center}>
-              <Ionicons name="notifications-off-outline" size={40} color={palette.textMuted} />
-              <Text style={[styles.hintText, { color: palette.textMuted }]}>
-                {errorMsg || '暂时没有收到新的回复通知'}
-              </Text>
-            </View>
-          }
-        />
-      ) : (
-        <FlatList
-          data={myThreads}
-          keyExtractor={(item, idx) => `${item.tid}_${item.replySnippet?.pid || 0}_${idx}`}
-          contentContainerStyle={myThreads.length === 0 ? styles.emptyList : styles.listContent}
-          refreshControl={
-            <RefreshControl
-              refreshing={refreshing}
-              onRefresh={async () => {
-                setRefreshing(true);
-                await loadData(activeTab, 1, false);
-                setRefreshing(false);
-              }}
-              tintColor={palette.accent}
-            />
-          }
-          renderItem={({ item }) => (
-            <ThreadRow
-              item={item}
-              onPress={() =>
-                router.push({
-                  pathname: '/thread/[tid]',
-                  params: {
-                    tid: String(item.tid),
-                    pid: item.replySnippet?.pid ? String(item.replySnippet.pid) : '',
-                    subject: item.subject,
-                  },
-                })
-              }
-            />
-          )}
-          ListEmptyComponent={
-            <View style={styles.center}>
-              <Ionicons name="document-text-outline" size={40} color={palette.textMuted} />
-              <Text style={[styles.hintText, { color: palette.textMuted }]}>
-                {errorMsg ||
-                  (activeTab === 'myReplies' ? '暂无回帖记录' : '暂无发布的主题帖')}
-              </Text>
-            </View>
-          }
-          ListFooterComponent={
-            hasMore ? (
-              <Pressable
-                onPress={() => loadData(activeTab, page + 1, true)}
+            )}
+            ListEmptyComponent={
+              <View style={styles.center}>
+                <View style={[styles.emptyPill, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+                  <Ionicons name="mail-open-outline" size={34} color={palette.textSecondary} />
+                  <Text style={[styles.hintText, textOutline, { color: palette.text }]}>
+                    {errorMsg || '暂无站内私信会话'}
+                  </Text>
+                </View>
+              </View>
+            }
+            ListFooterComponent={
+              hasMore ? (
+                <Pressable
+                  onPress={() => loadData('pms', page + 1, true)}
+                  style={[styles.loadMoreBtn, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}
+                >
+                  <Text style={[styles.loadMoreText, subtleOutline, { color: palette.accent }]}>
+                    加载更多私信
+                  </Text>
+                </Pressable>
+              ) : undefined
+            }
+          />
+        ) : (
+          <FlatList
+            data={myThreads}
+            keyExtractor={(item, idx) => `${item.tid}_${item.replySnippet?.pid || 0}_${idx}`}
+            contentContainerStyle={myThreads.length === 0 ? styles.emptyList : styles.listContent}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={async () => {
+                  setRefreshing(true);
+                  await loadData(activeTab, 1, false);
+                  setRefreshing(false);
+                }}
+                tintColor={palette.accent}
+              />
+            }
+            renderItem={({ item }) => (
+              <ThreadRow
+                item={item}
+                onPress={() =>
+                  router.push({
+                    pathname: '/thread/[tid]',
+                    params: {
+                      tid: String(item.tid),
+                      pid: item.replySnippet?.pid ? String(item.replySnippet.pid) : '',
+                      subject: item.subject,
+                    },
+                  })
+                }
+              />
+            )}
+            ListEmptyComponent={
+              <View style={styles.center}>
+                <View style={[styles.emptyPill, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
+                  <Ionicons name="document-text-outline" size={34} color={palette.textSecondary} />
+                  <Text style={[styles.hintText, textOutline, { color: palette.text }]}>
+                    {errorMsg ||
+                      (activeTab === 'myReplies' ? '还没有回复过任何帖子' : '还没有发布过主题')}
+                  </Text>
+                </View>
+              </View>
+            }
+            ListFooterComponent={
+              hasMore ? (
+                <Pressable
+                  onPress={() => loadData(activeTab, page + 1, true)}
+                  style={[styles.loadMoreBtn, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}
+                >
+                  <Text style={[styles.loadMoreText, subtleOutline, { color: palette.accent }]}>
+                    加载下一页
+                  </Text>
+                </Pressable>
+              ) : undefined
+            }
+          />
+        )}
+      </Animated.View>
+
+      {/* Compose New PM Modal */}
+      <Modal
+        visible={newPmVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setNewPmVisible(false)}
+      >
+        <Pressable style={styles.modalBackdrop} onPress={() => setNewPmVisible(false)}>
+          <Pressable onPress={() => undefined} style={styles.modalHost}>
+            <GlassSurface variant="floating" borderRadius={24} contentStyle={styles.modalInner}>
+              <View style={styles.modalHeader}>
+                <Text style={[styles.modalTitle, textOutline, { color: palette.text }]}>发起新私信</Text>
+                <Pressable onPress={() => setNewPmVisible(false)} hitSlop={8}>
+                  <Ionicons name="close" size={20} color={palette.textSecondary} />
+                </Pressable>
+              </View>
+
+              <TextInput
+                value={pmTo}
+                onChangeText={setPmTo}
+                placeholder="收件人 UID 或用户名（多人用空格分隔）"
+                placeholderTextColor={palette.textMuted}
                 style={[
-                  styles.loadMoreBtn,
-                  { backgroundColor: palette.surface, borderColor: palette.border },
+                  styles.modalInput,
+                  { backgroundColor: palette.glassBg, borderColor: palette.glassBorder, color: palette.text },
+                ]}
+              />
+              <TextInput
+                value={pmSubject}
+                onChangeText={setPmSubject}
+                placeholder="私信标题"
+                placeholderTextColor={palette.textMuted}
+                style={[
+                  styles.modalInput,
+                  { backgroundColor: palette.glassBg, borderColor: palette.glassBorder, color: palette.text },
+                ]}
+              />
+              <TextInput
+                value={pmContent}
+                onChangeText={setPmContent}
+                placeholder="输入私信正文内容…"
+                placeholderTextColor={palette.textMuted}
+                multiline
+                textAlignVertical="top"
+                style={[
+                  styles.modalTextarea,
+                  { backgroundColor: palette.glassBg, borderColor: palette.glassBorder, color: palette.text },
+                ]}
+              />
+
+              <Pressable
+                disabled={sendingPm}
+                onPress={handleSendNewPm}
+                style={[
+                  styles.modalSendBtn,
+                  { backgroundColor: palette.accent, opacity: sendingPm ? 0.6 : 1 },
                 ]}
               >
-                <Text style={[styles.loadMoreText, { color: palette.accent }]}>加载下一页</Text>
+                {sendingPm ? (
+                  <ActivityIndicator size="small" color={palette.accentText} />
+                ) : (
+                  <Text style={[styles.modalSendText, { color: palette.accentText }]}>发送私信</Text>
+                )}
               </Pressable>
-            ) : undefined
-          }
-        />
-      )}
+            </GlassSurface>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </View>
   );
 }
@@ -351,32 +688,52 @@ export default function MessagesScreen() {
 const styles = StyleSheet.create({
   container: { flex: 1 },
   tabBar: {
-    paddingHorizontal: 12,
-    paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
   },
   segTrack: {
     flexDirection: 'row',
-    borderRadius: 18,
-    padding: 3.5,
-    gap: 3,
+    borderRadius: 14,
+    padding: 3,
+    position: 'relative',
+  },
+  segSlider: {
+    position: 'absolute',
+    top: 3,
+    bottom: 3,
+    left: 3,
+    borderRadius: 11,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   segBtn: {
     flex: 1,
     paddingVertical: 8,
-    borderRadius: 14,
     alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 2,
+  },
+  segLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
   },
   segText: {
-    fontSize: 13,
-    fontWeight: '700',
+    fontSize: 12.5,
+  },
+  miniDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: '#F03E2F',
   },
   notiActions: {
     flexDirection: 'row',
     justifyContent: 'space-between',
+    alignItems: 'center',
     paddingHorizontal: 14,
     paddingVertical: 8,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   notiActionBtn: {
     flexDirection: 'row',
@@ -385,79 +742,171 @@ const styles = StyleSheet.create({
   },
   notiActionText: {
     fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '700',
+  },
+  pmHintText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  newPmBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 14,
+  },
+  newPmBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  animatedBody: {
+    flex: 1,
   },
   listContent: {
-    paddingVertical: 8,
-    paddingBottom: 20,
+    paddingVertical: 6,
+    paddingBottom: 94,
   },
   emptyList: {
     flexGrow: 1,
-    paddingBottom: 80,
+    paddingBottom: 94,
   },
   center: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    padding: 32,
+    padding: 28,
     gap: 10,
+  },
+  emptyPill: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 24,
+    paddingVertical: 18,
+    borderRadius: 20,
+    borderWidth: 1,
+    gap: 8,
   },
   hintText: {
     fontSize: 14,
     textAlign: 'center',
+    fontWeight: '600',
   },
   notiCard: {
     marginHorizontal: 12,
     marginVertical: 5,
     borderRadius: 18,
     borderWidth: 1,
-    padding: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
     gap: 6,
   },
   notiTop: {
     flexDirection: 'row',
-    alignItems: 'center',
     justifyContent: 'space-between',
+    alignItems: 'center',
     gap: 8,
   },
   notiAuthorRow: {
-    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
+    flexShrink: 1,
   },
   unreadDot: {
     width: 7,
     height: 7,
-    borderRadius: 4,
+    borderRadius: 3.5,
   },
   notiAuthor: {
     fontSize: 13,
     fontWeight: '700',
+    flexShrink: 1,
   },
   notiVerb: {
-    fontSize: 13,
+    fontSize: 12,
   },
   notiTime: {
     fontSize: 11,
   },
   notiSubject: {
-    fontSize: 15,
-    fontWeight: '600',
-    lineHeight: 22,
+    fontSize: 14.5,
+    fontWeight: '700',
+    lineHeight: 20,
   },
   notiFoot: {
-    fontSize: 12,
+    fontSize: 11.5,
+    flexShrink: 1,
+  },
+  pmMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  pmCountTag: {
+    fontSize: 11,
+    fontWeight: '700',
   },
   loadMoreBtn: {
     margin: 14,
     paddingVertical: 12,
-    borderRadius: 10,
+    borderRadius: 20,
     borderWidth: 1,
     alignItems: 'center',
   },
   loadMoreText: {
     fontSize: 14,
-    fontWeight: '600',
+    fontWeight: '700',
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(8, 7, 12, 0.48)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  modalHost: {
+    width: '100%',
+    maxWidth: 360,
+  },
+  modalInner: {
+    padding: 18,
+    gap: 11,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  modalTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  modalInput: {
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    fontSize: 14,
+  },
+  modalTextarea: {
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+    minHeight: 110,
+  },
+  modalSendBtn: {
+    height: 42,
+    borderRadius: 21,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 2,
+  },
+  modalSendText: {
+    fontSize: 14,
+    fontWeight: '800',
   },
 });

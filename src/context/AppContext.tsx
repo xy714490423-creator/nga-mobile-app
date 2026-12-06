@@ -47,10 +47,13 @@ interface AppContextValue {
   isDark: boolean;
   palette: NgaPalette;
   notiReadTs: number;
+  unreadNotiCount: number;
   autoCheckIn: boolean;
   checkInStat: NgaCheckInStat | null;
   postMutationSignal: PostMutationSignal | null;
   notifyPostCreated: (signal: Omit<PostMutationSignal, 'ts'>) => void;
+  refreshUnreadCount: () => Promise<number>;
+  syncUnreadCountFromItems: (timestamps: number[]) => void;
   setBackgroundPref: (pref: BackgroundPreference) => Promise<void>;
   setCardOpacity: (opacity: number) => Promise<void>;
   setAutoCheckIn: (enabled: boolean) => Promise<void>;
@@ -95,6 +98,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
   const [cardOpacity, setCardOpacityState] = useState<number>(DEFAULT_CARD_OPACITY);
   const [notiReadTs, setNotiReadTs] = useState<number>(0);
+  const [unreadNotiCount, setUnreadNotiCount] = useState<number>(0);
+  const notiReadTsRef = useRef<number>(0);
+  notiReadTsRef.current = notiReadTs;
   const [autoCheckIn, setAutoCheckInState] = useState<boolean>(true);
   const [checkInStat, setCheckInStat] = useState<NgaCheckInStat | null>(null);
   const [postMutationSignal, setPostMutationSignal] = useState<PostMutationSignal | null>(null);
@@ -189,6 +195,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           } else {
             ngaApi.fetchCheckInStat(s).then((st) => active && setCheckInStat(st)).catch(() => undefined);
           }
+          ngaApi
+            .fetchNotifications(s)
+            .then((res) => {
+              if (!active) return;
+              const all = [...res.replies, ...res.pms, ...res.approbations];
+              setUnreadNotiCount(all.filter((item) => item.timestamp > n).length);
+            })
+            .catch(() => undefined);
         }
       }
     })();
@@ -258,11 +272,39 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [autoCheckIn, runAutoCheckInIfNeeded]
   );
 
+  const syncUnreadCountFromItems = useCallback((timestamps: number[]) => {
+    const readTs = notiReadTsRef.current;
+    const count = timestamps.filter((t) => t > readTs).length;
+    setUnreadNotiCount(count);
+  }, []);
+
+  const refreshUnreadCount = useCallback(
+    async (sessionOverride?: NgaSession | null, readTsOverride?: number): Promise<number> => {
+      const activeSession = sessionOverride !== undefined ? sessionOverride : session;
+      if (!activeSession?.uid) {
+        setUnreadNotiCount(0);
+        return 0;
+      }
+      try {
+        const res = await ngaApi.fetchNotifications(activeSession);
+        const all = [...res.replies, ...res.pms, ...res.approbations];
+        const threshold = readTsOverride !== undefined ? readTsOverride : notiReadTsRef.current;
+        const count = all.filter((item) => item.timestamp > threshold).length;
+        setUnreadNotiCount(count);
+        return count;
+      } catch {
+        return 0;
+      }
+    },
+    [session]
+  );
+
   const logout = useCallback(async () => {
     setSession(null);
     setProfile(null);
     setAccountBoards(null);
     setCheckInStat(null);
+    setUnreadNotiCount(0);
     await ngaStorage.saveSession(null);
   }, []);
 
@@ -320,16 +362,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return res;
   }, [session]);
 
-  // Also check on returning to foreground (handles crossing Beijing midnight while app stays open)
+  // Also check on returning to foreground (auto check-in across midnight + unread notifications badge)
   useEffect(() => {
-    if (!isHydrated || !session || !autoCheckIn) return;
+    if (!isHydrated || !session) return;
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
-        runAutoCheckInIfNeeded(session, autoCheckIn).catch(() => undefined);
+        if (autoCheckIn) {
+          runAutoCheckInIfNeeded(session, autoCheckIn).catch(() => undefined);
+        }
+        refreshUnreadCount(session).catch(() => undefined);
       }
     });
-    return () => sub.remove();
-  }, [isHydrated, session, autoCheckIn, runAutoCheckInIfNeeded]);
+    const timer = setInterval(() => {
+      if (AppState.currentState === 'active') {
+        refreshUnreadCount(session).catch(() => undefined);
+      }
+    }, 90_000);
+    return () => {
+      sub.remove();
+      clearInterval(timer);
+    };
+  }, [isHydrated, session, autoCheckIn, runAutoCheckInIfNeeded, refreshUnreadCount]);
 
   const recordHistory = useCallback(async (item: NgaHistoryItem) => {
     const next = await ngaStorage.upsertHistory(item);
@@ -480,7 +533,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const markNotificationsRead = useCallback(async (ts?: number) => {
     const val = ts ?? Math.floor(Date.now() / 1000);
+    notiReadTsRef.current = val;
     setNotiReadTs(val);
+    setUnreadNotiCount(0);
     await ngaStorage.saveNotiReadTs(val);
   }, []);
 
@@ -503,10 +558,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       isDark,
       palette,
       notiReadTs,
+      unreadNotiCount,
       autoCheckIn,
       checkInStat,
       postMutationSignal,
       notifyPostCreated,
+      refreshUnreadCount,
+      syncUnreadCountFromItems,
       setBackgroundPref,
       setCardOpacity,
       setAutoCheckIn,
@@ -542,10 +600,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       isDark,
       palette,
       notiReadTs,
+      unreadNotiCount,
       autoCheckIn,
       checkInStat,
       postMutationSignal,
       notifyPostCreated,
+      refreshUnreadCount,
+      syncUnreadCountFromItems,
       setBackgroundPref,
       setCardOpacity,
       setAutoCheckIn,

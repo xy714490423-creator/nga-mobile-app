@@ -4,6 +4,9 @@ import { FALLBACK_CATEGORIES, getBoardKey, type BoardCategory, type BoardEntry }
 import type {
   NgaFavorFolder,
   NgaNotificationsResult,
+  NgaPmDetailResult,
+  NgaPmMessage,
+  NgaPmThread,
   NgaPostAttachment,
   NgaPostComment,
   NgaPostItem,
@@ -251,6 +254,7 @@ export function parseThreadListPayload(
         name: unescapeNgaHtml(String(val[1] || '')),
         info: val[2] ? unescapeNgaHtml(String(val[2])) : undefined,
         mirrorId: typeof val[3] === 'number' ? val[3] : undefined,
+        defaultSelected: typeof val[4] === 'number' ? (val[4] & 4) !== 0 : true,
       });
     }
   }
@@ -938,6 +942,123 @@ export function parseReadHtmlThreadDetail(
   };
 }
 
+export function parsePmListPayload(payload: Record<string, unknown>): {
+  threads: NgaPmThread[];
+  hasNextPage: boolean;
+} {
+  const data = (payload.data || payload) as Record<string, unknown>;
+  const listObj = (data['0'] || data) as Record<string, unknown>;
+  const hasNextPage = Boolean(listObj.nextPage);
+  const rawItems = normalizeObjectList<Record<string, unknown>>(listObj);
+  const threads: NgaPmThread[] = [];
+
+  for (const item of rawItems) {
+    if (!item || typeof item !== 'object') continue;
+    const mid = Number(item.mid || item.did || 0);
+    if (!mid) continue;
+    const rawUsers = String(item.all_user || '');
+    const participants: string[] = [];
+    if (rawUsers) {
+      const parts = rawUsers.split('\t').filter(Boolean);
+      for (let i = 1; i < parts.length; i += 2) {
+        if (parts[i]) participants.push(unescapeNgaHtml(parts[i]));
+      }
+    }
+    const fromUid = Number(item.from || 0);
+    const fromUsername = getAnonyName(
+      unescapeNgaHtml(String(item.from_username || (fromUid ? `UID:${fromUid}` : '系统')))
+    ).displayName;
+    const lastFromUid = Number(item.last_from || fromUid || 0);
+    const lastFromUsername = getAnonyName(
+      unescapeNgaHtml(
+        String(item.last_from_username || item.from_username || (lastFromUid ? `UID:${lastFromUid}` : '系统'))
+      )
+    ).displayName;
+    const bit = Number(item.bit || 0);
+
+    threads.push({
+      mid,
+      subject: unescapeNgaHtml(String(item.subject || '无标题私信')),
+      fromUid,
+      fromUsername,
+      lastFromUid,
+      lastFromUsername,
+      participants,
+      postsCount: Math.max(1, Number(item.posts || 1) || 1),
+      time: Number(item.time || 0),
+      lastModify: Number(item.last_modify || item.time || 0),
+      isUnread: (bit & 1) === 1,
+    });
+  }
+
+  return { threads, hasNextPage };
+}
+
+export function parsePmDetailPayload(
+  payload: Record<string, unknown>,
+  fallbackMid = 0,
+  currentPage = 1
+): NgaPmDetailResult {
+  const data = (payload.data || payload) as Record<string, unknown>;
+  const root = (data['0'] || data) as Record<string, unknown>;
+  const hasNextPage = Boolean(root.nextPage);
+
+  // User info map may live at root.userInfo or data['1']
+  const userInfoRaw = (root.userInfo || data['1'] || {}) as Record<string, Record<string, unknown>>;
+  const participants: Array<{ uid: number; username: string; avatar?: string }> = [];
+  const userMap = new Map<number, { username: string; avatar?: string }>();
+
+  if (userInfoRaw && typeof userInfoRaw === 'object') {
+    for (const [k, u] of Object.entries(userInfoRaw)) {
+      if (!u || typeof u !== 'object') continue;
+      const uid = Number(u.uid ?? k);
+      if (!Number.isFinite(uid) || uid === 0) continue;
+      const username = getAnonyName(
+        unescapeNgaHtml(String(u.username || `UID:${uid}`))
+      ).displayName;
+      const avatar = resolveAvatarUrl(u.avatar);
+      userMap.set(uid, { username, avatar });
+      participants.push({ uid, username, avatar });
+    }
+  }
+
+  const rawRows = normalizeObjectList<Record<string, unknown>>(root);
+  const messages: NgaPmMessage[] = [];
+  let subject = '';
+
+  for (const row of rawRows) {
+    if (!row || typeof row !== 'object') continue;
+    // Skip non-message metadata entries (like userInfo / allUsers)
+    if (row.content === undefined && row.from === undefined && row.id === undefined) continue;
+    const fromUid = Number(row.from || 0);
+    const u = userMap.get(fromUid);
+    const rowSubject = unescapeNgaHtml(String(row.subject || ''));
+    if (!subject && rowSubject) subject = rowSubject;
+
+    messages.push({
+      id: Number(row.id || messages.length + 1),
+      mid: Number(row.did || row.mid || fallbackMid),
+      fromUid,
+      fromUsername:
+        u?.username ||
+        getAnonyName(unescapeNgaHtml(String(row.from_username || `UID:${fromUid}`))).displayName,
+      avatar: u?.avatar,
+      subject: rowSubject,
+      content: String(row.content || ''),
+      time: Number(row.time || 0),
+    });
+  }
+
+  return {
+    mid: fallbackMid || messages[0]?.mid || 0,
+    subject: subject || `私信会话 #${fallbackMid}`,
+    participants,
+    messages,
+    currentPage,
+    hasNextPage,
+  };
+}
+
 export function parseNotificationsPayload(payload: Record<string, unknown>): NgaNotificationsResult {
   const data = (payload.data || payload) as Record<string, unknown>;
   const root = (data['0'] || data) as Record<string, unknown>;
@@ -1404,6 +1525,86 @@ export const ngaApi = {
     await requestNga('/nuke.php', {
       method: 'POST',
       query: { __lib: 'noti', __act: 'del', raw: 3, __output: 11 },
+      session,
+    });
+  },
+
+  async fetchPmList(
+    session: NgaSession,
+    page = 1
+  ): Promise<{ threads: NgaPmThread[]; hasNextPage: boolean }> {
+    const payload = await requestNga('/nuke.php', {
+      method: 'POST',
+      query: { __lib: 'message', __act: 'message', act: 'list', page, __output: 11 },
+      session,
+    });
+    return parsePmListPayload(payload);
+  },
+
+  async fetchPmDetail(
+    session: NgaSession,
+    mid: number,
+    page = 1
+  ): Promise<NgaPmDetailResult> {
+    const payload = await requestNga('/nuke.php', {
+      method: 'POST',
+      query: { __lib: 'message', __act: 'message', act: 'read', mid, page, __output: 11 },
+      session,
+    });
+    return parsePmDetailPayload(payload, mid, page);
+  },
+
+  async sendNewPm(params: {
+    session: NgaSession;
+    to: string;
+    subject: string;
+    content: string;
+  }): Promise<string> {
+    const payload = await requestNga('/nuke.php', {
+      method: 'POST',
+      query: { __lib: 'message', __act: 'message', act: 'new', __output: 11, __inchst: 'UTF8' },
+      form: {
+        to: params.to.trim(),
+        subject: params.subject.trim(),
+        content: params.content.trim(),
+        __inchst: 'UTF8',
+      },
+      session: params.session,
+    });
+    const data = (payload.data || {}) as Record<string, unknown>;
+    return typeof data['0'] === 'string' && data['0'].trim()
+      ? unescapeNgaHtml(data['0'].trim())
+      : '私信已发送';
+  },
+
+  async replyPm(params: {
+    session: NgaSession;
+    mid: number;
+    subject?: string;
+    content: string;
+  }): Promise<string> {
+    const payload = await requestNga('/nuke.php', {
+      method: 'POST',
+      query: { __lib: 'message', __act: 'message', act: 'reply', __output: 11, __inchst: 'UTF8' },
+      form: {
+        mid: params.mid,
+        subject: params.subject || '',
+        content: params.content.trim(),
+        __inchst: 'UTF8',
+      },
+      session: params.session,
+    });
+    const data = (payload.data || {}) as Record<string, unknown>;
+    return typeof data['0'] === 'string' && data['0'].trim()
+      ? unescapeNgaHtml(data['0'].trim())
+      : '回复已发送';
+  },
+
+  async leavePm(session: NgaSession, mid: number): Promise<void> {
+    await requestNga('/nuke.php', {
+      method: 'POST',
+      query: { __lib: 'message', __act: 'message', act: 'del', __output: 11 },
+      form: { mid },
       session,
     });
   },
