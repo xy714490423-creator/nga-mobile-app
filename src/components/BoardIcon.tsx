@@ -56,11 +56,24 @@ export function BoardIcon({
           height: size,
           borderRadius: radius,
           backgroundColor: variant === 'tile' ? palette.iconTileBg : palette.surfaceAlt,
-          borderColor: palette.border,
-          borderWidth: variant === 'tile' ? StyleSheet.hairlineWidth : 1,
+          borderColor: variant === 'tile' ? palette.glassBorder : palette.border,
+          borderWidth: 1,
         },
       ]}
     >
+      {variant === 'tile' ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.tileSheen,
+            {
+              backgroundColor: palette.glassSheen,
+              borderTopLeftRadius: radius,
+              borderTopRightRadius: radius,
+            },
+          ]}
+        />
+      ) : null}
       {activeUri ? (
         <ExpoImage
           source={{
@@ -91,5 +104,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
+    position: 'relative',
+  },
+  tileSheen: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: '44%',
   },
 });

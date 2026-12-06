@@ -357,14 +357,14 @@ const styles = StyleSheet.create({
   },
   segTrack: {
     flexDirection: 'row',
-    borderRadius: 12,
-    padding: 3,
+    borderRadius: 18,
+    padding: 3.5,
     gap: 3,
   },
   segBtn: {
     flex: 1,
-    paddingVertical: 7,
-    borderRadius: 9,
+    paddingVertical: 8,
+    borderRadius: 14,
     alignItems: 'center',
   },
   segText: {
@@ -389,10 +389,11 @@ const styles = StyleSheet.create({
   },
   listContent: {
     paddingVertical: 8,
-    paddingBottom: 24,
+    paddingBottom: 98,
   },
   emptyList: {
     flexGrow: 1,
+    paddingBottom: 80,
   },
   center: {
     flex: 1,
@@ -407,9 +408,9 @@ const styles = StyleSheet.create({
   },
   notiCard: {
     marginHorizontal: 12,
-    marginVertical: 4.5,
-    borderRadius: 14,
-    borderWidth: StyleSheet.hairlineWidth,
+    marginVertical: 5,
+    borderRadius: 18,
+    borderWidth: 1,
     padding: 14,
     gap: 6,
   },

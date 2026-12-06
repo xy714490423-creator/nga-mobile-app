@@ -235,7 +235,7 @@ const styles = StyleSheet.create({
   },
   listContent: {
     paddingVertical: 8,
-    paddingBottom: 24,
+    paddingBottom: 98,
   },
   emptyList: {
     flexGrow: 1,
@@ -254,7 +254,7 @@ const styles = StyleSheet.create({
   loadMoreBtn: {
     margin: 14,
     paddingVertical: 12,
-    borderRadius: 10,
+    borderRadius: 20,
     borderWidth: 1,
     alignItems: 'center',
   },

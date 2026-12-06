@@ -962,7 +962,7 @@ function BoardIconTile({
             stid={board.stid}
             icon={board.icon}
             size={48}
-            borderRadius={13}
+            borderRadius={15}
             variant="tile"
             tilePadding={4}
           />
@@ -1190,7 +1190,7 @@ const styles = StyleSheet.create({
     borderRightWidth: StyleSheet.hairlineWidth,
   },
   leftRailContent: {
-    paddingBottom: 24,
+    paddingBottom: 98,
   },
   railItem: {
     minHeight: 54,
@@ -1234,7 +1234,7 @@ const styles = StyleSheet.create({
   rightPaneContent: {
     paddingHorizontal: 10,
     paddingTop: 14,
-    paddingBottom: 32,
+    paddingBottom: 102,
     gap: 14,
   },
   paneSection: {
@@ -1489,10 +1489,10 @@ const styles = StyleSheet.create({
   boardRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderRadius: 12,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 10,
-    paddingVertical: 8.5,
+    borderRadius: 16,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 9.5,
     gap: 10,
   },
   boardRowText: {
@@ -1526,7 +1526,7 @@ const styles = StyleSheet.create({
   },
   searchScrollContent: {
     padding: 12,
-    paddingBottom: 32,
+    paddingBottom: 102,
     gap: 12,
   },
   directRowWrap: {

@@ -9,13 +9,11 @@ import {
   Animated,
   Dimensions,
   type FlatList as RNFlatList,
-  Modal,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   Pressable,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import {
@@ -27,7 +25,9 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BBCodeRenderer } from '@/components/BBCodeRenderer';
+import { GlassSurface } from '@/components/GlassSurface';
 import { ImageViewerModal } from '@/components/ImageViewerModal';
+import { PageDialModal } from '@/components/PageDialModal';
 import { getCardShadow } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 import { extractImagesFromBbNodes, parseBbCode } from '@/services/bbcodeParser';
@@ -74,7 +74,6 @@ export default function ThreadDetailScreen() {
   const [targetPid, setTargetPid] = useState<number | undefined>(initialPid);
 
   const [jumpModalVisible, setJumpModalVisible] = useState(false);
-  const [jumpInput, setJumpInput] = useState('');
   const [viewerVisible, setViewerVisible] = useState(false);
   const [viewerIndex, setViewerIndex] = useState(0);
   const [voteDeltas, setVoteDeltas] = useState<Record<number, number>>({});
@@ -806,7 +805,7 @@ export default function ThreadDetailScreen() {
         </View>
       ) : null}
 
-      {/* Auto-Hiding Floating Pagination Capsule & Reply FAB */}
+      {/* Auto-Hiding Liquid Glass Floating Pagination Capsule & Reply FAB */}
       <Animated.View
         pointerEvents={hudVisible ? 'box-none' : 'none'}
         style={[
@@ -831,17 +830,10 @@ export default function ThreadDetailScreen() {
           },
         ]}
       >
-        <View
-          style={[
-            styles.floatingCapsule,
-            {
-              backgroundColor: palette.isDark
-                ? 'rgba(36, 31, 27, 0.95)'
-                : 'rgba(255, 251, 241, 0.96)',
-              borderColor: palette.border,
-              shadowColor: palette.shadowColor,
-            },
-          ]}
+        <GlassSurface
+          variant="floating"
+          borderRadius={25}
+          contentStyle={styles.floatingCapsuleInner}
         >
           <Pressable
             disabled={page <= 1 || loading}
@@ -850,7 +842,7 @@ export default function ThreadDetailScreen() {
             style={({ pressed }) => [
               styles.capsuleArrowBtn,
               {
-                backgroundColor: pressed ? palette.surfaceAlt : 'transparent',
+                backgroundColor: pressed ? palette.glassKeyPressed : 'transparent',
                 opacity: page <= 1 ? 0.28 : 1,
               },
             ]}
@@ -861,13 +853,10 @@ export default function ThreadDetailScreen() {
           <View style={[styles.capsuleDivider, { backgroundColor: palette.divider }]} />
 
           <Pressable
-            onPress={() => {
-              setJumpInput(String(page));
-              setJumpModalVisible(true);
-            }}
+            onPress={() => setJumpModalVisible(true)}
             style={({ pressed }) => [
               styles.capsulePageBtn,
-              { backgroundColor: pressed ? palette.surfaceAlt : 'transparent' },
+              { backgroundColor: pressed ? palette.glassKeyPressed : 'transparent' },
             ]}
           >
             {loading && detail ? (
@@ -892,14 +881,14 @@ export default function ThreadDetailScreen() {
             style={({ pressed }) => [
               styles.capsuleArrowBtn,
               {
-                backgroundColor: pressed ? palette.surfaceAlt : 'transparent',
+                backgroundColor: pressed ? palette.glassKeyPressed : 'transparent',
                 opacity: page >= totalPages ? 0.28 : 1,
               },
             ]}
           >
             <Ionicons name="chevron-forward" size={18} color={palette.text} />
           </Pressable>
-        </View>
+        </GlassSurface>
 
         <Pressable
           onPress={() => {
@@ -908,81 +897,32 @@ export default function ThreadDetailScreen() {
           }}
           style={({ pressed }) => [
             styles.floatingReplyFab,
+            getCardShadow(palette, 'glass'),
             {
               backgroundColor: palette.accent,
               borderColor: palette.isDark
-                ? 'rgba(255, 255, 255, 0.14)'
-                : 'rgba(255, 251, 241, 0.85)',
-              shadowColor: palette.shadowColor,
-              transform: [{ scale: pressed ? 0.94 : 1 }],
+                ? 'rgba(255, 255, 255, 0.26)'
+                : 'rgba(255, 255, 255, 0.82)',
+              transform: [{ scale: pressed ? 0.93 : 1 }],
             },
           ]}
         >
+          <View
+            pointerEvents="none"
+            style={[styles.fabSheen, { backgroundColor: 'rgba(255, 255, 255, 0.24)' }]}
+          />
           <Ionicons name="create-outline" size={20} color={palette.accentText} />
         </Pressable>
       </Animated.View>
 
-      {/* Jump To Page Modal */}
-      <Modal
+      {/* iOS Liquid Glass Dial-Pad Page Jump Modal */}
+      <PageDialModal
         visible={jumpModalVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setJumpModalVisible(false)}
-      >
-        <Pressable style={styles.modalOverlay} onPress={() => setJumpModalVisible(false)}>
-          <Pressable
-            onPress={() => undefined}
-            style={[
-              styles.modalCard,
-              { backgroundColor: palette.card, borderColor: palette.border },
-            ]}
-          >
-            <Text style={[styles.modalTitle, { color: palette.text }]}>
-              跳转到指定页 (1 - {totalPages})
-            </Text>
-            <TextInput
-              value={jumpInput}
-              onChangeText={setJumpInput}
-              keyboardType="number-pad"
-              autoFocus
-              style={[
-                styles.modalInput,
-                { color: palette.text, borderColor: palette.border, backgroundColor: palette.background },
-              ]}
-            />
-            <View style={styles.modalActions}>
-              <Pressable
-                onPress={() => {
-                  setJumpModalVisible(false);
-                  goPage(1);
-                }}
-                style={[styles.modalChip, { backgroundColor: palette.surfaceAlt }]}
-              >
-                <Text style={{ color: palette.textSecondary, fontWeight: '600' }}>首页</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => {
-                  setJumpModalVisible(false);
-                  goPage('e');
-                }}
-                style={[styles.modalChip, { backgroundColor: palette.surfaceAlt }]}
-              >
-                <Text style={{ color: palette.textSecondary, fontWeight: '600' }}>末页</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => {
-                  const n = Math.max(1, Math.min(totalPages, Number(jumpInput) || 1));
-                  setJumpModalVisible(false);
-                  goPage(n);
-                }}
-                style={[styles.modalChip, { backgroundColor: palette.accent }]}
-              >
-                <Text style={{ color: palette.accentText, fontWeight: '700' }}>跳转</Text>
-              </Pressable>
-            </View>
-          </Pressable>
-        </Pressable>
-      </Modal>
+        currentPage={page}
+        totalPages={totalPages}
+        onJump={goPage}
+        onClose={() => setJumpModalVisible(false)}
+      />
 
       <ImageViewerModal
         visible={viewerVisible}
@@ -1003,9 +943,9 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   headerTagBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 14,
     borderWidth: 1,
   },
   center: {
@@ -1056,8 +996,8 @@ const styles = StyleSheet.create({
   floorCard: {
     marginHorizontal: 10,
     marginVertical: 5,
-    borderRadius: 14,
-    padding: 13,
+    borderRadius: 18,
+    padding: 14,
     gap: 10,
   },
   floorHeader: {
@@ -1208,22 +1148,16 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     zIndex: 15,
   },
-  floatingCapsule: {
+  floatingCapsuleInner: {
     flexDirection: 'row',
     alignItems: 'center',
-    height: 46,
-    borderRadius: 23,
-    borderWidth: 1,
-    paddingHorizontal: 5,
-    elevation: 7,
-    shadowOpacity: 0.14,
-    shadowRadius: 12,
-    shadowOffset: { width: 0, height: 4 },
+    height: 48,
+    paddingHorizontal: 6,
   },
   capsuleArrowBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1232,9 +1166,9 @@ const styles = StyleSheet.create({
     height: 16,
   },
   capsulePageBtn: {
-    minWidth: 74,
-    height: 36,
-    borderRadius: 18,
+    minWidth: 78,
+    height: 38,
+    borderRadius: 19,
     paddingHorizontal: 14,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1245,7 +1179,7 @@ const styles = StyleSheet.create({
     gap: 3,
   },
   capsulePageCurrent: {
-    fontSize: 14.5,
+    fontSize: 15,
     fontWeight: '800',
     fontVariant: ['tabular-nums'],
   },
@@ -1254,58 +1188,28 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   capsulePageTotal: {
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
   },
   floatingReplyFab: {
     position: 'absolute',
     right: 18,
-    width: 46,
-    height: 46,
-    borderRadius: 23,
-    borderWidth: 1.5,
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    borderWidth: 1.2,
     alignItems: 'center',
     justifyContent: 'center',
-    elevation: 8,
-    shadowOpacity: 0.18,
-    shadowRadius: 10,
-    shadowOffset: { width: 0, height: 4 },
+    overflow: 'hidden',
   },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.5)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
-  },
-  modalCard: {
-    width: '100%',
-    maxWidth: 320,
-    borderRadius: 14,
-    borderWidth: 1,
-    padding: 18,
-    gap: 12,
-  },
-  modalTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-  },
-  modalInput: {
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    fontSize: 16,
-  },
-  modalActions: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    gap: 8,
-  },
-  modalChip: {
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 8,
+  fabSheen: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: '46%',
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
   },
 });

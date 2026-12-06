@@ -203,18 +203,19 @@ const styles = StyleSheet.create({
   },
   listContent: {
     paddingVertical: 8,
-    paddingBottom: 24,
+    paddingBottom: 98,
   },
   emptyContainer: {
     flexGrow: 1,
     justifyContent: 'center',
+    paddingBottom: 80,
   },
   card: {
     marginHorizontal: 12,
-    marginVertical: 4.5,
-    borderRadius: 14,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: 13,
+    marginVertical: 5,
+    borderRadius: 18,
+    borderWidth: 1,
+    padding: 14,
     gap: 8,
   },
   cardTop: {

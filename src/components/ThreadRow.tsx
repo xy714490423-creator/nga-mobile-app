@@ -150,11 +150,11 @@ export function ThreadRow({
 const styles = StyleSheet.create({
   row: {
     marginHorizontal: 12,
-    marginVertical: 4.5,
-    borderRadius: 14,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+    marginVertical: 5,
+    borderRadius: 18,
+    borderWidth: 1,
+    paddingHorizontal: 15,
+    paddingVertical: 13,
     gap: 7,
   },
   badgeRow: {

@@ -367,3 +367,18 @@ export function resolveSwipePageTarget(
   }
   return null;
 }
+
+export function computeDialedPage(
+  rawDigits: string,
+  currentPage: number,
+  totalPages: number
+): number {
+  const safeTotal = Math.max(1, totalPages || 1);
+  const cleaned = rawDigits.replace(/\D/g, '');
+  if (!cleaned) {
+    return Math.max(1, Math.min(safeTotal, currentPage || 1));
+  }
+  const n = Number(cleaned);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.min(safeTotal, Math.floor(n));
+}

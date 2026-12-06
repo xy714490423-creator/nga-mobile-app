@@ -19,6 +19,7 @@ import {
   parseThreadListPayload,
 } from '../src/services/ngaApi';
 import {
+  computeDialedPage,
   decodeNgaBuffer,
   getAnonyName,
   NGA_DEFAULT_BOARD_ICON_URL,
@@ -417,4 +418,13 @@ test('parseAppApiThreadDetailPayload parses app_api.php post list with attches, 
   assert.equal(detail.posts[0].recommend, 12);
   assert.equal(detail.posts[0].attachs[0].url, 'https://img.nga.cn/attachments/mon_202612/06/a.jpg');
   assert.equal(detail.posts[0].comments[0].author, '坛友B');
+});
+
+test('computeDialedPage parses dial-pad input and clamps safely to totalPages', () => {
+  assert.equal(computeDialedPage('', 3, 120), 3);
+  assert.equal(computeDialedPage('5', 1, 120), 5);
+  assert.equal(computeDialedPage('95', 1, 120), 95);
+  assert.equal(computeDialedPage('120', 1, 120), 120);
+  assert.equal(computeDialedPage('999', 1, 120), 120);
+  assert.equal(computeDialedPage('0', 2, 120), 1);
 });

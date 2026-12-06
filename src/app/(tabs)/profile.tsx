@@ -228,7 +228,7 @@ export default function ProfileScreen() {
         <MenuRow
           icon="globe-outline"
           title="打开 NGA 网页原站"
-          subtitle="https://bbs.nga.cn · 客户端 v1.0.6"
+          subtitle="https://bbs.nga.cn · 客户端 v1.0.7"
           onPress={() => WebBrowser.openBrowserAsync('https://bbs.nga.cn').catch(() => undefined)}
         />
       </View>
@@ -275,12 +275,12 @@ const styles = StyleSheet.create({
   container: { flex: 1 },
   content: {
     padding: 12,
-    paddingBottom: 28,
+    paddingBottom: 102,
     gap: 12,
   },
   card: {
-    borderRadius: 16,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 20,
+    borderWidth: 1,
     padding: 16,
     gap: 12,
   },
