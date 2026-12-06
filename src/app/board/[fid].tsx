@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -41,6 +41,7 @@ export default function BoardScreen() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const listRef = useRef<FlatList<NgaThreadItem>>(null);
 
   const loadThreads = useCallback(
     async (targetPage: number, append: boolean, qOverride?: string) => {
@@ -80,6 +81,9 @@ export default function BoardScreen() {
           const existing = new Set(prev.map((x) => x.tid));
           return [...prev, ...res.threads.filter((x) => !existing.has(x.tid))];
         });
+        if (targetPage === 1 && !append) {
+          listRef.current?.scrollToOffset({ offset: 0, animated: false });
+        }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : '加载版面失败');
       } finally {
@@ -208,7 +212,10 @@ export default function BoardScreen() {
 
         <View style={styles.filterRow}>
           <Pressable
-            onPress={() => setOrderBy('lastpostdesc')}
+            onPress={() => {
+              setRecommendOnly(false);
+              setOrderBy('lastpostdesc');
+            }}
             style={[
               styles.filterChip,
               {
@@ -232,7 +239,10 @@ export default function BoardScreen() {
             </Text>
           </Pressable>
           <Pressable
-            onPress={() => setOrderBy('postdatedesc')}
+            onPress={() => {
+              setRecommendOnly(false);
+              setOrderBy('postdatedesc');
+            }}
             style={[
               styles.filterChip,
               {
@@ -323,6 +333,7 @@ export default function BoardScreen() {
         </View>
       ) : (
         <FlatList
+          ref={listRef}
           data={threads}
           keyExtractor={(item, idx) => `${item.tid}_${idx}`}
           contentContainerStyle={threads.length === 0 ? styles.emptyList : styles.listContent}

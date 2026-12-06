@@ -349,3 +349,20 @@ export function buildCookieHeader(session: NgaSession | null, guestJs?: string):
   }
   return parts.join('; ');
 }
+
+export function resolveSwipePageTarget(
+  dx: number,
+  vx: number,
+  currentPage: number,
+  totalPages: number
+): number | null {
+  const isSwipeNext = dx <= -64 || (dx <= -32 && vx <= -0.45);
+  const isSwipePrev = dx >= 64 || (dx >= 32 && vx >= 0.45);
+  if (isSwipeNext && currentPage < totalPages) {
+    return currentPage + 1;
+  }
+  if (isSwipePrev && currentPage > 1) {
+    return currentPage - 1;
+  }
+  return null;
+}

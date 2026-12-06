@@ -6,8 +6,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
+  Animated,
+  Dimensions,
   FlatList,
   Modal,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  PanResponder,
   Pressable,
   RefreshControl,
   StyleSheet,
@@ -19,10 +24,11 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BBCodeRenderer } from '@/components/BBCodeRenderer';
 import { ImageViewerModal } from '@/components/ImageViewerModal';
+import { getCardShadow } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
 import { extractImagesFromBbNodes, parseBbCode } from '@/services/bbcodeParser';
 import { ngaApi } from '@/services/ngaApi';
-import { formatNgaTime } from '@/services/ngaJson';
+import { formatNgaTime, resolveSwipePageTarget } from '@/services/ngaJson';
 import type { NgaPostItem, NgaThreadDetailResult } from '@/types/nga';
 
 export default function ThreadDetailScreen() {
@@ -56,6 +62,90 @@ export default function ThreadDetailScreen() {
   const [viewerVisible, setViewerVisible] = useState(false);
   const [viewerIndex, setViewerIndex] = useState(0);
   const [voteDeltas, setVoteDeltas] = useState<Record<number, number>>({});
+
+  // Auto-hiding floating HUD state
+  const hudAnim = useRef(new Animated.Value(1)).current;
+  const hudVisibleRef = useRef(true);
+  const [hudVisible, setHudVisible] = useState(true);
+  const lastScrollYRef = useRef(0);
+  const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jumpModalOpenRef = useRef(false);
+
+  // Horizontal swipe pagination indicator
+  const [swipeHint, setSwipeHint] = useState<{
+    direction: 'next' | 'prev';
+    ready: boolean;
+    atBoundary: boolean;
+  } | null>(null);
+  const swipeHintRef = useRef<{
+    direction: 'next' | 'prev';
+    ready: boolean;
+    atBoundary: boolean;
+  } | null>(null);
+
+  const clearIdleTimer = useCallback(() => {
+    if (idleTimerRef.current) {
+      clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = null;
+    }
+  }, []);
+
+  const hideHud = useCallback(() => {
+    clearIdleTimer();
+    if (!hudVisibleRef.current) return;
+    hudVisibleRef.current = false;
+    setHudVisible(false);
+    Animated.timing(hudAnim, {
+      toValue: 0,
+      duration: 210,
+      useNativeDriver: true,
+    }).start();
+  }, [clearIdleTimer, hudAnim]);
+
+  const scheduleIdleHide = useCallback(
+    (delayMs = 2200) => {
+      clearIdleTimer();
+      if (jumpModalOpenRef.current) return;
+      idleTimerRef.current = setTimeout(() => {
+        hideHud();
+      }, delayMs);
+    },
+    [clearIdleTimer, hideHud]
+  );
+
+  const showHud = useCallback(
+    (autoHide = true) => {
+      if (!hudVisibleRef.current) {
+        hudVisibleRef.current = true;
+        setHudVisible(true);
+        Animated.timing(hudAnim, {
+          toValue: 1,
+          duration: 190,
+          useNativeDriver: true,
+        }).start();
+      }
+      if (autoHide) {
+        scheduleIdleHide(2200);
+      } else {
+        clearIdleTimer();
+      }
+    },
+    [clearIdleTimer, hudAnim, scheduleIdleHide]
+  );
+
+  useEffect(() => {
+    jumpModalOpenRef.current = jumpModalVisible;
+    if (jumpModalVisible) {
+      showHud(false);
+    } else if (hudVisibleRef.current) {
+      scheduleIdleHide(2000);
+    }
+  }, [jumpModalVisible, scheduleIdleHide, showHud]);
+
+  useEffect(() => {
+    scheduleIdleHide(2400);
+    return () => clearIdleTimer();
+  }, [clearIdleTimer, scheduleIdleHide]);
 
   const loadThread = useCallback(
     async (opts: { targetPage?: number | 'e'; pidQuery?: number; opFilter?: boolean }) => {
@@ -93,6 +183,9 @@ export default function ThreadDetailScreen() {
               listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.1 });
             }, 250);
           }
+        } else {
+          lastScrollYRef.current = 0;
+          listRef.current?.scrollToOffset({ offset: 0, animated: false });
         }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : '加载帖子失败');
@@ -213,15 +306,93 @@ export default function ThreadDetailScreen() {
     });
   };
 
-  const goPage = (nextPage: number | 'e') => {
-    setTargetPid(undefined);
-    loadThread({ targetPage: nextPage, opFilter: onlyOp });
-  };
+  const goPage = useCallback(
+    (nextPage: number | 'e') => {
+      setTargetPid(undefined);
+      showHud(true);
+      loadThread({ targetPage: nextPage, opFilter: onlyOp });
+    },
+    [loadThread, onlyOp, showHud]
+  );
 
   const totalPages = detail?.totalPages || 1;
 
+  const pagerRef = useRef({ page, totalPages, loading, goPage });
+  pagerRef.current = { page, totalPages, loading, goPage };
+
+  const shouldClaimHorizontalSwipe = (gs: { x0: number; dx: number; dy: number }) => {
+    const screenW = Dimensions.get('window').width;
+    // Leave screen edges free for Android/iOS system back gesture
+    if (gs.x0 < 22 || gs.x0 > screenW - 22) return false;
+    return Math.abs(gs.dx) > 22 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.9;
+  };
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponderCapture: (_evt, gs) => shouldClaimHorizontalSwipe(gs),
+      onMoveShouldSetPanResponder: (_evt, gs) => shouldClaimHorizontalSwipe(gs),
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderMove: (_evt, gs) => {
+        if (Math.abs(gs.dx) < 20) return;
+        const { page: cur, totalPages: total } = pagerRef.current;
+        const direction: 'next' | 'prev' = gs.dx < 0 ? 'next' : 'prev';
+        const atBoundary = direction === 'next' ? cur >= total : cur <= 1;
+        const ready = !atBoundary && Math.abs(gs.dx) >= 64;
+        const prev = swipeHintRef.current;
+        if (
+          !prev ||
+          prev.direction !== direction ||
+          prev.ready !== ready ||
+          prev.atBoundary !== atBoundary
+        ) {
+          const nextHint = { direction, ready, atBoundary };
+          swipeHintRef.current = nextHint;
+          setSwipeHint(nextHint);
+        }
+      },
+      onPanResponderRelease: (_evt, gs) => {
+        swipeHintRef.current = null;
+        setSwipeHint(null);
+        const { page: cur, totalPages: total, loading: busy, goPage: navigate } = pagerRef.current;
+        if (busy) return;
+        const target = resolveSwipePageTarget(gs.dx, gs.vx, cur, total);
+        if (target !== null) {
+          navigate(target);
+        }
+      },
+      onPanResponderTerminate: () => {
+        swipeHintRef.current = null;
+        setSwipeHint(null);
+      },
+    })
+  ).current;
+
+  const handleListScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const y = e.nativeEvent.contentOffset.y;
+      const dy = y - lastScrollYRef.current;
+      lastScrollYRef.current = y;
+      if (Math.abs(dy) < 4) return;
+      if (dy > 6 && y > 24) {
+        hideHud();
+      } else if (dy < -6) {
+        showHud(true);
+      }
+    },
+    [hideHud, showHud]
+  );
+
+  const handleScrollSettle = useCallback(() => {
+    if (hudVisibleRef.current) {
+      scheduleIdleHide(2000);
+    }
+  }, [scheduleIdleHide]);
+
   return (
-    <View style={[styles.container, { backgroundColor: palette.background }]}>
+    <View
+      style={[styles.container, { backgroundColor: palette.background }]}
+      {...panResponder.panHandlers}
+    >
       <Stack.Screen
         options={{
           title: detail?.forumName || params.forumName || `帖子 #${tid}`,
@@ -293,7 +464,14 @@ export default function ThreadDetailScreen() {
           ref={listRef}
           data={detail?.posts || []}
           keyExtractor={(item, idx) => `${item.pid}_${item.lou}_${idx}`}
-          contentContainerStyle={styles.listContent}
+          contentContainerStyle={[
+            styles.listContent,
+            { paddingBottom: Math.max(88, insets.bottom + 72) },
+          ]}
+          scrollEventThrottle={16}
+          onScroll={handleListScroll}
+          onScrollEndDrag={handleScrollSettle}
+          onMomentumScrollEnd={handleScrollSettle}
           onScrollToIndexFailed={() => undefined}
           refreshControl={
             <RefreshControl
@@ -308,10 +486,11 @@ export default function ThreadDetailScreen() {
           }
           ListHeaderComponent={
             detail ? (
-              <View
+              <Pressable
+                onPress={() => showHud(true)}
                 style={[
                   styles.threadHeader,
-                  { backgroundColor: palette.surface, borderBottomColor: palette.border },
+                  { backgroundColor: palette.surface, borderBottomColor: palette.divider },
                 ]}
               >
                 <Text selectable style={[styles.threadTitle, { color: palette.text }]}>
@@ -327,7 +506,7 @@ export default function ThreadDetailScreen() {
                     </Text>
                   ) : null}
                 </View>
-              </View>
+              </Pressable>
             ) : undefined
           }
           renderItem={({ item }) => {
@@ -345,10 +524,11 @@ export default function ThreadDetailScreen() {
               <View
                 style={[
                   styles.floorCard,
+                  getCardShadow(palette, 'sm'),
                   {
                     backgroundColor: palette.card,
                     borderColor: isHighlighted ? palette.accent : palette.border,
-                    borderWidth: isHighlighted ? 2 : 1,
+                    borderWidth: isHighlighted ? 2 : StyleSheet.hairlineWidth,
                   },
                 ]}
               >
@@ -511,58 +691,171 @@ export default function ThreadDetailScreen() {
         />
       )}
 
-      {/* Bottom Sticky Pagination & Reply Bar */}
-      <View
+      {/* Live Horizontal Swipe Paging Feedback Pill */}
+      {swipeHint ? (
+        <View pointerEvents="none" style={styles.swipeHintOverlay}>
+          <View
+            style={[
+              styles.swipeHintPill,
+              getCardShadow(palette, 'md'),
+              {
+                backgroundColor: swipeHint.ready
+                  ? palette.accent
+                  : palette.isDark
+                    ? 'rgba(34, 29, 25, 0.94)'
+                    : 'rgba(255, 251, 241, 0.96)',
+                borderColor: swipeHint.ready ? palette.accent : palette.border,
+              },
+            ]}
+          >
+            <Ionicons
+              name={
+                swipeHint.atBoundary
+                  ? 'ban-outline'
+                  : swipeHint.direction === 'next'
+                    ? 'chevron-forward-circle-outline'
+                    : 'chevron-back-circle-outline'
+              }
+              size={16}
+              color={swipeHint.ready ? palette.accentText : palette.textSecondary}
+            />
+            <Text
+              style={[
+                styles.swipeHintText,
+                { color: swipeHint.ready ? palette.accentText : palette.text },
+              ]}
+            >
+              {swipeHint.atBoundary
+                ? swipeHint.direction === 'next'
+                  ? '已经是最后一页'
+                  : '已经是第 1 页'
+                : swipeHint.direction === 'next'
+                  ? swipeHint.ready
+                    ? `松手进入第 ${page + 1} 页`
+                    : `左滑翻至第 ${page + 1} 页`
+                  : swipeHint.ready
+                    ? `松手返回第 ${page - 1} 页`
+                    : `右滑返回第 ${page - 1} 页`}
+            </Text>
+          </View>
+        </View>
+      ) : null}
+
+      {/* Auto-Hiding Floating Pagination Capsule & Reply FAB */}
+      <Animated.View
+        pointerEvents={hudVisible ? 'box-none' : 'none'}
         style={[
-          styles.bottomBar,
+          styles.floatingHudWrap,
           {
-            backgroundColor: palette.surface,
-            borderTopColor: palette.border,
-            paddingBottom: Math.max(8, insets.bottom),
+            bottom: Math.max(16, insets.bottom + 12),
+            opacity: hudAnim,
+            transform: [
+              {
+                translateY: hudAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [30, 0],
+                }),
+              },
+              {
+                scale: hudAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [0.95, 1],
+                }),
+              },
+            ],
           },
         ]}
       >
-        <Pressable
-          disabled={page <= 1 || loading}
-          onPress={() => goPage(page - 1)}
-          style={[styles.pageBtn, { opacity: page <= 1 ? 0.35 : 1 }]}
+        <View
+          style={[
+            styles.floatingCapsule,
+            {
+              backgroundColor: palette.isDark
+                ? 'rgba(36, 31, 27, 0.95)'
+                : 'rgba(255, 251, 241, 0.96)',
+              borderColor: palette.border,
+              shadowColor: palette.shadowColor,
+            },
+          ]}
         >
-          <Ionicons name="chevron-back" size={18} color={palette.text} />
-          <Text style={[styles.pageBtnText, { color: palette.text }]}>上页</Text>
-        </Pressable>
+          <Pressable
+            disabled={page <= 1 || loading}
+            onPress={() => goPage(page - 1)}
+            hitSlop={6}
+            style={({ pressed }) => [
+              styles.capsuleArrowBtn,
+              {
+                backgroundColor: pressed ? palette.surfaceAlt : 'transparent',
+                opacity: page <= 1 ? 0.28 : 1,
+              },
+            ]}
+          >
+            <Ionicons name="chevron-back" size={18} color={palette.text} />
+          </Pressable>
+
+          <View style={[styles.capsuleDivider, { backgroundColor: palette.divider }]} />
+
+          <Pressable
+            onPress={() => {
+              setJumpInput(String(page));
+              setJumpModalVisible(true);
+            }}
+            style={({ pressed }) => [
+              styles.capsulePageBtn,
+              { backgroundColor: pressed ? palette.surfaceAlt : 'transparent' },
+            ]}
+          >
+            {loading && detail ? (
+              <ActivityIndicator size="small" color={palette.accent} />
+            ) : (
+              <View style={styles.capsulePageRow}>
+                <Text style={[styles.capsulePageCurrent, { color: palette.accent }]}>{page}</Text>
+                <Text style={[styles.capsulePageSep, { color: palette.textMuted }]}>/</Text>
+                <Text style={[styles.capsulePageTotal, { color: palette.textSecondary }]}>
+                  {totalPages}
+                </Text>
+              </View>
+            )}
+          </Pressable>
+
+          <View style={[styles.capsuleDivider, { backgroundColor: palette.divider }]} />
+
+          <Pressable
+            disabled={page >= totalPages || loading}
+            onPress={() => goPage(page + 1)}
+            hitSlop={6}
+            style={({ pressed }) => [
+              styles.capsuleArrowBtn,
+              {
+                backgroundColor: pressed ? palette.surfaceAlt : 'transparent',
+                opacity: page >= totalPages ? 0.28 : 1,
+              },
+            ]}
+          >
+            <Ionicons name="chevron-forward" size={18} color={palette.text} />
+          </Pressable>
+        </View>
 
         <Pressable
           onPress={() => {
-            setJumpInput(String(page));
-            setJumpModalVisible(true);
+            showHud(true);
+            handleReplyFloor(undefined);
           }}
-          style={[
-            styles.pageIndicator,
-            { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
+          style={({ pressed }) => [
+            styles.floatingReplyFab,
+            {
+              backgroundColor: palette.accent,
+              borderColor: palette.isDark
+                ? 'rgba(255, 255, 255, 0.14)'
+                : 'rgba(255, 251, 241, 0.85)',
+              shadowColor: palette.shadowColor,
+              transform: [{ scale: pressed ? 0.94 : 1 }],
+            },
           ]}
         >
-          <Text style={[styles.pageIndicatorText, { color: palette.text }]}>
-            {page} / {totalPages} 页
-          </Text>
+          <Ionicons name="create-outline" size={20} color={palette.accentText} />
         </Pressable>
-
-        <Pressable
-          disabled={page >= totalPages || loading}
-          onPress={() => goPage(page + 1)}
-          style={[styles.pageBtn, { opacity: page >= totalPages ? 0.35 : 1 }]}
-        >
-          <Text style={[styles.pageBtnText, { color: palette.text }]}>下页</Text>
-          <Ionicons name="chevron-forward" size={18} color={palette.text} />
-        </Pressable>
-
-        <Pressable
-          onPress={() => handleReplyFloor(undefined)}
-          style={[styles.replyFab, { backgroundColor: palette.accent }]}
-        >
-          <Ionicons name="create-outline" size={16} color={palette.accentText} />
-          <Text style={[styles.replyFabText, { color: palette.accentText }]}>回帖</Text>
-        </Pressable>
-      </View>
+      </Animated.View>
 
       {/* Jump To Page Modal */}
       <Modal
@@ -698,7 +991,7 @@ const styles = StyleSheet.create({
   floorCard: {
     marginHorizontal: 10,
     marginVertical: 5,
-    borderRadius: 12,
+    borderRadius: 14,
     padding: 13,
     gap: 10,
   },
@@ -821,46 +1114,98 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
   },
-  bottomBar: {
+  swipeHintOverlay: {
+    position: 'absolute',
+    top: '44%',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 20,
+  },
+  swipeHintPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    borderTopWidth: 1,
-    paddingHorizontal: 12,
-    paddingTop: 8,
-    gap: 8,
-  },
-  pageBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-  },
-  pageBtnText: {
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  pageIndicator: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 14,
+    gap: 6,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: 22,
     borderWidth: 1,
   },
-  pageIndicatorText: {
+  swipeHintText: {
     fontSize: 13,
     fontWeight: '700',
   },
-  replyFab: {
+  floatingHudWrap: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 15,
+  },
+  floatingCapsule: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 16,
+    height: 46,
+    borderRadius: 23,
+    borderWidth: 1,
+    paddingHorizontal: 5,
+    elevation: 7,
+    shadowOpacity: 0.14,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
   },
-  replyFabText: {
+  capsuleArrowBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  capsuleDivider: {
+    width: StyleSheet.hairlineWidth,
+    height: 16,
+  },
+  capsulePageBtn: {
+    minWidth: 74,
+    height: 36,
+    borderRadius: 18,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  capsulePageRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 3,
+  },
+  capsulePageCurrent: {
+    fontSize: 14.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  capsulePageSep: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  capsulePageTotal: {
     fontSize: 13,
     fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  floatingReplyFab: {
+    position: 'absolute',
+    right: 18,
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+    elevation: 8,
+    shadowOpacity: 0.18,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
   },
   modalOverlay: {
     flex: 1,

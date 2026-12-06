@@ -26,6 +26,7 @@ import {
   parseNgaJson,
   resolveBoardIconCandidates,
   resolveImageUrl,
+  resolveSwipePageTarget,
   sanitizeNgaJsonText,
 } from '../src/services/ngaJson';
 import { applyBoardOrder, createNgaStorage, type KeyValueStorage } from '../src/services/storageCore';
@@ -339,4 +340,14 @@ test('parseFavoriteBoardsPayload and applyBoardOrder preserve stid, deduplicate,
     ordered.map((b) => b.name),
     ['鸣潮', '考研讨论', '艾泽拉斯议事厅']
   );
+});
+
+test('resolveSwipePageTarget handles left/right swipe paging and bounds safely', () => {
+  assert.equal(resolveSwipePageTarget(-80, -0.2, 1, 3), 2);
+  assert.equal(resolveSwipePageTarget(-40, -0.6, 2, 3), 3);
+  assert.equal(resolveSwipePageTarget(-90, -0.8, 3, 3), null);
+  assert.equal(resolveSwipePageTarget(80, 0.2, 2, 3), 1);
+  assert.equal(resolveSwipePageTarget(40, 0.6, 2, 3), 1);
+  assert.equal(resolveSwipePageTarget(90, 0.8, 1, 3), null);
+  assert.equal(resolveSwipePageTarget(-20, -0.1, 2, 3), null);
 });
