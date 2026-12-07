@@ -548,9 +548,26 @@ export default function MessagesScreen() {
                       {isUnread ? (
                         <View style={[styles.unreadDot, { backgroundColor: palette.accent }]} />
                       ) : null}
-                      <Text style={[styles.notiAuthor, subtleOutline, { color: palette.accent }]}>
-                        {item.kind === 'approbation' ? '有坛友' : item.authorName}
-                      </Text>
+                      <Pressable
+                        disabled={item.kind === 'approbation' || !item.authorId || item.authorId <= 0}
+                        onPress={(e) => {
+                          e.stopPropagation();
+                          if (item.authorId > 0 && item.kind !== 'approbation') {
+                            router.push({
+                              pathname: '/user/[uid]',
+                              params: {
+                                uid: String(item.authorId),
+                                username: item.authorName,
+                              },
+                            });
+                          }
+                        }}
+                        hitSlop={6}
+                      >
+                        <Text style={[styles.notiAuthor, subtleOutline, { color: palette.accent }]}>
+                          {item.kind === 'approbation' ? '有坛友' : item.authorName}
+                        </Text>
+                      </Pressable>
                       <Text style={[styles.notiVerb, subtleOutline, { color: palette.textSecondary }]}>
                         {kindLabel}
                       </Text>
@@ -628,9 +645,28 @@ export default function MessagesScreen() {
                       <View style={[styles.unreadDot, { backgroundColor: '#F03E2F' }]} />
                     ) : null}
                     <Ionicons name="mail-outline" size={14} color={palette.accent} />
-                    <Text style={[styles.notiAuthor, subtleOutline, { color: palette.accent }]} numberOfLines={1}>
-                      {item.lastFromUsername}
-                    </Text>
+                    <Pressable
+                      disabled={(item.lastFromUid || item.fromUid) <= 0}
+                      onPress={(e) => {
+                        e.stopPropagation();
+                        const targetUid = item.lastFromUid > 0 ? item.lastFromUid : item.fromUid;
+                        if (targetUid > 0) {
+                          router.push({
+                            pathname: '/user/[uid]',
+                            params: {
+                              uid: String(targetUid),
+                              username: item.lastFromUsername || item.fromUsername,
+                            },
+                          });
+                        }
+                      }}
+                      hitSlop={6}
+                      style={{ flexShrink: 1 }}
+                    >
+                      <Text style={[styles.notiAuthor, subtleOutline, { color: palette.accent }]} numberOfLines={1}>
+                        {item.lastFromUsername}
+                      </Text>
+                    </Pressable>
                   </View>
                   <Text style={[styles.notiTime, subtleOutline, { color: palette.textMuted }]}>
                     {formatNgaTime(item.lastModify)}

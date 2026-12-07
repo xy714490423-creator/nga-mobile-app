@@ -1,5 +1,8 @@
 package cn.nga.mobileclient.nativetools
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -56,6 +59,14 @@ class NgaNativeToolsModule : Module() {
         0.5
       }
     }
+
+    AsyncFunction("copyToClipboardAsync") { text: String ->
+      val ctx = appContext.reactContext ?: return@AsyncFunction false
+      val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        ?: return@AsyncFunction false
+      clipboard.setPrimaryClip(ClipData.newPlainText("nga", text))
+      true
+    }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("cancelApkDownloadAsync") {
       downloadCancelled.set(true)

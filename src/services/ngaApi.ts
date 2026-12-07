@@ -1718,10 +1718,36 @@ export const ngaApi = {
     session: NgaSession,
     page = 1
   ): Promise<NgaThreadListResult> {
+    return this.fetchUserThreads(session.uid, session, page);
+  },
+
+  async fetchUserThreads(
+    uid: string | number,
+    session?: NgaSession | null,
+    page = 1
+  ): Promise<NgaThreadListResult> {
     const payload = await requestNga('/thread.php', {
       method: 'GET',
       query: {
-        authorid: session.uid,
+        authorid: uid,
+        page,
+        __output: 11,
+      },
+      session,
+    });
+    return parseThreadListPayload(payload, 0);
+  },
+
+  async fetchUserReplies(
+    uid: string | number,
+    session?: NgaSession | null,
+    page = 1
+  ): Promise<NgaThreadListResult> {
+    const payload = await requestNga('/thread.php', {
+      method: 'GET',
+      query: {
+        searchpost: 1,
+        authorid: uid,
         page,
         __output: 11,
       },
@@ -1884,6 +1910,7 @@ export const ngaApi = {
       ipLoc: u.ipLoc ? unescapeNgaHtml(String(u.ipLoc)) : undefined,
       sign: u.sign ? unescapeNgaHtml(String(u.sign)) : undefined,
       honor: u.honor ? unescapeNgaHtml(String(u.honor)) : undefined,
+      muteTime: Number(u.muteTime ?? u.mute_time ?? 0) || 0,
     };
   },
 

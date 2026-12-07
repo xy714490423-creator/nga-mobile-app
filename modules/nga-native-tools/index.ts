@@ -16,6 +16,7 @@ interface NgaNativeToolsNative {
   setAppBrightnessAsync(value: number): Promise<boolean>;
   restoreSystemBrightnessAsync(): Promise<boolean>;
   getSystemBrightnessAsync(): Promise<number>;
+  copyToClipboardAsync(text: string): Promise<boolean>;
   downloadApkAsync(url: string, fileName: string): Promise<ApkDownloadResult>;
   cancelApkDownloadAsync(): Promise<boolean>;
   canRequestPackageInstallsAsync(): Promise<boolean>;
@@ -56,6 +57,15 @@ export async function getSystemBrightness(): Promise<number> {
     return Number.isFinite(val) ? Math.max(0.02, Math.min(1, val)) : 0.5;
   } catch {
     return 0.5;
+  }
+}
+
+export async function copyTextNative(text: string): Promise<boolean> {
+  if (!nativeModule?.copyToClipboardAsync) return false;
+  try {
+    return await nativeModule.copyToClipboardAsync(text);
+  } catch {
+    return false;
   }
 }
 

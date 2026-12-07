@@ -57,6 +57,7 @@ import {
   isNewerRelease,
   normalizeMirrorPrefix,
   parseManifestPayload,
+  pickNewestManifestCandidate,
 } from '../src/services/updater';
 import { applyBoardOrder, createNgaStorage, getBjtDayKey, type KeyValueStorage } from '../src/services/storageCore';
 
@@ -949,4 +950,34 @@ test('parsePmDetailPayload reads NGA nested data[0].allmsgs, allUsers fallback, 
   assert.equal(res.messages[1].fromUsername, '小明');
   assert.equal(res.messages[1].content, '收到啦，谢谢！');
   assert.equal(res.participants.length, 2);
+});
+
+test('pickNewestManifestCandidate chooses highest version across concurrent updater sources', () => {
+  const chosen = pickNewestManifestCandidate([
+    {
+      sourceLabel: 'jsDelivr 国内 CDN',
+      manifest: {
+        version: '1.1.8',
+        versionCode: 18,
+        tag: 'v1.1.8',
+        apkName: 'nga-mobile-app-v1.1.8.apk',
+        githubUrl: 'https://github.com/a/b/v1.1.8.apk',
+      },
+    },
+    {
+      sourceLabel: 'gh-proxy 实时节点',
+      manifest: {
+        version: '1.1.9',
+        versionCode: 19,
+        tag: 'v1.1.9',
+        apkName: 'nga-mobile-app-v1.1.9.apk',
+        sha256: 'DEADBEEF',
+        githubUrl: 'https://github.com/a/b/v1.1.9.apk',
+      },
+    },
+  ]);
+  assert.ok(chosen);
+  assert.equal(chosen.manifest.version, '1.1.9');
+  assert.equal(chosen.manifest.versionCode, 19);
+  assert.equal(chosen.sourceLabel, 'gh-proxy 实时节点');
 });

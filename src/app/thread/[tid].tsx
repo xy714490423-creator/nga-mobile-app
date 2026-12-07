@@ -60,6 +60,8 @@ export default function ThreadDetailScreen() {
     page?: string;
     subject?: string;
     forumName?: string;
+    authorid?: string;
+    authorName?: string;
   }>();
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -71,11 +73,15 @@ export default function ThreadDetailScreen() {
   const tid = Number(params.tid || 0);
   const initialPid = params.pid ? Number(params.pid) : undefined;
   const initialPage = params.page ? Math.max(1, Number(params.page) || 1) : 1;
+  const initialFilterUid = params.authorid ? Number(params.authorid) || 0 : 0;
+  const initialFilterName = params.authorName ? decodeURIComponent(params.authorName) : '';
 
   const listRef = useRef<RNFlatList<NgaPostItem>>(null);
   const [detail, setDetail] = useState<NgaThreadDetailResult | null>(null);
   const [page, setPage] = useState(initialPage);
   const [onlyOp, setOnlyOp] = useState(false);
+  const [filterAuthorId, setFilterAuthorId] = useState<number>(initialFilterUid);
+  const [filterAuthorName, setFilterAuthorName] = useState<string>(initialFilterName);
   const [isFavorited, setIsFavorited] = useState(false);
   const [favoritedFolderId, setFavoritedFolderId] = useState<string | null>(null);
   const [favorFolders, setFavorFolders] = useState<NgaFavorFolder[]>([]);
@@ -182,16 +188,27 @@ export default function ThreadDetailScreen() {
       targetPage?: number | 'e';
       pidQuery?: number;
       opFilter?: boolean;
+      authorFilterId?: number;
       scrollToBottom?: boolean;
     }) => {
       setLoading(true);
       setErrorMsg(null);
       try {
+        const effectiveAuthorId =
+          opts.authorFilterId !== undefined
+            ? opts.authorFilterId > 0
+              ? opts.authorFilterId
+              : undefined
+            : opts.opFilter
+              ? detail?.authorid || undefined
+              : filterAuthorId > 0
+                ? filterAuthorId
+                : undefined;
         const res = await ngaApi.fetchThreadDetail({
           tid,
           pid: opts.pidQuery,
           page: opts.pidQuery ? undefined : opts.targetPage ?? 1,
-          authorid: opts.opFilter && detail?.authorid ? detail.authorid : undefined,
+          authorid: effectiveAuthorId,
           session,
         });
         setDetail(res);
@@ -232,7 +249,26 @@ export default function ThreadDetailScreen() {
         setLoading(false);
       }
     },
-    [tid, session, detail?.authorid, params.forumName, recordHistory]
+    [tid, session, detail?.authorid, filterAuthorId, params.forumName, recordHistory]
+  );
+
+  const openUserProfile = useCallback(
+    (targetUid: number, targetName?: string, targetAvatar?: string) => {
+      if (!targetUid || targetUid <= 0) {
+        Alert.alert('匿名用户', '该楼层为匿名发言，无法查看个人资料。');
+        return;
+      }
+      router.push({
+        pathname: '/user/[uid]',
+        params: {
+          uid: String(targetUid),
+          username: targetName || `UID:${targetUid}`,
+          avatar: targetAvatar || '',
+          fromTid: tid > 0 ? String(tid) : '',
+        },
+      });
+    },
+    [router, tid]
   );
 
   useEffect(() => {
@@ -656,6 +692,20 @@ export default function ThreadDetailScreen() {
                     <Text style={[styles.opFilterTag, { color: palette.accent }]}>
                       已开启只看楼主
                     </Text>
+                  ) : filterAuthorId > 0 ? (
+                    <Pressable
+                      onPress={(e) => {
+                        e.stopPropagation();
+                        setFilterAuthorId(0);
+                        setFilterAuthorName('');
+                        loadThread({ targetPage: 1, authorFilterId: 0 });
+                      }}
+                      hitSlop={6}
+                    >
+                      <Text style={[styles.opFilterTag, { color: palette.accent }]}>
+                        只看 {filterAuthorName || `UID:${filterAuthorId}`} · 点击清除
+                      </Text>
+                    </Pressable>
                   ) : null}
                 </View>
               </Pressable>
@@ -686,46 +736,53 @@ export default function ThreadDetailScreen() {
               >
                 {/* Floor Header */}
                 <View style={styles.floorHeader}>
-                  {item.avatar ? (
-                    <ExpoImage
-                      source={{ uri: item.avatar, headers: { Referer: 'https://bbs.nga.cn/' } }}
-                      style={styles.avatar}
-                      contentFit="cover"
-                      cachePolicy="memory-disk"
-                    />
-                  ) : (
-                    <View
-                      style={[styles.avatarFallback, { backgroundColor: palette.surfaceAlt }]}
-                    >
-                      <Text style={{ color: palette.textSecondary, fontWeight: '700', fontSize: 13 }}>
-                        {item.author.slice(0, 1).toUpperCase()}
-                      </Text>
-                    </View>
-                  )}
-
-                  <View style={styles.floorAuthorBox}>
-                    <View style={styles.authorNameLine}>
-                      <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.authorName, textOutline, { color: palette.text }]} numberOfLines={1}>
-                        {item.author}
-                      </Text>
-                      {isOp ? (
-                        <View style={[styles.opBadge, { backgroundColor: palette.badgeOp }]}>
-                          <Text {...ANDROID_SAFE_TEXT_PROPS} style={styles.opBadgeText}>楼主</Text>
-                        </View>
-                      ) : null}
-                      {cleanHonorLabel(item.authorGroup) ? (
-                        <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.groupTag, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
-                          {cleanHonorLabel(item.authorGroup)}
+                  <Pressable
+                    onPress={() => openUserProfile(item.authorid, item.author, item.avatar)}
+                    style={({ pressed }) => [
+                      { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, opacity: pressed ? 0.72 : 1 },
+                    ]}
+                  >
+                    {item.avatar ? (
+                      <ExpoImage
+                        source={{ uri: item.avatar, headers: { Referer: 'https://bbs.nga.cn/' } }}
+                        style={styles.avatar}
+                        contentFit="cover"
+                        cachePolicy="memory-disk"
+                      />
+                    ) : (
+                      <View
+                        style={[styles.avatarFallback, { backgroundColor: palette.surfaceAlt }]}
+                      >
+                        <Text style={{ color: palette.textSecondary, fontWeight: '700', fontSize: 13 }}>
+                          {item.author.slice(0, 1).toUpperCase()}
                         </Text>
-                      ) : null}
+                      </View>
+                    )}
+
+                    <View style={styles.floorAuthorBox}>
+                      <View style={styles.authorNameLine}>
+                        <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.authorName, textOutline, { color: palette.text }]} numberOfLines={1}>
+                          {item.author}
+                        </Text>
+                        {isOp ? (
+                          <View style={[styles.opBadge, { backgroundColor: palette.badgeOp }]}>
+                            <Text {...ANDROID_SAFE_TEXT_PROPS} style={styles.opBadgeText}>楼主</Text>
+                          </View>
+                        ) : null}
+                        {cleanHonorLabel(item.authorGroup) ? (
+                          <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.groupTag, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
+                            {cleanHonorLabel(item.authorGroup)}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <Text style={[styles.floorSub, subtleOutline, { color: palette.textMuted }]}>
+                        {item.postdate || formatNgaTime(item.postTimestamp)}
+                        {formatClientLabel(item.fromClient)
+                          ? ` · ${formatClientLabel(item.fromClient)}`
+                          : ''}
+                      </Text>
                     </View>
-                    <Text style={[styles.floorSub, subtleOutline, { color: palette.textMuted }]}>
-                      {item.postdate || formatNgaTime(item.postTimestamp)}
-                      {formatClientLabel(item.fromClient)
-                        ? ` · ${formatClientLabel(item.fromClient)}`
-                        : ''}
-                    </Text>
-                  </View>
+                  </Pressable>
 
                   <View style={[styles.louPill, { backgroundColor: palette.surfaceAlt }]}>
                     <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.louText, { color: palette.textSecondary }]}>
@@ -800,9 +857,15 @@ export default function ThreadDetailScreen() {
                         key={`cm_${cm.pid}_${ci}`}
                         style={[styles.commentRow, { borderTopColor: palette.border }]}
                       >
-                        <Text style={[styles.commentAuthor, { color: palette.accent }]}>
-                          {cm.author} · {cm.postdate}
-                        </Text>
+                        <Pressable
+                          onPress={() => openUserProfile(cm.authorid, cm.author, cm.avatar)}
+                          hitSlop={4}
+                          style={{ alignSelf: 'flex-start' }}
+                        >
+                          <Text style={[styles.commentAuthor, { color: palette.accent }]}>
+                            {cm.author} · {cm.postdate}
+                          </Text>
+                        </Pressable>
                         <BBCodeRenderer
                           content={cm.content}
                           attachBaseUrl={detail?.attachBaseUrl}

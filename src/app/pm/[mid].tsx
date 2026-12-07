@@ -117,6 +117,21 @@ export default function PmDetailScreen() {
 
   const titleText = detail?.subject || params.subject || `私信 #${mid}`;
 
+  const openUserProfile = (uid: number, username?: string, avatar?: string) => {
+    if (!uid || uid <= 0) {
+      Alert.alert('系统通知', '系统发送的站内通知无个人主页。');
+      return;
+    }
+    router.push({
+      pathname: '/user/[uid]',
+      params: {
+        uid: String(uid),
+        username: username || `UID:${uid}`,
+        avatar: avatar || '',
+      },
+    });
+  };
+
   return (
     <KeyboardAvoidingView
       style={[styles.container, { backgroundColor: 'transparent' }]}
@@ -147,13 +162,33 @@ export default function PmDetailScreen() {
           ]}
         >
           <Ionicons name="people-outline" size={14} color={palette.textSecondary} />
-          <Text
-            {...ANDROID_SAFE_TEXT_PROPS}
-            style={[styles.participantsText, subtleOutline, { color: palette.textSecondary }]}
-            numberOfLines={1}
-          >
-            参与者：{detail.participants.map((p) => p.username).join('、')}
-          </Text>
+          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
+            <Text
+              {...ANDROID_SAFE_TEXT_PROPS}
+              style={[styles.participantsText, subtleOutline, { color: palette.textSecondary, flex: 0 }]}
+            >
+              参与者：
+            </Text>
+            {detail.participants.map((p, pi) => (
+              <Pressable
+                key={`part_${p.uid}_${pi}`}
+                onPress={() => openUserProfile(p.uid, p.username, p.avatar)}
+                hitSlop={4}
+              >
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[
+                    styles.participantsText,
+                    subtleOutline,
+                    { color: p.uid > 0 ? palette.accent : palette.textSecondary, flex: 0, fontWeight: p.uid > 0 ? '700' : '400' },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {p.username}{pi < detail.participants.length - 1 ? '、' : ''}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
           {page > 1 || detail.hasNextPage ? (
             <View style={styles.pageControls}>
               {page > 1 ? (
@@ -226,20 +261,25 @@ export default function PmDetailScreen() {
             return (
               <View style={[styles.msgRow, isMine && styles.msgRowMine]}>
                 {!isMine ? (
-                  item.avatar ? (
-                    <ExpoImage
-                      source={{ uri: item.avatar, headers: { Referer: 'https://bbs.nga.cn/' } }}
-                      style={styles.avatar}
-                      contentFit="cover"
-                      cachePolicy="memory-disk"
-                    />
-                  ) : (
-                    <View style={[styles.avatarFallback, { backgroundColor: palette.surfaceAlt }]}>
-                      <Text style={{ color: palette.textSecondary, fontWeight: '700', fontSize: 12 }}>
-                        {item.fromUsername.slice(0, 1).toUpperCase()}
-                      </Text>
-                    </View>
-                  )
+                  <Pressable
+                    onPress={() => openUserProfile(item.fromUid, item.fromUsername, item.avatar)}
+                    style={({ pressed }) => ({ opacity: pressed ? 0.72 : 1 })}
+                  >
+                    {item.avatar ? (
+                      <ExpoImage
+                        source={{ uri: item.avatar, headers: { Referer: 'https://bbs.nga.cn/' } }}
+                        style={styles.avatar}
+                        contentFit="cover"
+                        cachePolicy="memory-disk"
+                      />
+                    ) : (
+                      <View style={[styles.avatarFallback, { backgroundColor: palette.surfaceAlt }]}>
+                        <Text style={{ color: palette.textSecondary, fontWeight: '700', fontSize: 12 }}>
+                          {item.fromUsername.slice(0, 1).toUpperCase()}
+                        </Text>
+                      </View>
+                    )}
+                  </Pressable>
                 ) : null}
 
                 <View
@@ -257,17 +297,23 @@ export default function PmDetailScreen() {
                   ]}
                 >
                   <View style={styles.bubbleMeta}>
-                    <Text
-                      {...ANDROID_SAFE_TEXT_PROPS}
-                      style={[
-                        styles.bubbleAuthor,
-                        subtleOutline,
-                        { color: isMine ? palette.accent : palette.text },
-                      ]}
-                      numberOfLines={1}
+                    <Pressable
+                      onPress={() => openUserProfile(item.fromUid, item.fromUsername, item.avatar)}
+                      hitSlop={6}
+                      style={{ flexShrink: 1 }}
                     >
-                      {item.fromUsername}
-                    </Text>
+                      <Text
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        style={[
+                          styles.bubbleAuthor,
+                          subtleOutline,
+                          { color: isMine ? palette.accent : item.fromUid > 0 ? palette.accent : palette.text },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {item.fromUsername}
+                      </Text>
+                    </Pressable>
                     <Text style={[styles.bubbleTime, subtleOutline, { color: palette.textMuted }]}>
                       {formatNgaTime(item.time)}
                     </Text>

@@ -195,58 +195,108 @@ export default function ProfileScreen() {
         {session ? (
           <>
             <View style={styles.userRow}>
-              {profile?.avatar || session.avatar ? (
-                <ExpoImage
-                  source={{ uri: profile?.avatar || session.avatar }}
-                  style={[styles.avatar, { borderWidth: 2, borderColor: palette.accentSoft }]}
-                  contentFit="cover"
-                  cachePolicy="memory-disk"
-                />
-              ) : (
-                <View style={[styles.avatarPlaceholder, { backgroundColor: palette.accentSoft }]}>
-                  <Ionicons name="person" size={28} color={palette.accent} />
+              <Pressable
+                onPress={() =>
+                  router.push({
+                    pathname: '/user/[uid]',
+                    params: {
+                      uid: String(session.uid),
+                      username: profile?.username || session.username || `UID:${session.uid}`,
+                      avatar: profile?.avatar || session.avatar || '',
+                    },
+                  })
+                }
+                style={({ pressed }) => [
+                  { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 12, opacity: pressed ? 0.72 : 1 },
+                ]}
+              >
+                {profile?.avatar || session.avatar ? (
+                  <ExpoImage
+                    source={{ uri: profile?.avatar || session.avatar }}
+                    style={[styles.avatar, { borderWidth: 2, borderColor: palette.accentSoft }]}
+                    contentFit="cover"
+                    cachePolicy="memory-disk"
+                  />
+                ) : (
+                  <View style={[styles.avatarPlaceholder, { backgroundColor: palette.accentSoft }]}>
+                    <Ionicons name="person" size={28} color={palette.accent} />
+                  </View>
+                )}
+                <View style={styles.userInfo}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                    <Text style={[styles.userName, { color: palette.text }]} numberOfLines={1}>
+                      {profile?.username || session.username || `UID ${session.uid}`}
+                    </Text>
+                    <Ionicons name="chevron-forward" size={16} color={palette.textMuted} />
+                  </View>
+                  <Text style={[styles.userSub, { color: palette.textSecondary }]}>
+                    UID: {session.uid}
+                    {profile?.group ? ` · ${profile.group}` : ''}
+                    {profile?.ipLoc ? ` · IP属地: ${profile.ipLoc}` : ''}
+                  </Text>
                 </View>
-              )}
-              <View style={styles.userInfo}>
-                <Text style={[styles.userName, { color: palette.text }]}>
-                  {profile?.username || session.username || `UID ${session.uid}`}
-                </Text>
-                <Text style={[styles.userSub, { color: palette.textSecondary }]}>
-                  UID: {session.uid}
-                  {profile?.group ? ` · ${profile.group}` : ''}
-                  {profile?.ipLoc ? ` · IP属地: ${profile.ipLoc}` : ''}
-                </Text>
-              </View>
+              </Pressable>
               <Pressable onPress={refreshProfile} hitSlop={8}>
                 <Ionicons name="refresh-outline" size={20} color={palette.textMuted} />
               </Pressable>
             </View>
 
             <View style={[styles.statsRow, { borderTopColor: palette.border }]}>
-              <View style={styles.statItem}>
+              <Pressable
+                onPress={() =>
+                  router.push({
+                    pathname: '/user/[uid]',
+                    params: {
+                      uid: String(session.uid),
+                      username: profile?.username || session.username || `UID:${session.uid}`,
+                      avatar: profile?.avatar || session.avatar || '',
+                      tab: 'threads',
+                    },
+                  })
+                }
+                style={({ pressed }) => [styles.statItem, { opacity: pressed ? 0.65 : 1 }]}
+              >
                 <Text style={[styles.statValue, { color: palette.text }]}>
                   {profile?.posts ?? '-'}
                 </Text>
                 <Text style={[styles.statLabel, { color: palette.textMuted }]}>发帖数</Text>
-              </View>
-              <View style={styles.statItem}>
+              </Pressable>
+              <Pressable
+                onPress={() =>
+                  router.push({
+                    pathname: '/user/[uid]',
+                    params: {
+                      uid: String(session.uid),
+                      username: profile?.username || session.username || `UID:${session.uid}`,
+                      avatar: profile?.avatar || session.avatar || '',
+                    },
+                  })
+                }
+                style={({ pressed }) => [styles.statItem, { opacity: pressed ? 0.65 : 1 }]}
+              >
                 <Text style={[styles.statValue, { color: palette.text }]}>
                   {profile?.rvrc !== undefined ? (profile.rvrc / 10).toFixed(1) : '-'}
                 </Text>
                 <Text style={[styles.statLabel, { color: palette.textMuted }]}>威望</Text>
-              </View>
-              <View style={styles.statItem}>
+              </Pressable>
+              <Pressable
+                onPress={() => router.navigate('/(tabs)/history')}
+                style={({ pressed }) => [styles.statItem, { opacity: pressed ? 0.65 : 1 }]}
+              >
                 <Text style={[styles.statValue, { color: palette.text }]}>
                   {history.length}
                 </Text>
                 <Text style={[styles.statLabel, { color: palette.textMuted }]}>本地历史</Text>
-              </View>
-              <View style={styles.statItem}>
+              </Pressable>
+              <Pressable
+                onPress={() => router.navigate('/(tabs)')}
+                style={({ pressed }) => [styles.statItem, { opacity: pressed ? 0.65 : 1 }]}
+              >
                 <Text style={[styles.statValue, { color: palette.text }]}>
                   {pinnedBoards.length}
                 </Text>
                 <Text style={[styles.statLabel, { color: palette.textMuted }]}>收藏版面</Text>
-              </View>
+              </Pressable>
             </View>
 
             <View style={styles.accountBtns}>

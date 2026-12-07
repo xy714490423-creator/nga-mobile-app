@@ -39,6 +39,7 @@ function RootNavigator() {
         <Stack.Screen name="board/[fid]" options={{ title: '版面主题' }} />
         <Stack.Screen name="thread/[tid]" options={{ title: '帖子详情' }} />
         <Stack.Screen name="pm/[mid]" options={{ title: '私信对话' }} />
+        <Stack.Screen name="user/[uid]" options={{ title: '用户详情' }} />
         <Stack.Screen name="login" options={{ title: '登录 NGA 账号' }} />
         <Stack.Screen name="compose" options={{ title: '发表内容' }} />
       </Stack>

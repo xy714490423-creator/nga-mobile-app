@@ -20,6 +20,7 @@ export interface NgaUserProfile {
   ipLoc?: string;
   sign?: string;
   honor?: string;
+  muteTime?: number;
 }
 
 export interface NgaSubForum {

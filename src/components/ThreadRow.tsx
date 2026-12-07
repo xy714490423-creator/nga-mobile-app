@@ -1,5 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
+import { useRouter } from 'expo-router';
 import React, { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View, type ImageStyle, type StyleProp } from 'react-native';
 
@@ -63,6 +64,7 @@ export function ThreadRow({
   onRemove,
   removeLabel = '移除',
 }: ThreadRowProps) {
+  const router = useRouter();
   const { palette, fontScale } = useApp();
   const isHot = item.replies >= 100;
   const hasBadges = Boolean(item.isTopped || item.isDigest || item.isCollection || item.isLocked);
@@ -180,16 +182,36 @@ export function ThreadRow({
 
       <View style={styles.metaRow}>
         <View style={styles.metaLeft}>
-          <View style={[styles.authorDot, { backgroundColor: palette.surfaceAlt }]}>
-            <Ionicons name="person" size={9} color={palette.textMuted} />
-          </View>
-          <Text
-            {...ANDROID_SAFE_TEXT_PROPS}
-            style={[styles.metaText, subtleOutline, { color: palette.textSecondary }]}
-            numberOfLines={1}
+          <Pressable
+            disabled={!item.authorid || item.authorid <= 0}
+            onPress={(e) => {
+              e.stopPropagation();
+              if (item.authorid > 0) {
+                router.push({
+                  pathname: '/user/[uid]',
+                  params: {
+                    uid: String(item.authorid),
+                    username: item.author,
+                  },
+                });
+              }
+            }}
+            hitSlop={6}
+            style={({ pressed }) => [
+              { flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 1, opacity: pressed ? 0.65 : 1 },
+            ]}
           >
-            {item.author}
-          </Text>
+            <View style={[styles.authorDot, { backgroundColor: palette.surfaceAlt }]}>
+              <Ionicons name="person" size={9} color={palette.textMuted} />
+            </View>
+            <Text
+              {...ANDROID_SAFE_TEXT_PROPS}
+              style={[styles.metaText, subtleOutline, { color: palette.textSecondary }]}
+              numberOfLines={1}
+            >
+              {item.author}
+            </Text>
+          </Pressable>
           <Text style={[styles.dot, subtleOutline, { color: palette.textMuted }]}>·</Text>
           <Text style={[styles.metaTime, subtleOutline, { color: palette.textMuted }]}>
             {formatNgaTime(item.lastpost || item.postdate)}
