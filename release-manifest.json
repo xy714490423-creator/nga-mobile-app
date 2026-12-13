@@ -1,11 +1,11 @@
 {
-  "version": "1.1.9",
-  "versionCode": 19,
-  "tag": "v1.1.9",
-  "apkName": "nga-mobile-app-v1.1.9.apk",
-  "apkSize": 41516442,
-  "sha256": "796FBA37B2D27DE653677648C5ED4C0F5A508B7C239B9E8336E23DE356A5BF66",
-  "githubUrl": "https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.1.9/nga-mobile-app-v1.1.9.apk",
-  "publishedAt": "2026-12-07T10:42:02.359Z",
-  "notes": "NGA 玩家社区 v1.1.9（arm64-v8a，原位覆盖升级）"
+  "version": "1.2.0",
+  "versionCode": 20,
+  "tag": "v1.2.0",
+  "apkName": "nga-mobile-app-v1.2.0.apk",
+  "apkSize": 41529842,
+  "sha256": "C5EB413828954BE189A119089D6400158F04ACCE7558BD114C0D2404F2BAEF3D",
+  "githubUrl": "https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.2.0/nga-mobile-app-v1.2.0.apk",
+  "publishedAt": "2026-12-13T04:57:45.124Z",
+  "notes": "• 帖内回复滑到底部时，底部的设置、翻页和回帖按钮会自动弹出并保持显示，不再需要往回滑才能点\n• 保留原有左右滑动翻页的同时，新增上下拉翻页：在当前页底部继续上拉可进入下一页，在第 2 页及以上顶部继续下拉可返回上一页\n• 帖内刷新改为在最末页底部继续上拉触发，追新回复更顺手，也不再和顶部下拉翻页冲突\n• 帖内左下角阅读设置新增「下拉回上一页落点」选项，可自由选择回到上一页底部或顶部\n• 优化应用内在线更新弹窗，默认折叠下载线路，留出更大空间完整展示每一次更新内容"
 }
