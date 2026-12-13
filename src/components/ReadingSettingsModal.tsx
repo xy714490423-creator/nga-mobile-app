@@ -32,7 +32,15 @@ interface ReadingSettingsModalProps {
 
 export function ReadingSettingsModal({ visible, onClose }: ReadingSettingsModalProps) {
   const insets = useSafeAreaInsets();
-  const { palette, fontScale, setFontScale, appBrightness, setAppBrightness } = useApp();
+  const {
+    palette,
+    fontScale,
+    setFontScale,
+    appBrightness,
+    setAppBrightness,
+    prevPageLanding,
+    setPrevPageLanding,
+  } = useApp();
   const textOutline = getTextOutlineStyle(palette, 'normal');
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
 
@@ -97,7 +105,7 @@ export function ReadingSettingsModal({ visible, onClose }: ReadingSettingsModalP
                     阅读显示设置
                   </Text>
                   <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.subtitle, subtleOutline, { color: palette.textMuted }]}>
-                    实时调节背后帖子字号与 App 独立亮度
+                    调节字号、独立亮度与下拉翻页落点
                   </Text>
                 </View>
               </View>
@@ -195,6 +203,64 @@ export function ReadingSettingsModal({ visible, onClose }: ReadingSettingsModalP
                   {followSystem
                     ? '当前跟随系统亮度，拖动滑块即可切换独立控制'
                     : `当前独立亮度 ${Math.round(displayBrightness * 100)}% · 切出 App 自动恢复系统亮度`}
+                </Text>
+              </View>
+            </View>
+
+            {/* Previous-Page Landing Position when Pulling Down at Top */}
+            <View style={[styles.section, { borderTopColor: palette.divider }]}>
+              <View style={styles.sectionHeader}>
+                <View style={styles.sectionTitleRow}>
+                  <Ionicons name="swap-vertical-outline" size={16} color={palette.accent} />
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionLabel, subtleOutline, { color: palette.text }]}>
+                    下拉回上一页落点
+                  </Text>
+                </View>
+                <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.valueBadge, textOutline, { color: palette.accent }]}>
+                  {prevPageLanding === 'bottom' ? '上一页底部' : '上一页顶部'}
+                </Text>
+              </View>
+
+              <View style={styles.presetRow}>
+                {(
+                  [
+                    { key: 'bottom', label: '上一页底部（连贯阅读）' },
+                    { key: 'top', label: '上一页顶部（从头浏览）' },
+                  ] as const
+                ).map((opt) => {
+                  const active = prevPageLanding === opt.key;
+                  return (
+                    <Pressable
+                      key={opt.key}
+                      onPress={() => setPrevPageLanding(opt.key).catch(() => undefined)}
+                      style={[
+                        styles.presetChip,
+                        {
+                          backgroundColor: active ? palette.accent : palette.surfaceAlt,
+                          borderColor: active ? palette.accent : palette.glassBorder,
+                        },
+                      ]}
+                    >
+                      <Text
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        style={[
+                          styles.presetText,
+                          {
+                            color: active ? palette.accentText : palette.textSecondary,
+                            fontSize: 12.5,
+                          },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <View style={styles.hintRow}>
+                <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.hintText, subtleOutline, { color: palette.textMuted }]}>
+                  在第 2 页及以上触顶下拉返回上一页时的默认定位；最末页触底上拉可刷新最新回复
                 </Text>
               </View>
             </View>

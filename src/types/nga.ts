@@ -207,3 +207,5 @@ export interface NgaHistoryItem {
 }
 
 export type ThemePreference = 'auto' | 'light' | 'dark';
+
+export type PrevPageLanding = 'bottom' | 'top';

@@ -8,7 +8,7 @@ import {
   DEFAULT_FONT_SCALE,
   type BackgroundPreference,
 } from '../constants/ngaTheme';
-import type { NgaHistoryItem, NgaSession, ThemePreference } from '../types/nga';
+import type { NgaHistoryItem, NgaSession, PrevPageLanding, ThemePreference } from '../types/nga';
 
 export interface KeyValueStorage {
   getItem(key: string): Promise<string | null>;
@@ -32,6 +32,7 @@ const KEYS = {
   APP_BRIGHTNESS: 'nga_app_brightness_v1',
   UPDATE_CUSTOM_MIRROR: 'nga_app_update_custom_mirror_v1',
   SUBFORUM_FILTERS: 'nga_app_subforum_filters_v1',
+  PREV_PAGE_LANDING: 'nga_app_prev_page_landing_v1',
 } as const;
 
 export function getBjtDayKey(nowMs = Date.now()): string {
@@ -292,6 +293,15 @@ export function createNgaStorage(adapter: KeyValueStorage) {
       const all = await this.loadSubForumHiddenMap();
       all[boardKey] = hiddenKeys;
       await adapter.setItem(KEYS.SUBFORUM_FILTERS, JSON.stringify(all));
+    },
+
+    async loadPrevPageLanding(): Promise<PrevPageLanding> {
+      const raw = await adapter.getItem(KEYS.PREV_PAGE_LANDING);
+      return raw === 'top' ? 'top' : 'bottom';
+    },
+
+    async savePrevPageLanding(pref: PrevPageLanding): Promise<void> {
+      await adapter.setItem(KEYS.PREV_PAGE_LANDING, pref === 'top' ? 'top' : 'bottom');
     },
   };
 }

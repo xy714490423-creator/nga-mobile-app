@@ -29,6 +29,7 @@ import type {
   NgaHistoryItem,
   NgaSession,
   NgaUserProfile,
+  PrevPageLanding,
   ThemePreference,
 } from '../types/nga';
 
@@ -53,6 +54,7 @@ interface AppContextValue {
   cardOpacity: number;
   fontScale: number;
   appBrightness: number | null;
+  prevPageLanding: PrevPageLanding;
   isDark: boolean;
   palette: NgaPalette;
   notiReadTs: number;
@@ -67,6 +69,7 @@ interface AppContextValue {
   setCardOpacity: (opacity: number) => Promise<void>;
   setFontScale: (scale: number) => Promise<void>;
   setAppBrightness: (brightness: number | null) => Promise<void>;
+  setPrevPageLanding: (pref: PrevPageLanding) => Promise<void>;
   setAutoCheckIn: (enabled: boolean) => Promise<void>;
   refreshCheckInStat: () => Promise<NgaCheckInStat | null>;
   performCheckInNow: () => Promise<{
@@ -110,6 +113,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [cardOpacity, setCardOpacityState] = useState<number>(DEFAULT_CARD_OPACITY);
   const [fontScale, setFontScaleState] = useState<number>(DEFAULT_FONT_SCALE);
   const [appBrightness, setAppBrightnessState] = useState<number | null>(null);
+  const [prevPageLanding, setPrevPageLandingState] = useState<PrevPageLanding>('bottom');
   const appBrightnessRef = useRef<number | null>(null);
   appBrightnessRef.current = appBrightness;
   const [notiReadTs, setNotiReadTs] = useState<number>(0);
@@ -166,7 +170,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let active = true;
     (async () => {
-      const [s, h, b, vb, bo, t, n, ac, lastAc, bgPref, opacityVal, fontScaleVal, brightnessVal] = await Promise.all([
+      const [s, h, b, vb, bo, t, n, ac, lastAc, bgPref, opacityVal, fontScaleVal, brightnessVal, prevLandingVal] = await Promise.all([
         ngaStorage.loadSession(),
         ngaStorage.loadHistory(),
         ngaStorage.loadPinnedBoards(),
@@ -180,6 +184,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ngaStorage.loadCardOpacity(),
         ngaStorage.loadFontScale(),
         ngaStorage.loadAppBrightness(),
+        ngaStorage.loadPrevPageLanding(),
       ]);
       if (!active) return;
       setSession(s);
@@ -195,6 +200,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setCardOpacityState(opacityVal);
       setFontScaleState(fontScaleVal);
       setAppBrightnessState(brightnessVal);
+      setPrevPageLandingState(prevLandingVal);
       if (brightnessVal !== null) {
         setNativeAppBrightness(brightnessVal).catch(() => undefined);
       } else {
@@ -574,6 +580,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await ngaStorage.saveAppBrightness(safe);
   }, []);
 
+  const setPrevPageLanding = useCallback(async (pref: PrevPageLanding) => {
+    const safe: PrevPageLanding = pref === 'top' ? 'top' : 'bottom';
+    setPrevPageLandingState(safe);
+    await ngaStorage.savePrevPageLanding(safe);
+  }, []);
+
   // Re-apply per-app brightness whenever user returns to the app from background
   useEffect(() => {
     const sub = AppState.addEventListener('change', (state) => {
@@ -615,6 +627,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       cardOpacity,
       fontScale,
       appBrightness,
+      prevPageLanding,
       isDark,
       palette,
       notiReadTs,
@@ -629,6 +642,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setCardOpacity,
       setFontScale,
       setAppBrightness,
+      setPrevPageLanding,
       setAutoCheckIn,
       refreshCheckInStat,
       performCheckInNow,
@@ -661,6 +675,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       cardOpacity,
       fontScale,
       appBrightness,
+      prevPageLanding,
       isDark,
       palette,
       notiReadTs,
@@ -675,6 +690,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setCardOpacity,
       setFontScale,
       setAppBrightness,
+      setPrevPageLanding,
       setAutoCheckIn,
       refreshCheckInStat,
       performCheckInNow,

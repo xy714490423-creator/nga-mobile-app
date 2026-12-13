@@ -39,7 +39,9 @@ import {
 import {
   computeDialedPage,
   decodeNgaBuffer,
+  evaluateVerticalPull,
   getAnonyName,
+  isThreadScrollAtBottom,
   NGA_DEFAULT_BOARD_ICON_URL,
   normalizeObjectList,
   parseCookieString,
@@ -980,4 +982,121 @@ test('pickNewestManifestCandidate chooses highest version across concurrent upda
   assert.equal(chosen.manifest.version, '1.1.9');
   assert.equal(chosen.manifest.versionCode, 19);
   assert.equal(chosen.sourceLabel, 'gh-proxy 实时节点');
+});
+
+test('isThreadScrollAtBottom, evaluateVerticalPull, and prevPageLanding storage work cleanly', async () => {
+  // Short page & bottom threshold
+  assert.equal(isThreadScrollAtBottom(0, 800, 620), true);
+  assert.equal(isThreadScrollAtBottom(0, 800, 2400), false);
+  assert.equal(isThreadScrollAtBottom(1550, 800, 2400, 56), true);
+  assert.equal(isThreadScrollAtBottom(1400, 800, 2400, 56), false);
+
+  // Pull up on non-last page -> next page
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'bottom',
+      pullDistance: 40,
+      startedAtEdge: true,
+      currentPage: 1,
+      totalPages: 5,
+    }),
+    { mode: 'next', ready: false, targetPage: 2 }
+  );
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'bottom',
+      pullDistance: 70,
+      startedAtEdge: true,
+      currentPage: 1,
+      totalPages: 5,
+    }),
+    { mode: 'next', ready: true, targetPage: 2 }
+  );
+  // Continuous drag requires slightly larger pull past bottom to avoid fling accidental flip
+  assert.equal(
+    evaluateVerticalPull({
+      edge: 'bottom',
+      pullDistance: 70,
+      startedAtEdge: false,
+      currentPage: 1,
+      totalPages: 5,
+    }).ready,
+    false
+  );
+  assert.equal(
+    evaluateVerticalPull({
+      edge: 'bottom',
+      pullDistance: 92,
+      startedAtEdge: false,
+      currentPage: 1,
+      totalPages: 5,
+    }).ready,
+    true
+  );
+
+  // Pull up on last page (including single-page thread) -> refresh latest replies
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'bottom',
+      pullDistance: 72,
+      startedAtEdge: true,
+      currentPage: 5,
+      totalPages: 5,
+    }),
+    { mode: 'refresh', ready: true, targetPage: 5 }
+  );
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'bottom',
+      pullDistance: 72,
+      startedAtEdge: true,
+      currentPage: 1,
+      totalPages: 1,
+    }),
+    { mode: 'refresh', ready: true, targetPage: 1 }
+  );
+
+  // Pull down at top on page > 1 -> previous page with chosen landing preference
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'top',
+      pullDistance: 72,
+      startedAtEdge: true,
+      currentPage: 2,
+      totalPages: 5,
+      prevPageLanding: 'bottom',
+    }),
+    { mode: 'prev', ready: true, targetPage: 1, landing: 'bottom' }
+  );
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'top',
+      pullDistance: 72,
+      startedAtEdge: true,
+      currentPage: 2,
+      totalPages: 5,
+      prevPageLanding: 'top',
+    }),
+    { mode: 'prev', ready: true, targetPage: 1, landing: 'top' }
+  );
+
+  // Pull down at top on page 1 -> boundary only (never refreshes)
+  assert.deepEqual(
+    evaluateVerticalPull({
+      edge: 'top',
+      pullDistance: 120,
+      startedAtEdge: true,
+      currentPage: 1,
+      totalPages: 5,
+    }),
+    { mode: 'first_boundary', ready: false, targetPage: null }
+  );
+
+  // Storage persistence for prevPageLanding
+  const storage = createNgaStorage(createMemoryAdapter());
+  assert.equal(await storage.loadPrevPageLanding(), 'bottom');
+  await storage.savePrevPageLanding('top');
+  assert.equal(await storage.loadPrevPageLanding(), 'top');
+  await storage.savePrevPageLanding('bottom');
+  assert.equal(await storage.loadPrevPageLanding(), 'bottom');
 });
