@@ -4,7 +4,6 @@ import * as WebBrowser from 'expo-web-browser';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Modal,
   Pressable,
   ScrollView,
@@ -38,6 +37,7 @@ import {
   type UpdateRouteId,
 } from '../services/updater';
 import { GlassSurface } from './GlassSurface';
+import { ngaAlert } from '@/services/ngaDialog';
 
 interface UpdateModalProps {
   visible: boolean;
@@ -46,8 +46,8 @@ interface UpdateModalProps {
 }
 
 export function getLocalAppVersionInfo(): { version: string; versionCode: number } {
-  const version = String(Constants.expoConfig?.version || '1.2.0');
-  const versionCode = Number(Constants.expoConfig?.android?.versionCode || 20) || 20;
+  const version = String(Constants.expoConfig?.version || '1.2.1');
+  const versionCode = Number(Constants.expoConfig?.android?.versionCode || 21) || 21;
   return { version, versionCode };
 }
 
@@ -123,13 +123,13 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
     if (clean) {
       setSelectedRoute('custom');
     }
-    Alert.alert('已保存', clean ? `自定义镜像前缀：${normalizeMirrorPrefix(clean)}` : '已清空自定义镜像');
+    ngaAlert('已保存', clean ? `自定义镜像前缀：${normalizeMirrorPrefix(clean)}` : '已清空自定义镜像');
   };
 
   const triggerInstall = async (filePath: string) => {
     const allowed = await canRequestPackageInstalls();
     if (!allowed) {
-      Alert.alert(
+      ngaAlert(
         '需要允许安装应用',
         '安装包已下载并校验通过！请先在系统设置中允许「NGA玩家社区」安装未知应用，返回后再点击「立即安装」即可原位覆盖升级。',
         [
@@ -146,14 +146,14 @@ export function UpdateModal({ visible, onClose, onChecked }: UpdateModalProps) {
     }
     const ok = await installApkNative(filePath);
     if (!ok) {
-      Alert.alert('拉起安装器失败', '可以尝试点击下方「用浏览器下载」手动安装。');
+      ngaAlert('拉起安装器失败', '可以尝试点击下方「用浏览器下载」手动安装。');
     }
   };
 
   const handleDownloadAndInstall = async () => {
     if (!checkResult?.latest) return;
     if (selectedRoute === 'custom' && !customMirror.trim()) {
-      Alert.alert('请填写自定义镜像', '请在下方输入自定义 GitHub 加速前缀，或切换其它内置线路。');
+      ngaAlert('请填写自定义镜像', '请在下方输入自定义 GitHub 加速前缀，或切换其它内置线路。');
       return;
     }
 

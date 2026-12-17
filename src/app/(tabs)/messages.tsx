@@ -3,7 +3,6 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Animated,
   Dimensions,
   Modal,
@@ -29,6 +28,7 @@ import { useApp } from '@/context/AppContext';
 import { computeHasMorePages, NgaApiError, ngaApi } from '@/services/ngaApi';
 import { formatNgaTime, resolveCyclicSwipeIndex } from '@/services/ngaJson';
 import type { NgaPmThread, NgaReplyNotification, NgaThreadItem } from '@/types/nga';
+import { ngaAlert } from '@/services/ngaDialog';
 
 type MsgTab = 'repliesToMe' | 'pms' | 'myReplies' | 'myThreads';
 
@@ -312,7 +312,7 @@ export default function MessagesScreen() {
   };
 
   const handleClearServerNoti = () => {
-    Alert.alert('清空服务器提醒', '确定要清空 NGA 服务器上的未读提醒列表吗？', [
+    ngaAlert('清空服务器提醒', '确定要清空 NGA 服务器上的未读提醒列表吗？', [
       { text: '取消', style: 'cancel' },
       {
         text: '清空',
@@ -323,7 +323,7 @@ export default function MessagesScreen() {
             setNotifications([]);
             markNotificationsRead();
           } catch (err) {
-            Alert.alert('操作失败', err instanceof Error ? err.message : '清空失败');
+            ngaAlert('操作失败', err instanceof Error ? err.message : '清空失败');
           }
         },
       },
@@ -332,7 +332,7 @@ export default function MessagesScreen() {
 
   const handleSendNewPm = async () => {
     if (!pmTo.trim() || !pmSubject.trim() || !pmContent.trim()) {
-      Alert.alert('请填写完整', '收件人（UID或用户名）、标题和内容均不能为空。');
+      ngaAlert('请填写完整', '收件人（UID或用户名）、标题和内容均不能为空。');
       return;
     }
     setSendingPm(true);
@@ -347,10 +347,10 @@ export default function MessagesScreen() {
       setPmTo('');
       setPmSubject('');
       setPmContent('');
-      Alert.alert('发送成功', msg);
+      ngaAlert('发送成功', msg);
       loadData('pms', 1, false);
     } catch (err) {
-      Alert.alert('发送私信失败', err instanceof Error ? err.message : '请稍后重试');
+      ngaAlert('发送私信失败', err instanceof Error ? err.message : '请稍后重试');
     } finally {
       setSendingPm(false);
     }

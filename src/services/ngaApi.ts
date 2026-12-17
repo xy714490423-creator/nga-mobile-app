@@ -397,9 +397,16 @@ export function parseThreadListPayload(
       };
     }
 
+    const parentObj = t.parent as Record<string, unknown> | undefined;
+    const rawForumName =
+      (parentObj && typeof parentObj['2'] === 'string' && parentObj['2'].trim()) ||
+      (typeof t.forumname === 'string' && t.forumname.trim()) ||
+      '';
+
     return {
       tid: Number(t.tid || 0),
       fid: Number(t.fid ?? fallbackFid),
+      forumName: rawForumName ? unescapeNgaHtml(rawForumName) : undefined,
       stid: font.stid,
       subject: unescapeNgaHtml(String(t.subject || '无标题')),
       author: authorName || String(t.authorid || '未知'),
@@ -1381,6 +1388,10 @@ async function mutateFavoriteBoard(
   });
 }
 
+export function isNoSearchMatchMessage(msg: string): boolean {
+  return /没找到符合条件|没有符合条件|无符合条件|无此页|没有找到相关/.test(msg || '');
+}
+
 export const ngaApi = {
   async fetchCategories(session?: NgaSession | null): Promise<BoardCategory[]> {
     const payload = await requestNga('/app_api.php', {
@@ -1392,20 +1403,118 @@ export const ngaApi = {
   },
 
   async searchBoards(keyword: string, page = 1, session?: NgaSession | null): Promise<BoardEntry[]> {
-    const payload = await requestNga('/forum.php', {
+    try {
+      const payload = await requestNga('/forum.php', {
+        method: 'GET',
+        query: { key: keyword, page, __output: 11 },
+        session,
+      });
+      const data = (payload.data || payload) as Record<string, unknown>;
+      const raw = normalizeObjectList<Record<string, unknown>>(data['0'] ?? data.__F ?? data);
+      return raw
+        .filter((x) => x && (x.fid !== undefined || x.id !== undefined) && x.name)
+        .map((x) => ({
+          fid: String(x.fid ?? x.id),
+          name: unescapeNgaHtml(String(x.name)),
+          info: x.info ? unescapeNgaHtml(String(x.info)) : undefined,
+        }));
+    } catch (err) {
+      if (err instanceof NgaApiError && isNoSearchMatchMessage(err.message)) {
+        return [];
+      }
+      throw err;
+    }
+  },
+
+  async searchGlobalThreads(params: {
+    key: string;
+    page?: number;
+    content?: boolean;
+    session?: NgaSession | null;
+  }): Promise<NgaThreadListResult> {
+    const cleanKey = params.key.trim();
+    const page = Math.max(1, params.page || 1);
+    if (!cleanKey) {
+      return {
+        forumName: '全站搜索',
+        fid: 0,
+        totalRows: 0,
+        perPage: 35,
+        threads: [],
+        subForums: [],
+      };
+    }
+
+    const threadReq = requestNga('/thread.php', {
       method: 'GET',
-      query: { key: keyword, page, __output: 11 },
-      session,
+      query: {
+        key: cleanKey,
+        page,
+        content: params.content ? 1 : undefined,
+        __output: 11,
+        __inchst: 'UTF8',
+        _t: Date.now(),
+      },
+      session: params.session,
+    }).catch((err) => {
+      if (err instanceof NgaApiError && isNoSearchMatchMessage(err.message)) {
+        return null;
+      }
+      throw err;
     });
-    const data = (payload.data || payload) as Record<string, unknown>;
-    const raw = normalizeObjectList<Record<string, unknown>>(data['0'] ?? data.__F ?? data);
-    return raw
-      .filter((x) => x && (x.fid !== undefined || x.id !== undefined) && x.name)
-      .map((x) => ({
-        fid: String(x.fid ?? x.id),
-        name: unescapeNgaHtml(String(x.name)),
-        info: x.info ? unescapeNgaHtml(String(x.info)) : undefined,
-      }));
+
+    const appSearchReq = requestNga('/app_api.php', {
+      method: 'POST',
+      query: { __lib: 'subject', __act: 'search' },
+      form: {
+        key: cleanKey,
+        page,
+        content: params.content ? 1 : undefined,
+      },
+      session: params.session,
+      userAgent: NGA_OFFICIAL_UA,
+    }).catch(() => null);
+
+    const [payload, appSearchPayload] = await Promise.all([threadReq, appSearchReq]);
+    if (!payload) {
+      return {
+        forumName: '全站搜索',
+        fid: 0,
+        totalRows: 0,
+        perPage: 35,
+        threads: [],
+        subForums: [],
+      };
+    }
+
+    const listRes = parseThreadListPayload(payload, 0);
+    if (appSearchPayload && typeof appSearchPayload === 'object') {
+      const thumbMap = extractAppApiThreadThumbnails(appSearchPayload);
+      if (thumbMap.size > 0) {
+        listRes.threads = listRes.threads.map((item) => {
+          const hit = thumbMap.get(item.tid);
+          if (!hit) return item;
+          cacheThreadThumb(item.tid, hit);
+          return {
+            ...item,
+            previewImages: hit.urls,
+            totalImageCount: hit.total,
+          };
+        });
+      }
+    } else {
+      listRes.threads = listRes.threads.map((item) => {
+        if (item.previewImages?.length) return item;
+        const cached = threadThumbCache.get(item.tid);
+        if (!cached) return item;
+        return {
+          ...item,
+          previewImages: cached.urls,
+          totalImageCount: cached.total,
+        };
+      });
+    }
+    return listRes;
   },
 
   async fetchBoardThreads(params: {
@@ -1435,6 +1544,11 @@ export const ngaApi = {
       method: 'GET',
       query,
       session: params.session,
+    }).catch((err) => {
+      if (params.key?.trim() && err instanceof NgaApiError && isNoSearchMatchMessage(err.message)) {
+        return null;
+      }
+      throw err;
     });
 
     // Fetch official app_api subject/list in parallel to enrich threads with preview thumbnails
@@ -1458,6 +1572,16 @@ export const ngaApi = {
         : Promise.resolve(null);
 
     const [payload, appListPayload] = await Promise.all([threadReq, thumbReq]);
+    if (!payload) {
+      return {
+        forumName: '搜索结果',
+        fid: Number(params.fid || 0),
+        totalRows: 0,
+        perPage: 35,
+        threads: [],
+        subForums: [],
+      };
+    }
     const listRes = parseThreadListPayload(payload, Number(params.fid || 0));
 
     if (appListPayload && typeof appListPayload === 'object') {

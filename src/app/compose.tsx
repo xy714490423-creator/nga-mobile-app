@@ -5,7 +5,6 @@ import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -23,6 +22,7 @@ import { QUICK_SMILE_KEYS } from '@/constants/smiles';
 import { useApp } from '@/context/AppContext';
 import { bbCodeToPlainPreview } from '@/services/bbcodeParser';
 import { ngaApi, type NgaUploadedAttachment } from '@/services/ngaApi';
+import { ngaAlert } from '@/services/ngaDialog';
 
 const QUICK_TAGS = [
   { label: '加粗', snippet: '[b][/b]' },
@@ -70,7 +70,7 @@ export default function ComposeScreen() {
 
   const handlePickAndUploadImages = async () => {
     if (!session) {
-      Alert.alert('尚未登录', '上传图片需要先登录 NGA 账号。', [
+      ngaAlert('尚未登录', '上传图片需要先登录 NGA 账号。', [
         { text: '取消', style: 'cancel' },
         { text: '去登录', onPress: () => router.replace('/login') },
       ]);
@@ -80,7 +80,7 @@ export default function ComposeScreen() {
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!perm.granted) {
-        Alert.alert('需要相册权限', '请在系统设置中允许访问相册以选择并上传图片。');
+        ngaAlert('需要相册权限', '请在系统设置中允许访问相册以选择并上传图片。');
         return;
       }
 
@@ -153,7 +153,7 @@ export default function ComposeScreen() {
       }
     } catch (err) {
       attachAuthRef.current = null;
-      Alert.alert(
+      ngaAlert(
         '图片上传失败',
         err instanceof Error ? err.message : '上传图片时出现问题，请稍后重试'
       );
@@ -171,24 +171,24 @@ export default function ComposeScreen() {
 
   const handleSubmit = async () => {
     if (!session) {
-      Alert.alert('尚未登录', '请先登录 NGA 账号再发帖或回帖。', [
+      ngaAlert('尚未登录', '请先登录 NGA 账号再发帖或回帖。', [
         { text: '去登录', onPress: () => router.replace('/login') },
       ]);
       return;
     }
 
     if (uploading) {
-      Alert.alert('请稍候', '图片正在上传中，上传完成后再发布哦。');
+      ngaAlert('请稍候', '图片正在上传中，上传完成后再发布哦。');
       return;
     }
 
     if (isNewThread && !subject.trim()) {
-      Alert.alert('缺少标题', '发表新主题需要填写标题。');
+      ngaAlert('缺少标题', '发表新主题需要填写标题。');
       return;
     }
 
     if (!content.trim() && uploadedAttachments.length === 0) {
-      Alert.alert('缺少内容', '请输入回复正文或添加图片。');
+      ngaAlert('缺少内容', '请输入回复正文或添加图片。');
       return;
     }
 
@@ -237,7 +237,7 @@ export default function ComposeScreen() {
 
       router.back();
     } catch (err) {
-      Alert.alert('发送失败', err instanceof Error ? err.message : '发帖请求失败，请稍后重试');
+      ngaAlert('发送失败', err instanceof Error ? err.message : '发帖请求失败，请稍后重试');
     } finally {
       setSubmitting(false);
     }

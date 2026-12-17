@@ -5,7 +5,6 @@ import * as WebBrowser from 'expo-web-browser';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Animated,
   Dimensions,
   type FlatList as RNFlatList,
@@ -46,6 +45,7 @@ import {
   type VerticalPullEvaluation,
 } from '@/services/ngaJson';
 import type { NgaFavorFolder, NgaPostItem, NgaThreadDetailResult } from '@/types/nga';
+import { ngaAlert } from '@/services/ngaDialog';
 
 function formatClientLabel(raw?: string): string {
   if (!raw) return '';
@@ -319,7 +319,7 @@ export default function ThreadDetailScreen() {
   const openUserProfile = useCallback(
     (targetUid: number, targetName?: string, targetAvatar?: string) => {
       if (!targetUid || targetUid <= 0) {
-        Alert.alert('匿名用户', '该楼层为匿名发言，无法查看个人资料。');
+        ngaAlert('匿名用户', '该楼层为匿名发言，无法查看个人资料。');
         return;
       }
       router.push({
@@ -401,9 +401,9 @@ export default function ThreadDetailScreen() {
       setIsFavorited(true);
       setFavoritedFolderId(folder.id);
       setFavorModalVisible(false);
-      Alert.alert('收藏成功', `已添加到收藏夹「${folder.name}」。`);
+      ngaAlert('收藏成功', `已添加到收藏夹「${folder.name}」。`);
     } catch (err) {
-      Alert.alert('操作失败', err instanceof Error ? err.message : '收藏操作失败');
+      ngaAlert('操作失败', err instanceof Error ? err.message : '收藏操作失败');
     } finally {
       setFavorBusy(false);
     }
@@ -411,7 +411,7 @@ export default function ThreadDetailScreen() {
 
   const handleToggleFavorite = async () => {
     if (!session) {
-      Alert.alert('需要登录', '收藏帖子需要先登录 NGA 账号，是否前往登录？', [
+      ngaAlert('需要登录', '收藏帖子需要先登录 NGA 账号，是否前往登录？', [
         { text: '取消', style: 'cancel' },
         { text: '去登录', onPress: () => router.push('/login') },
       ]);
@@ -424,7 +424,7 @@ export default function ThreadDetailScreen() {
         await ngaApi.removeFavoriteThread(session, tid, 0, 1);
         setIsFavorited(false);
         setFavoritedFolderId(null);
-        Alert.alert('已取消收藏', '已从收藏夹移除该帖。');
+        ngaAlert('已取消收藏', '已从收藏夹移除该帖。');
         return;
       }
 
@@ -439,14 +439,14 @@ export default function ThreadDetailScreen() {
         await ngaApi.addFavoriteThread(session, tid, 0, folders[0].id);
         setIsFavorited(true);
         setFavoritedFolderId(folders[0].id);
-        Alert.alert('收藏成功', `已添加到收藏夹「${folders[0].name}」。`);
+        ngaAlert('收藏成功', `已添加到收藏夹「${folders[0].name}」。`);
       } else if (folders.length > 1) {
         setFavorModalVisible(true);
       } else {
-        Alert.alert('未找到收藏夹', '请先在网页端或「收藏」页确认你的 NGA 收藏夹列表。');
+        ngaAlert('未找到收藏夹', '请先在网页端或「收藏」页确认你的 NGA 收藏夹列表。');
       }
     } catch (err) {
-      Alert.alert('操作失败', err instanceof Error ? err.message : '收藏操作失败');
+      ngaAlert('操作失败', err instanceof Error ? err.message : '收藏操作失败');
     } finally {
       setFavorBusy(false);
     }
@@ -462,7 +462,7 @@ export default function ThreadDetailScreen() {
 
   const handleVote = async (post: NgaPostItem, value: 1 | -1) => {
     if (!session) {
-      Alert.alert('需要登录', '点赞/点踩需要登录 NGA 账号。');
+      ngaAlert('需要登录', '点赞/点踩需要登录 NGA 账号。');
       return;
     }
     try {
@@ -472,13 +472,13 @@ export default function ThreadDetailScreen() {
         [post.pid]: (prev[post.pid] || 0) + (delta || value),
       }));
     } catch (err) {
-      Alert.alert('评分失败', err instanceof Error ? err.message : '操作失败');
+      ngaAlert('评分失败', err instanceof Error ? err.message : '操作失败');
     }
   };
 
   const handleReplyFloor = (post?: NgaPostItem) => {
     if (!session) {
-      Alert.alert('需要登录', '回复帖子需要先登录 NGA 账号，是否前往登录？', [
+      ngaAlert('需要登录', '回复帖子需要先登录 NGA 账号，是否前往登录？', [
         { text: '取消', style: 'cancel' },
         { text: '去登录', onPress: () => router.push('/login') },
       ]);

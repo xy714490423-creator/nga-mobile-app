@@ -2,7 +2,6 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   FlatList,
   KeyboardAvoidingView,
   Modal,
@@ -19,6 +18,7 @@ import { useApp } from '@/context/AppContext';
 import { ngaApi } from '@/services/ngaApi';
 import { BoardIcon } from './BoardIcon';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
+import { ngaAlert } from '@/services/ngaDialog';
 
 interface AddBoardModalProps {
   visible: boolean;
@@ -78,7 +78,7 @@ export function AddBoardModal({ visible, categories, onClose }: AddBoardModalPro
       const res = await ngaApi.searchBoards(trimmed, 1, session);
       setRemoteResults(res);
     } catch (err) {
-      Alert.alert('搜索提示', err instanceof Error ? err.message : '搜索版面失败');
+      ngaAlert('搜索提示', err instanceof Error ? err.message : '搜索版面失败');
     } finally {
       setSearching(false);
     }
@@ -91,7 +91,7 @@ export function AddBoardModal({ visible, categories, onClose }: AddBoardModalPro
     try {
       await togglePinBoard(board);
     } catch (err) {
-      Alert.alert('操作失败', err instanceof Error ? err.message : '更新收藏版面失败');
+      ngaAlert('操作失败', err instanceof Error ? err.message : '更新收藏版面失败');
     } finally {
       setBusyKey(null);
     }

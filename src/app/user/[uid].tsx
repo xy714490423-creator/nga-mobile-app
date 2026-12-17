@@ -4,7 +4,6 @@ import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   FlatList,
   KeyboardAvoidingView,
   Modal,
@@ -29,6 +28,7 @@ import { ngaApi } from '@/services/ngaApi';
 import { formatNgaTime } from '@/services/ngaJson';
 import type { NgaThreadItem, NgaUserProfile } from '@/types/nga';
 import { copyTextNative } from '../../../modules/nga-native-tools';
+import { ngaAlert } from '@/services/ngaDialog';
 
 type ProfileTab = 'threads' | 'replies';
 
@@ -190,7 +190,7 @@ export default function UserDetailScreen() {
 
   const handleSendPm = async () => {
     if (!session) {
-      Alert.alert('请先登录', '发送私信需要先登录 NGA 账号。', [
+      ngaAlert('请先登录', '发送私信需要先登录 NGA 账号。', [
         { text: '取消', style: 'cancel' },
         { text: '去登录', onPress: () => router.push('/login') },
       ]);
@@ -199,7 +199,7 @@ export default function UserDetailScreen() {
     const cleanSub = pmSubject.trim() || `来自 ${session.username || `UID:${session.uid}`} 的私信`;
     const cleanBody = pmContent.trim();
     if (!cleanBody) {
-      Alert.alert('内容为空', '请输入私信内容后再发送。');
+      ngaAlert('内容为空', '请输入私信内容后再发送。');
       return;
     }
     setPmSending(true);
@@ -215,7 +215,7 @@ export default function UserDetailScreen() {
       setPmContent('');
       showToast(msg || '私信已发送');
     } catch (err) {
-      Alert.alert('发送失败', err instanceof Error ? err.message : '私信发送未成功');
+      ngaAlert('发送失败', err instanceof Error ? err.message : '私信发送未成功');
     } finally {
       setPmSending(false);
     }
@@ -365,7 +365,7 @@ export default function UserDetailScreen() {
                 <Pressable
                   onPress={() => {
                     if (!session) {
-                      Alert.alert('请先登录', '发送私信需要先登录 NGA 账号。', [
+                      ngaAlert('请先登录', '发送私信需要先登录 NGA 账号。', [
                         { text: '取消', style: 'cancel' },
                         { text: '去登录', onPress: () => router.push('/login') },
                       ]);

@@ -4,9 +4,9 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Animated,
   BackHandler,
+  FlatList,
   Keyboard,
   Pressable,
   RefreshControl,
@@ -20,6 +20,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AddBoardModal } from '@/components/AddBoardModal';
 import { BoardIcon } from '@/components/BoardIcon';
+import { ThreadRow } from '@/components/ThreadRow';
 import {
   FALLBACK_CATEGORIES,
   getBoardKey,
@@ -29,8 +30,10 @@ import {
 import { getCardShadow } from '@/constants/ngaTheme';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
-import { ngaApi } from '@/services/ngaApi';
+import { computeHasMorePages, NgaApiError, ngaApi } from '@/services/ngaApi';
+import { ngaAlert } from '@/services/ngaDialog';
 import { NGA_DEFAULT_BOARD_ICON_URL } from '@/services/ngaJson';
+import type { NgaThreadItem } from '@/types/nga';
 
 const FAVORITES_TAB_ID = '__favorites__';
 const INITIAL_RECENT_LIMIT = 8;
@@ -58,9 +61,24 @@ export default function ForumHomeScreen() {
   const [categories, setCategories] = useState<BoardCategory[]>(FALLBACK_CATEGORIES);
   const [selectedRailId, setSelectedRailId] = useState<string>(FAVORITES_TAB_ID);
   const [searchText, setSearchText] = useState('');
+  const [searchTab, setSearchTab] = useState<'posts' | 'boards'>('posts');
+  const [searchContent, setSearchContent] = useState(false);
   const [remoteSearchResults, setRemoteSearchResults] = useState<BoardEntry[] | null>(null);
+  const [boardSearchError, setBoardSearchError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [searching, setSearching] = useState(false);
+
+  const [threadResults, setThreadResults] = useState<NgaThreadItem[]>([]);
+  const [threadPage, setThreadPage] = useState(1);
+  const [threadHasMore, setThreadHasMore] = useState(false);
+  const [searchingThreads, setSearchingThreads] = useState(false);
+  const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
+  const [refreshingThreads, setRefreshingThreads] = useState(false);
+  const [threadError, setThreadError] = useState<string | null>(null);
+  const threadListRef = useRef<React.ComponentRef<typeof FlatList<NgaThreadItem>>>(null);
+  const threadReqIdRef = useRef(0);
+  const threadLoadingMoreRef = useRef(false);
+  const thumbAttemptedRef = useRef<Set<number>>(new Set());
 
   const [editingFavorites, setEditingFavorites] = useState(false);
   const [selectedEditKey, setSelectedEditKey] = useState<string | null>(null);
@@ -148,10 +166,10 @@ export default function ForumHomeScreen() {
         const detailText = res.stat
           ? `${res.message}\n累计签到 ${res.stat.sum} 天 · 连续 ${res.stat.continued} 天`
           : res.message;
-        Alert.alert(res.alreadyCheckedIn ? '今日已签到' : '签到成功', detailText);
+        ngaAlert(res.alreadyCheckedIn ? '今日已签到' : '签到成功', detailText);
       }
     } catch (err) {
-      Alert.alert('签到失败', err instanceof Error ? err.message : '请稍后重试');
+      ngaAlert('签到失败', err instanceof Error ? err.message : '请稍后重试');
     } finally {
       setCheckingIn(false);
     }
@@ -196,7 +214,7 @@ export default function ForumHomeScreen() {
       try {
         await togglePinBoard(board);
       } catch (err) {
-        Alert.alert('操作失败', err instanceof Error ? err.message : '同步收藏版面失败');
+        ngaAlert('操作失败', err instanceof Error ? err.message : '同步收藏版面失败');
       } finally {
         setBusyKey(null);
       }
@@ -212,7 +230,7 @@ export default function ForumHomeScreen() {
       try {
         await removeFavoriteBoard(board);
       } catch (err) {
-        Alert.alert('取消收藏失败', err instanceof Error ? err.message : '请稍后重试');
+        ngaAlert('取消收藏失败', err instanceof Error ? err.message : '请稍后重试');
       } finally {
         setBusyKey(null);
       }
@@ -221,7 +239,7 @@ export default function ForumHomeScreen() {
   );
 
   const handleConfirmClearRecent = useCallback(() => {
-    Alert.alert('清空最近访问', '确定要清空最近访问过的版面记录吗？', [
+    ngaAlert('清空最近访问', '确定要清空最近访问过的版面记录吗？', [
       { text: '取消', style: 'cancel' },
       {
         text: '清空',
@@ -233,12 +251,132 @@ export default function ForumHomeScreen() {
     ]);
   }, [clearVisitedBoards]);
 
+  const enrichSearchThumbnails = useCallback(
+    (items: NgaThreadItem[]) => {
+      const candidates = items
+        .filter(
+          (item) =>
+            item &&
+            !item.isCollection &&
+            !item.previewImages?.length &&
+            (item.type & 8192) !== 0 &&
+            !thumbAttemptedRef.current.has(item.tid)
+        )
+        .slice(0, 6);
+      for (const item of candidates) {
+        thumbAttemptedRef.current.add(item.tid);
+        ngaApi
+          .fetchThreadPreviewThumbnails(item.tid, session)
+          .then((hit) => {
+            if (!hit) return;
+            setThreadResults((prev) =>
+              prev.map((t) =>
+                t.tid === item.tid && !t.previewImages?.length
+                  ? { ...t, previewImages: hit.urls, totalImageCount: hit.total }
+                  : t
+              )
+            );
+          })
+          .catch(() => undefined);
+      }
+    },
+    [session]
+  );
+
+  const executeThreadSearch = useCallback(
+    async (
+      keyword: string,
+      targetPage: number,
+      append: boolean,
+      withContent: boolean,
+      isRefresh = false
+    ) => {
+      const q = keyword.trim();
+      if (!q || !session) return;
+      if (append && threadLoadingMoreRef.current) return;
+
+      const reqId = ++threadReqIdRef.current;
+      if (append) {
+        threadLoadingMoreRef.current = true;
+        setLoadingMoreThreads(true);
+      } else if (!isRefresh) {
+        setSearchingThreads(true);
+      }
+      setThreadError(null);
+
+      try {
+        const res = await ngaApi.searchGlobalThreads({
+          key: q,
+          page: targetPage,
+          content: withContent,
+          session,
+        });
+        if (reqId !== threadReqIdRef.current) return;
+
+        let addedCount = res.threads.length;
+        setThreadResults((prev) => {
+          if (!append) return res.threads;
+          const seen = new Set(prev.map((x) => x.tid));
+          const unique = res.threads.filter((x) => !seen.has(x.tid));
+          addedCount = unique.length;
+          return [...prev, ...unique];
+        });
+        setThreadPage(targetPage);
+        setThreadHasMore(
+          computeHasMorePages(
+            res.threads.length,
+            res.perPage,
+            targetPage,
+            res.totalRows,
+            append ? addedCount : undefined
+          )
+        );
+        enrichSearchThumbnails(res.threads);
+      } catch (err) {
+        if (reqId !== threadReqIdRef.current) return;
+        if (err instanceof NgaApiError && err.isAuthError) {
+          setThreadError('登录状态已过期或当前账号暂无搜索权限，请重新登录重试');
+        } else {
+          setThreadError(err instanceof Error ? err.message : '搜索帖子失败，请稍后重试');
+        }
+      } finally {
+        if (reqId === threadReqIdRef.current) {
+          setSearchingThreads(false);
+          setLoadingMoreThreads(false);
+          threadLoadingMoreRef.current = false;
+        }
+      }
+    },
+    [session, enrichSearchThumbnails]
+  );
+
+  const executeRemoteBoardSearch = useCallback(
+    async (keyword: string) => {
+      const q = keyword.trim();
+      if (!q || !session) return;
+      setSearching(true);
+      setBoardSearchError(null);
+      try {
+        const remote = await ngaApi.searchBoards(q, 1, session);
+        setRemoteSearchResults(remote);
+      } catch (err) {
+        setBoardSearchError(err instanceof Error ? err.message : '联网检索版面失败');
+      } finally {
+        setSearching(false);
+      }
+    },
+    [session]
+  );
+
   const handleQuickAction = useCallback(async () => {
     const q = searchText.trim();
     if (!q) {
       setRemoteSearchResults(null);
+      setThreadResults([]);
       return;
     }
+
+    Keyboard.dismiss();
 
     const urlTid = q.match(/read\.php\?(?:[^#]*&)?tid=(\d+)/i);
     const urlFid = q.match(/thread\.php\?(?:[^#]*&)?fid=(-?\d+)/i);
@@ -255,16 +393,27 @@ export default function ForumHomeScreen() {
       return;
     }
 
-    setSearching(true);
-    try {
-      const remote = await ngaApi.searchBoards(q, 1, session);
-      setRemoteSearchResults(remote);
-    } catch (err) {
-      Alert.alert('搜索提示', err instanceof Error ? err.message : '搜索版面失败');
-    } finally {
-      setSearching(false);
+    if (!session) return;
+
+    if (searchTab === 'boards') {
+      await executeRemoteBoardSearch(q);
+    } else {
+      threadListRef.current?.scrollToOffset({ offset: 0, animated: false });
+      executeThreadSearch(q, 1, false, searchContent, false);
+      if (remoteSearchResults === null) {
+        executeRemoteBoardSearch(q).catch(() => undefined);
+      }
     }
-  }, [router, searchText, session]);
+  }, [
+    router,
+    searchText,
+    session,
+    searchTab,
+    searchContent,
+    remoteSearchResults,
+    executeRemoteBoardSearch,
+    executeThreadSearch,
+  ]);
 
   const localMatches = useMemo(() => {
     const q = searchText.trim().toLowerCase();
@@ -312,11 +461,63 @@ export default function ForumHomeScreen() {
   const selectedEditBoard =
     selectedEditIndex >= 0 ? favoriteBoards[selectedEditIndex] : null;
 
+  const fidNameMap = useMemo(() => {
+    const map = new Map<number, string>();
+    const register = (b: BoardEntry) => {
+      if (b.fid && !b.stid) {
+        const n = Number(b.fid);
+        if (Number.isFinite(n) && n !== 0 && b.name && !map.has(n)) {
+          map.set(n, b.name);
+        }
+      }
+    };
+    for (const b of favoriteBoards) register(b);
+    for (const b of visitedBoards) register(b);
+    for (const cat of categories) {
+      for (const grp of cat.groups) {
+        for (const f of grp.forums) register(f);
+      }
+    }
+    for (const b of remoteSearchResults || []) register(b);
+    return map;
+  }, [categories, favoriteBoards, visitedBoards, remoteSearchResults]);
+
   const trimmedQuery = searchText.trim();
   const isTidQuery = /^\d{5,}$/.test(trimmedQuery);
+  const isUrlDirectQuery = /(?:read|thread)\.php\?/i.test(trimmedQuery);
+
+  // Debounced automatic global post search (600ms to respect NGA search rate limit while typing)
+  useEffect(() => {
+    if (!trimmedQuery || /^\d{6,}$/.test(trimmedQuery) || isUrlDirectQuery) {
+      threadReqIdRef.current += 1;
+      setThreadResults([]);
+      setThreadPage(1);
+      setThreadHasMore(false);
+      setThreadError(null);
+      setSearchingThreads(false);
+      setRemoteSearchResults(null);
+      setBoardSearchError(null);
+      return;
+    }
+    if (!session) return;
+    const timer = setTimeout(() => {
+      executeThreadSearch(trimmedQuery, 1, false, searchContent, false);
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [trimmedQuery, isUrlDirectQuery, session, searchContent, executeThreadSearch]);
+
   const exitSearchMode = useCallback(() => {
+    threadReqIdRef.current += 1;
     setSearchText('');
     setRemoteSearchResults(null);
+    setBoardSearchError(null);
+    setThreadResults([]);
+    setThreadPage(1);
+    setThreadHasMore(false);
+    setThreadError(null);
+    setSearchingThreads(false);
+    setLoadingMoreThreads(false);
+    threadLoadingMoreRef.current = false;
     Keyboard.dismiss();
   }, []);
 
@@ -364,7 +565,7 @@ export default function ForumHomeScreen() {
           {
             paddingTop: Math.max(insets.top, 10) + 6,
             backgroundColor: palette.surface,
-            borderBottomColor: palette.divider,
+            borderBottomColor: trimmedQuery ? 'transparent' : palette.divider,
           },
         ]}
       >
@@ -417,20 +618,18 @@ export default function ForumHomeScreen() {
             value={searchText}
             onChangeText={(t) => {
               setSearchText(t);
-              if (!t.trim()) setRemoteSearchResults(null);
+              setRemoteSearchResults(null);
+              setBoardSearchError(null);
             }}
             onSubmitEditing={handleQuickAction}
-            placeholder="搜索版块、FID 或帖子 TID 直达"
+            placeholder="搜全站帖子、版面、FID 或 TID 直达"
             placeholderTextColor={palette.textMuted}
             style={[styles.searchInput, { color: palette.text }]}
             returnKeyType="search"
           />
           {searchText ? (
             <Pressable
-              onPress={() => {
-                setSearchText('');
-                setRemoteSearchResults(null);
-              }}
+              onPress={exitSearchMode}
               hitSlop={8}
             >
               <Ionicons name="close-circle" size={16} color={palette.textMuted} />
@@ -479,116 +678,591 @@ export default function ForumHomeScreen() {
 
       {/* Search Mode */}
       {trimmedQuery ? (
-        <ScrollView
-          style={[styles.searchScroll, { backgroundColor: palette.background }]}
-          contentContainerStyle={styles.searchScrollContent}
-          keyboardShouldPersistTaps="handled"
-        >
-          {isTidQuery || isFidQuery ? (
-            <View style={styles.directRowWrap}>
-              {isTidQuery ? (
-                <Pressable
-                  onPress={() =>
-                    router.push({
-                      pathname: '/thread/[tid]',
-                      params: { tid: trimmedQuery },
-                    })
-                  }
-                  style={[
-                    styles.directCard,
-                    { backgroundColor: palette.accentSoft, borderColor: palette.accent },
-                  ]}
-                >
-                  <Ionicons name="document-text-outline" size={17} color={palette.accent} />
-                  <Text style={[styles.directText, { color: palette.accent }]}>
-                    直达帖子 TID {trimmedQuery}
-                  </Text>
-                  <Ionicons name="chevron-forward" size={15} color={palette.accent} />
-                </Pressable>
-              ) : null}
-              {isFidQuery ? (
-                <Pressable
-                  onPress={() =>
-                    router.push({
-                      pathname: '/board/[fid]',
-                      params: { fid: trimmedQuery },
-                    })
-                  }
-                  style={[
-                    styles.directCard,
-                    { backgroundColor: palette.goldSoft, borderColor: palette.gold },
-                  ]}
-                >
-                  <Ionicons name="folder-open-outline" size={17} color={palette.gold} />
-                  <Text style={[styles.directText, { color: palette.gold }]}>
-                    直达版面 FID {trimmedQuery}
-                  </Text>
-                  <Ionicons name="chevron-forward" size={15} color={palette.gold} />
-                </Pressable>
-              ) : null}
-            </View>
-          ) : null}
-
+        <View style={styles.searchContainer}>
+          {/* Search Sub-Toolbar: Posts vs Boards + Scope Toggle */}
           <View
             style={[
-              styles.searchSectionHeader,
-              styles.paneHeaderGlass,
-              { backgroundColor: palette.glassBg, borderColor: palette.glassBorder, marginHorizontal: 0 },
+              styles.searchToolbar,
+              {
+                backgroundColor: palette.surface,
+                borderBottomColor: palette.divider,
+              },
             ]}
           >
-            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.sectionTitle, { color: palette.text }]}>
-              {remoteSearchResults ? '全站搜索结果' : '本地匹配版面'} (
-              {(remoteSearchResults ?? localMatches).length})
-            </Text>
-            <Pressable
-              onPress={handleQuickAction}
-              disabled={searching}
-              style={[
-                styles.syncChip,
-                { backgroundColor: palette.surface, borderColor: palette.border },
-              ]}
-            >
-              {searching ? (
-                <ActivityIndicator size="small" color={palette.accent} />
-              ) : (
-                <>
-                  <Ionicons name="cloud-outline" size={13} color={palette.accent} />
+            <View style={[styles.modeSwitchTrack, { backgroundColor: palette.surfaceAlt }]}>
+              <Pressable
+                onPress={() => setSearchTab('posts')}
+                style={[
+                  styles.modeSwitchBtn,
+                  searchTab === 'posts' && [
+                    styles.modeSwitchBtnActive,
+                    { backgroundColor: palette.accent },
+                  ],
+                ]}
+              >
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[
+                    styles.modeSwitchText,
+                    {
+                      color: searchTab === 'posts' ? palette.accentText : palette.textSecondary,
+                    },
+                  ]}
+                >
+                  全站帖子
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => setSearchTab('boards')}
+                style={[
+                  styles.modeSwitchBtn,
+                  searchTab === 'boards' && [
+                    styles.modeSwitchBtnActive,
+                    { backgroundColor: palette.accent },
+                  ],
+                ]}
+              >
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[
+                    styles.modeSwitchText,
+                    {
+                      color: searchTab === 'boards' ? palette.accentText : palette.textSecondary,
+                    },
+                  ]}
+                >
+                  版面
+                  {(remoteSearchResults ?? localMatches).length > 0
+                    ? ` ${(remoteSearchResults ?? localMatches).length}`
+                    : ''}
+                </Text>
+              </Pressable>
+            </View>
+
+            {searchTab === 'posts' ? (
+              <View style={styles.scopeRow}>
+                <Pressable
+                  onPress={() => setSearchContent(false)}
+                  style={[
+                    styles.scopeChip,
+                    {
+                      backgroundColor: !searchContent ? palette.accentSoft : 'transparent',
+                      borderColor: !searchContent ? palette.accent : palette.border,
+                    },
+                  ]}
+                >
                   <Text
                     {...ANDROID_SAFE_TEXT_PROPS}
-                    style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent, paddingRight: 2 }}
+                    style={[
+                      styles.scopeChipText,
+                      { color: !searchContent ? palette.accent : palette.textSecondary },
+                    ]}
                   >
-                    联网检索
+                    搜标题
                   </Text>
-                </>
-              )}
-            </Pressable>
+                </Pressable>
+                <Pressable
+                  onPress={() => setSearchContent(true)}
+                  style={[
+                    styles.scopeChip,
+                    {
+                      backgroundColor: searchContent ? palette.accentSoft : 'transparent',
+                      borderColor: searchContent ? palette.accent : palette.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    style={[
+                      styles.scopeChipText,
+                      { color: searchContent ? palette.accent : palette.textSecondary },
+                    ]}
+                  >
+                    含正文
+                  </Text>
+                </Pressable>
+              </View>
+            ) : (
+              <Pressable
+                onPress={() => {
+                  if (!session) {
+                    router.push('/login');
+                    return;
+                  }
+                  executeRemoteBoardSearch(trimmedQuery);
+                }}
+                disabled={searching}
+                style={[
+                  styles.syncChip,
+                  { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
+                ]}
+              >
+                {searching ? (
+                  <ActivityIndicator size="small" color={palette.accent} />
+                ) : (
+                  <>
+                    <Ionicons name="cloud-outline" size={13} color={palette.accent} />
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={{ fontSize: 11.5, fontWeight: '700', color: palette.accent, paddingRight: 2 }}
+                    >
+                      联网搜子版
+                    </Text>
+                  </>
+                )}
+              </Pressable>
+            )}
           </View>
 
-          {(remoteSearchResults ?? localMatches).length === 0 ? (
-            <View style={styles.emptyBlock}>
-              <Ionicons name="compass-outline" size={40} color={palette.textMuted} />
-              <Text style={[styles.emptyTitle, { color: palette.textSecondary }]}>
-                未找到匹配的版面
-              </Text>
-              <Text style={[styles.emptyHint, { color: palette.textMuted }]}>
-                点右上角「联网检索」搜索 NGA 全部子版面，或直接输入完整帖子 TID / 链接。
-              </Text>
-            </View>
+          {searchTab === 'posts' ? (
+            <FlatList
+              ref={threadListRef}
+              data={session ? threadResults : []}
+              keyExtractor={(item) => `g_thread_${item.tid}`}
+              keyboardShouldPersistTaps="handled"
+              keyboardDismissMode="on-drag"
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={styles.postSearchListContent}
+              ListHeaderComponent={
+                <View style={styles.postHeaderBlock}>
+                  {isTidQuery || isFidQuery ? (
+                    <View style={styles.directRowWrap}>
+                      {isTidQuery ? (
+                        <Pressable
+                          onPress={() =>
+                            router.push({
+                              pathname: '/thread/[tid]',
+                              params: { tid: trimmedQuery },
+                            })
+                          }
+                          style={({ pressed }) => [
+                            styles.directCard,
+                            getCardShadow(palette, 'sm'),
+                            {
+                              backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                              borderColor: palette.accent,
+                            },
+                          ]}
+                        >
+                          <View style={[styles.directIconBadge, { backgroundColor: palette.accentSoft }]}>
+                            <Ionicons name="document-text-outline" size={16} color={palette.accent} />
+                          </View>
+                          <Text style={[styles.directText, { color: palette.text }]}>
+                            直达帖子 TID {trimmedQuery}
+                          </Text>
+                          <Ionicons name="chevron-forward" size={15} color={palette.accent} />
+                        </Pressable>
+                      ) : null}
+                      {isFidQuery ? (
+                        <Pressable
+                          onPress={() =>
+                            router.push({
+                              pathname: '/board/[fid]',
+                              params: { fid: trimmedQuery },
+                            })
+                          }
+                          style={({ pressed }) => [
+                            styles.directCard,
+                            getCardShadow(palette, 'sm'),
+                            {
+                              backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                              borderColor: palette.gold,
+                            },
+                          ]}
+                        >
+                          <View style={[styles.directIconBadge, { backgroundColor: palette.goldSoft }]}>
+                            <Ionicons name="folder-open-outline" size={16} color={palette.gold} />
+                          </View>
+                          <Text style={[styles.directText, { color: palette.text }]}>
+                            直达版面 FID {trimmedQuery}
+                          </Text>
+                          <Ionicons name="chevron-forward" size={15} color={palette.gold} />
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  ) : null}
+
+                  {(remoteSearchResults ?? localMatches).length > 0 ? (
+                    <View
+                      style={[
+                        styles.matchedBoardsBox,
+                        getCardShadow(palette, 'sm'),
+                        { backgroundColor: palette.card, borderColor: palette.border },
+                      ]}
+                    >
+                      <View style={styles.matchedBoardsHeader}>
+                        <View style={styles.matchedBoardsTitleRow}>
+                          <Ionicons name="compass-outline" size={14} color={palette.accent} />
+                          <Text
+                            {...ANDROID_SAFE_TEXT_PROPS}
+                            style={[styles.matchedBoardsTitle, { color: palette.textSecondary }]}
+                          >
+                            匹配版面
+                          </Text>
+                        </View>
+                        {(remoteSearchResults ?? localMatches).length > 2 ? (
+                          <Pressable onPress={() => setSearchTab('boards')} hitSlop={8}>
+                            <Text
+                              {...ANDROID_SAFE_TEXT_PROPS}
+                              style={[styles.matchedBoardsMore, { color: palette.accent }]}
+                            >
+                              全部 {(remoteSearchResults ?? localMatches).length} 个 &gt;
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
+                      {(remoteSearchResults ?? localMatches).slice(0, 2).map((b, idx) => (
+                        <Pressable
+                          key={`top_b_${getBoardKey(b)}_${idx}`}
+                          onPress={() => openBoard(b)}
+                          style={({ pressed }) => [
+                            styles.matchedBoardItem,
+                            idx > 0 && {
+                              borderTopWidth: StyleSheet.hairlineWidth,
+                              borderTopColor: palette.divider,
+                            },
+                            pressed && { opacity: 0.72 },
+                          ]}
+                        >
+                          <BoardIcon
+                            fid={b.fid}
+                            stid={b.stid}
+                            icon={b.icon}
+                            size={34}
+                            borderRadius={9}
+                            variant="tile"
+                            tilePadding={2.5}
+                          />
+                          <View style={styles.boardRowText}>
+                            <Text
+                              {...ANDROID_SAFE_TEXT_PROPS}
+                              style={[styles.boardRowName, { color: palette.text }]}
+                              numberOfLines={1}
+                            >
+                              {b.name}
+                            </Text>
+                            <Text
+                              {...ANDROID_SAFE_TEXT_PROPS}
+                              style={[styles.boardRowInfo, { color: palette.textMuted }]}
+                              numberOfLines={1}
+                            >
+                              {b.info || (b.stid ? `合集 ${b.stid}` : `FID ${b.fid}`)}
+                            </Text>
+                          </View>
+                          <View style={[styles.enterBoardPill, { backgroundColor: palette.accentSoft }]}>
+                            <Text style={[styles.enterBoardText, { color: palette.accent }]}>进版</Text>
+                          </View>
+                        </Pressable>
+                      ))}
+                    </View>
+                  ) : null}
+                </View>
+              }
+              renderItem={({ item }) => {
+                const resolvedForum =
+                  item.forumName ||
+                  fidNameMap.get(item.fid) ||
+                  (item.fid ? `版面 ${item.fid}` : undefined);
+                return (
+                  <ThreadRow
+                    item={item}
+                    forumName={resolvedForum}
+                    onBoardPress={(targetFid, targetName) =>
+                      router.push({
+                        pathname: '/board/[fid]',
+                        params: {
+                          fid: String(targetFid),
+                          name: targetName || fidNameMap.get(targetFid) || `版面 ${targetFid}`,
+                        },
+                      })
+                    }
+                    onPress={() =>
+                      router.push({
+                        pathname: '/thread/[tid]',
+                        params: { tid: String(item.tid) },
+                      })
+                    }
+                  />
+                );
+              }}
+              refreshControl={
+                session ? (
+                  <RefreshControl
+                    refreshing={refreshingThreads}
+                    onRefresh={async () => {
+                      setRefreshingThreads(true);
+                      await executeThreadSearch(trimmedQuery, 1, false, searchContent, true);
+                      setRefreshingThreads(false);
+                    }}
+                    colors={[palette.accent]}
+                    progressBackgroundColor={palette.surface}
+                    tintColor={palette.accent}
+                  />
+                ) : undefined
+              }
+              onEndReachedThreshold={0.35}
+              onEndReached={() => {
+                if (
+                  session &&
+                  threadHasMore &&
+                  !searchingThreads &&
+                  !loadingMoreThreads
+                ) {
+                  executeThreadSearch(trimmedQuery, threadPage + 1, true, searchContent, false);
+                }
+              }}
+              ListEmptyComponent={
+                !session ? (
+                  <View
+                    style={[
+                      styles.inlineStatusCard,
+                      getCardShadow(palette, 'sm'),
+                      { backgroundColor: palette.card, borderColor: palette.border },
+                    ]}
+                  >
+                    <View style={[styles.statusIconCircle, { backgroundColor: palette.goldSoft }]}>
+                      <Ionicons name="key-outline" size={22} color={palette.gold} />
+                    </View>
+                    <Text style={[styles.emptyTitle, { color: palette.text }]}>
+                      登录后即可全站搜索帖子
+                    </Text>
+                    <Text style={[styles.emptyHint, { color: palette.textMuted }]}>
+                      NGA 官方服务器要求登录账号后才能跨版块搜索主题与正文内容
+                    </Text>
+                    <Pressable
+                      onPress={() => router.push('/login')}
+                      style={[styles.primaryMiniBtn, { backgroundColor: palette.accent, marginTop: 4 }]}
+                    >
+                      <Ionicons name="log-in-outline" size={16} color={palette.accentText} />
+                      <Text style={[styles.primaryMiniText, { color: palette.accentText }]}>
+                        立即登录 NGA 账号
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : searchingThreads ? (
+                  <View
+                    style={[
+                      styles.inlineStatusCard,
+                      getCardShadow(palette, 'sm'),
+                      { backgroundColor: palette.card, borderColor: palette.border },
+                    ]}
+                  >
+                    <ActivityIndicator size="small" color={palette.accent} />
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[styles.emptyHint, { color: palette.textSecondary }]}
+                    >
+                      正在全站搜索「{trimmedQuery}」相关帖子…
+                    </Text>
+                  </View>
+                ) : threadError ? (
+                  <Pressable
+                    onPress={() =>
+                      executeThreadSearch(trimmedQuery, 1, false, searchContent, false)
+                    }
+                    style={({ pressed }) => [
+                      styles.inlineStatusCard,
+                      getCardShadow(palette, 'sm'),
+                      {
+                        backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                        borderColor: palette.border,
+                      },
+                    ]}
+                  >
+                    <View style={[styles.statusIconCircle, { backgroundColor: palette.accentSoft }]}>
+                      <Ionicons name="refresh-outline" size={20} color={palette.accent} />
+                    </View>
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[styles.emptyTitle, { color: palette.text }]}
+                    >
+                      搜索暂时受限
+                    </Text>
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[styles.emptyHint, { color: palette.textSecondary }]}
+                    >
+                      {threadError}（轻触卡片重试）
+                    </Text>
+                  </Pressable>
+                ) : /^\d{6,}$/.test(trimmedQuery) ? (
+                  <Pressable
+                    onPress={() =>
+                      executeThreadSearch(trimmedQuery, 1, false, searchContent, false)
+                    }
+                    style={({ pressed }) => [
+                      styles.inlineStatusCard,
+                      getCardShadow(palette, 'sm'),
+                      {
+                        backgroundColor: pressed ? palette.surfaceAlt : palette.card,
+                        borderColor: palette.border,
+                      },
+                    ]}
+                  >
+                    <Ionicons name="search-outline" size={22} color={palette.accent} />
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[styles.emptyHint, { color: palette.textSecondary }]}
+                    >
+                      上方可直接打开 TID #{trimmedQuery}，或轻触此处按关键词搜索「{trimmedQuery}」
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <View
+                    style={[
+                      styles.inlineStatusCard,
+                      getCardShadow(palette, 'sm'),
+                      { backgroundColor: palette.card, borderColor: palette.border },
+                    ]}
+                  >
+                    <Ionicons name="document-text-outline" size={26} color={palette.textMuted} />
+                    <Text style={[styles.emptyTitle, { color: palette.textSecondary }]}>
+                      未找到相关帖子
+                    </Text>
+                    <Text style={[styles.emptyHint, { color: palette.textMuted }]}>
+                      {searchContent
+                        ? `全站没有找到包含「${trimmedQuery}」的主题或主楼正文`
+                        : `没有找到标题含「${trimmedQuery}」的帖子，可点右上角切换「含正文」试试`}
+                    </Text>
+                  </View>
+                )
+              }
+              ListFooterComponent={
+                loadingMoreThreads ? (
+                  <View style={styles.footerLoadingRow}>
+                    <ActivityIndicator size="small" color={palette.accent} />
+                    <Text style={{ color: palette.textMuted, fontSize: 12 }}>
+                      正在加载更多帖子…
+                    </Text>
+                  </View>
+                ) : threadResults.length > 0 && !threadHasMore ? (
+                  <View style={styles.footerEndRow}>
+                    <Text style={{ color: palette.textMuted, fontSize: 11.5 }}>
+                      — 已展示全部搜索结果 —
+                    </Text>
+                  </View>
+                ) : undefined
+              }
+            />
           ) : (
-            <View style={styles.listStack}>
-              {(remoteSearchResults ?? localMatches).map((b, idx) => (
-                <BoardListRow
-                  key={`sr_${getBoardKey(b)}_${idx}`}
-                  board={b}
-                  pinned={isBoardPinned(b.fid, b.stid)}
-                  busy={busyKey === getBoardKey(b)}
-                  onPress={() => openBoard(b)}
-                  onTogglePin={() => handleToggleBoard(b)}
-                />
-              ))}
-            </View>
+            <ScrollView
+              style={[styles.searchScroll, { backgroundColor: palette.background }]}
+              contentContainerStyle={styles.searchScrollContent}
+              keyboardShouldPersistTaps="handled"
+            >
+              {isTidQuery || isFidQuery ? (
+                <View style={styles.directRowWrap}>
+                  {isTidQuery ? (
+                    <Pressable
+                      onPress={() =>
+                        router.push({
+                          pathname: '/thread/[tid]',
+                          params: { tid: trimmedQuery },
+                        })
+                      }
+                      style={[
+                        styles.directCard,
+                        getCardShadow(palette, 'sm'),
+                        { backgroundColor: palette.card, borderColor: palette.accent },
+                      ]}
+                    >
+                      <View style={[styles.directIconBadge, { backgroundColor: palette.accentSoft }]}>
+                        <Ionicons name="document-text-outline" size={16} color={palette.accent} />
+                      </View>
+                      <Text style={[styles.directText, { color: palette.text }]}>
+                        直达帖子 TID {trimmedQuery}
+                      </Text>
+                      <Ionicons name="chevron-forward" size={15} color={palette.accent} />
+                    </Pressable>
+                  ) : null}
+                  {isFidQuery ? (
+                    <Pressable
+                      onPress={() =>
+                        router.push({
+                          pathname: '/board/[fid]',
+                          params: { fid: trimmedQuery },
+                        })
+                      }
+                      style={[
+                        styles.directCard,
+                        getCardShadow(palette, 'sm'),
+                        { backgroundColor: palette.card, borderColor: palette.gold },
+                      ]}
+                    >
+                      <View style={[styles.directIconBadge, { backgroundColor: palette.goldSoft }]}>
+                        <Ionicons name="folder-open-outline" size={16} color={palette.gold} />
+                      </View>
+                      <Text style={[styles.directText, { color: palette.text }]}>
+                        直达版面 FID {trimmedQuery}
+                      </Text>
+                      <Ionicons name="chevron-forward" size={15} color={palette.gold} />
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {boardSearchError ? (
+                <View
+                  style={[
+                    styles.inlineStatusCardNoMargin,
+                    getCardShadow(palette, 'sm'),
+                    { backgroundColor: palette.card, borderColor: palette.border },
+                  ]}
+                >
+                  <Ionicons name="alert-circle-outline" size={20} color={palette.accent} />
+                  <Text style={[styles.emptyHint, { color: palette.textSecondary }]}>
+                    {boardSearchError}
+                  </Text>
+                </View>
+              ) : null}
+
+              {(remoteSearchResults ?? localMatches).length === 0 ? (
+                <View
+                  style={[
+                    styles.inlineStatusCardNoMargin,
+                    getCardShadow(palette, 'sm'),
+                    { backgroundColor: palette.card, borderColor: palette.border },
+                  ]}
+                >
+                  <Ionicons name="compass-outline" size={34} color={palette.textMuted} />
+                  <Text style={[styles.emptyTitle, { color: palette.textSecondary }]}>
+                    {remoteSearchResults !== null ? '全站没有找到同名版面' : '本地导航未找到匹配版面'}
+                  </Text>
+                  <Text style={[styles.emptyHint, { color: palette.textMuted }]}>
+                    {remoteSearchResults !== null
+                      ? `没有叫「${trimmedQuery}」的版面，可以直接去搜相关帖子`
+                      : session
+                        ? '可点右上角「联网搜子版」检索隐藏子版面，或切到全站帖子搜索'
+                        : '登录后可联网检索全部子版面与全站帖子'}
+                  </Text>
+                  <Pressable
+                    onPress={() => setSearchTab('posts')}
+                    style={[styles.primaryMiniBtn, { backgroundColor: palette.accent, marginTop: 4 }]}
+                  >
+                    <Ionicons name="newspaper-outline" size={15} color={palette.accentText} />
+                    <Text style={[styles.primaryMiniText, { color: palette.accentText }]}>
+                      去全站搜「{trimmedQuery}」的帖子
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : (
+                <View style={styles.listStack}>
+                  {(remoteSearchResults ?? localMatches).map((b, idx) => (
+                    <BoardListRow
+                      key={`sr_${getBoardKey(b)}_${idx}`}
+                      board={b}
+                      pinned={isBoardPinned(b.fid, b.stid)}
+                      busy={busyKey === getBoardKey(b)}
+                      onPress={() => openBoard(b)}
+                      onTogglePin={() => handleToggleBoard(b)}
+                    />
+                  ))}
+                </View>
+              )}
+            </ScrollView>
           )}
-        </ScrollView>
+        </View>
       ) : (
         /* Official NGA APP Style Two-Pane Directory */
         <View style={styles.splitBody}>
@@ -1811,6 +2485,149 @@ const styles = StyleSheet.create({
   favPillText: {
     fontSize: 11,
     fontWeight: '700',
+  },
+  searchContainer: {
+    flex: 1,
+  },
+  searchToolbar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingBottom: 9,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  modeSwitchTrack: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 15,
+    padding: 3,
+    gap: 2,
+  },
+  modeSwitchBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 12,
+  },
+  modeSwitchBtnActive: {
+    shadowColor: '#000',
+    shadowOpacity: 0.08,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 1 },
+  },
+  modeSwitchText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  scopeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  scopeChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 4.5,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  scopeChipText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  postSearchListContent: {
+    paddingTop: 10,
+    paddingBottom: 96,
+  },
+  postHeaderBlock: {
+    paddingHorizontal: 12,
+    gap: 8,
+    marginBottom: 4,
+  },
+  matchedBoardsBox: {
+    borderRadius: 17,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  matchedBoardsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  matchedBoardsTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  matchedBoardsTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  matchedBoardsMore: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  matchedBoardItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 7,
+  },
+  enterBoardPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 11,
+  },
+  enterBoardText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  directIconBadge: {
+    width: 30,
+    height: 30,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inlineStatusCard: {
+    marginHorizontal: 12,
+    marginTop: 8,
+    paddingVertical: 28,
+    paddingHorizontal: 20,
+    borderRadius: 18,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 9,
+  },
+  inlineStatusCardNoMargin: {
+    paddingVertical: 28,
+    paddingHorizontal: 20,
+    borderRadius: 18,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 9,
+  },
+  statusIconCircle: {
+    width: 44,
+    height: 44,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  footerLoadingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 16,
+  },
+  footerEndRow: {
+    alignItems: 'center',
+    paddingVertical: 14,
   },
   searchScroll: {
     flex: 1,

@@ -24,6 +24,7 @@ import {
   extractApiError,
   extractAppApiThreadThumbnails,
   extractPreviewThumbnailsFromDetail,
+  isNoSearchMatchMessage,
   parseAppApiThreadDetailPayload,
   parseCheckInStatPayload,
   parseFavoriteBoardsPayload,
@@ -36,6 +37,13 @@ import {
   parseThreadListPayload,
   parseUploadAttachmentResponse,
 } from '../src/services/ngaApi';
+import {
+  clearAllNgaDialogs,
+  inferDialogTone,
+  ngaAlert,
+  popCurrentNgaDialog,
+  subscribeNgaDialog,
+} from '../src/services/ngaDialog';
 import {
   computeDialedPage,
   decodeNgaBuffer,
@@ -1099,4 +1107,77 @@ test('isThreadScrollAtBottom, evaluateVerticalPull, and prevPageLanding storage 
   assert.equal(await storage.loadPrevPageLanding(), 'top');
   await storage.savePrevPageLanding('bottom');
   assert.equal(await storage.loadPrevPageLanding(), 'bottom');
+});
+
+test('v1.2.1 global search no-match detector, cross-board forumName parsing, and themed ngaDialog queue', () => {
+  assert.equal(isNoSearchMatchMessage('没找到符合条件的版面'), true);
+  assert.equal(isNoSearchMatchMessage('没有符合条件的结果'), true);
+  assert.equal(isNoSearchMatchMessage('注册用户/威望大于0方可使用搜索'), false);
+
+  const globalRes = parseThreadListPayload(
+    {
+      data: {
+        __T__ROWS_PAGE: 35,
+        __ROWS: 2,
+        __T: {
+          '0': {
+            tid: 49900001,
+            fid: 854,
+            subject: '怪盗松伦前瞻名场面合集',
+            author: '漂泊者甲',
+            authorid: 60001,
+            postdate: 1797400000,
+            lastpost: 1797450000,
+            replies: 88,
+            parent: { '2': '鸣潮' },
+          },
+          '1': {
+            tid: 49900002,
+            fid: -7,
+            subject: '今年最乐的游戏制作人整活盘点',
+            author: '水友乙',
+            authorid: 60002,
+            postdate: 1797410000,
+            lastpost: 1797460000,
+            replies: 210,
+            forumname: '网事杂谈',
+          },
+        },
+      },
+    },
+    0
+  );
+  assert.equal(globalRes.threads.length, 2);
+  assert.equal(globalRes.threads[0].fid, 854);
+  assert.equal(globalRes.threads[0].forumName, '鸣潮');
+  assert.equal(globalRes.threads[1].fid, -7);
+  assert.equal(globalRes.threads[1].forumName, '网事杂谈');
+
+  clearAllNgaDialogs();
+  assert.equal(inferDialogTone('签到成功'), 'success');
+  assert.equal(inferDialogTone('清空历史浏览'), 'danger');
+  assert.equal(inferDialogTone('尚未登录'), 'warning');
+  assert.equal(inferDialogTone('搜索提示'), 'info');
+
+  let currentTitle: string | null = null;
+  const unsub = subscribeNgaDialog((cur) => {
+    currentTitle = cur ? cur.title : null;
+  });
+  assert.equal(currentTitle, null);
+
+  ngaAlert('第一条提示', '测试正文');
+  ngaAlert('确认操作', '是否继续？', [
+    { text: '取消', style: 'cancel' },
+    { text: '确定', style: 'destructive' },
+  ]);
+  assert.equal(currentTitle, '第一条提示');
+
+  const first = popCurrentNgaDialog();
+  assert.equal(first?.buttons[0]?.text, '知道了');
+  assert.equal(currentTitle, '确认操作');
+
+  const second = popCurrentNgaDialog();
+  assert.equal(second?.buttons.length, 2);
+  assert.equal(currentTitle, null);
+  unsub();
 });

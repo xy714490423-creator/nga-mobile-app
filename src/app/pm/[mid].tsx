@@ -4,7 +4,6 @@ import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   FlatList,
   KeyboardAvoidingView,
   Platform,
@@ -26,6 +25,7 @@ import { useApp } from '@/context/AppContext';
 import { ngaApi } from '@/services/ngaApi';
 import { formatNgaTime } from '@/services/ngaJson';
 import type { NgaPmDetailResult, NgaPmMessage } from '@/types/nga';
+import { ngaAlert } from '@/services/ngaDialog';
 
 export default function PmDetailScreen() {
   const params = useLocalSearchParams<{ mid: string; subject?: string }>();
@@ -90,7 +90,7 @@ export default function PmDetailScreen() {
       setReplyText('');
       await loadConversation(page, true);
     } catch (err) {
-      Alert.alert('发送失败', err instanceof Error ? err.message : '回复私信失败');
+      ngaAlert('发送失败', err instanceof Error ? err.message : '回复私信失败');
     } finally {
       setSending(false);
     }
@@ -98,7 +98,7 @@ export default function PmDetailScreen() {
 
   const handleLeave = () => {
     if (!session || !mid) return;
-    Alert.alert('退出/删除私信', '确定要离开并删除此私信会话吗？', [
+    ngaAlert('退出/删除私信', '确定要离开并删除此私信会话吗？', [
       { text: '取消', style: 'cancel' },
       {
         text: '删除',
@@ -108,7 +108,7 @@ export default function PmDetailScreen() {
             await ngaApi.leavePm(session, mid);
             router.back();
           } catch (err) {
-            Alert.alert('操作失败', err instanceof Error ? err.message : '删除失败');
+            ngaAlert('操作失败', err instanceof Error ? err.message : '删除失败');
           }
         },
       },
@@ -119,7 +119,7 @@ export default function PmDetailScreen() {
 
   const openUserProfile = (uid: number, username?: string, avatar?: string) => {
     if (!uid || uid <= 0) {
-      Alert.alert('系统通知', '系统发送的站内通知无个人主页。');
+      ngaAlert('系统通知', '系统发送的站内通知无个人主页。');
       return;
     }
     router.push({

@@ -6,7 +6,6 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   LayoutAnimation,
   PanResponder,
   Platform,
@@ -41,6 +40,7 @@ import { CATGIRL_WALLPAPER_PRESETS } from '@/constants/wallpapers';
 import { useApp } from '@/context/AppContext';
 import type { UpdateCheckResult } from '@/services/updater';
 import type { ThemePreference } from '@/types/nga';
+import { ngaAlert } from '@/services/ngaDialog';
 
 export default function ProfileScreen() {
   const router = useRouter();
@@ -90,7 +90,7 @@ export default function ProfileScreen() {
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!perm.granted) {
-        Alert.alert('需要相册权限', '请在系统设置中允许访问相册以选择自定义背景图片。');
+        ngaAlert('需要相册权限', '请在系统设置中允许访问相册以选择自定义背景图片。');
         return;
       }
       setPickingWallpaper(true);
@@ -113,7 +113,7 @@ export default function ProfileScreen() {
       }
       await setBackgroundPref({ kind: 'custom', uri: finalUri });
     } catch (err) {
-      Alert.alert('设置背景失败', err instanceof Error ? err.message : '请稍后重试');
+      ngaAlert('设置背景失败', err instanceof Error ? err.message : '请稍后重试');
     } finally {
       setPickingWallpaper(false);
     }
@@ -144,7 +144,7 @@ export default function ProfileScreen() {
 
   const handleCheckIn = async () => {
     if (!session) {
-      Alert.alert('请先登录', '每日签到需要先登录 NGA 账号。', [
+      ngaAlert('请先登录', '每日签到需要先登录 NGA 账号。', [
         { text: '取消', style: 'cancel' },
         { text: '去登录', onPress: () => router.push('/login') },
       ]);
@@ -154,10 +154,10 @@ export default function ProfileScreen() {
     try {
       const res = await performCheckInNow();
       if (res) {
-        Alert.alert(res.alreadyCheckedIn ? '今日已签到' : '签到成功', res.message);
+        ngaAlert(res.alreadyCheckedIn ? '今日已签到' : '签到成功', res.message);
       }
     } catch (err) {
-      Alert.alert('签到失败', err instanceof Error ? err.message : '请稍后重试');
+      ngaAlert('签到失败', err instanceof Error ? err.message : '请稍后重试');
     } finally {
       setCheckingIn(false);
     }
@@ -169,7 +169,7 @@ export default function ProfileScreen() {
   const copperCoins = copperTotal % 100;
 
   const handleLogout = () => {
-    Alert.alert('退出登录', '确定要退出当前 NGA 账号吗？本地历史浏览记录仍会保留。', [
+    ngaAlert('退出登录', '确定要退出当前 NGA 账号吗？本地历史浏览记录仍会保留。', [
       { text: '取消', style: 'cancel' },
       {
         text: '退出',

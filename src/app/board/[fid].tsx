@@ -3,7 +3,6 @@ import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-rou
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Animated,
   Modal,
   Pressable,
@@ -28,6 +27,7 @@ import { useApp } from '@/context/AppContext';
 import { computeHasMorePages, ngaApi } from '@/services/ngaApi';
 import { ngaStorage } from '@/services/storage';
 import type { NgaSubForum, NgaThreadItem } from '@/types/nga';
+import { ngaAlert } from '@/services/ngaDialog';
 
 type FilterMode = 'lastpost' | 'postdate' | 'digest';
 
@@ -431,7 +431,7 @@ export default function BoardScreen() {
 
   const handleOpenCompose = () => {
     if (!session) {
-      Alert.alert('需要登录', '发新帖需要登录 NGA 账号，是否前往登录？', [
+      ngaAlert('需要登录', '发新帖需要登录 NGA 账号，是否前往登录？', [
         { text: '取消', style: 'cancel' },
         { text: '去登录', onPress: () => router.push('/login') },
       ]);
@@ -500,7 +500,7 @@ export default function BoardScreen() {
                     stid: stid || undefined,
                     name: boardName,
                   }).catch((err) => {
-                    Alert.alert('操作失败', err instanceof Error ? err.message : '更新收藏版面失败');
+                    ngaAlert('操作失败', err instanceof Error ? err.message : '更新收藏版面失败');
                   });
                 }}
                 hitSlop={8}

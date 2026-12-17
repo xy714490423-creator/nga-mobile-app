@@ -4,7 +4,6 @@ import * as WebBrowser from 'expo-web-browser';
 import React, { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Dimensions,
   Platform,
   Pressable,
@@ -20,6 +19,7 @@ import type { AndroidWebViewProps } from 'react-native-webview/lib/WebViewTypes'
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { useApp } from '@/context/AppContext';
 import { parseCookieString } from '@/services/ngaJson';
+import { ngaAlert } from '@/services/ngaDialog';
 
 interface WebViewHandle {
   injectJavaScript: (script: string) => void;
@@ -183,14 +183,14 @@ export default function LoginScreen() {
       setVerifying(true);
       try {
         const profile = await loginWithCredentials(uid, cid, extraCookie);
-        Alert.alert(
+        ngaAlert(
           '登录成功',
           `欢迎回来，${profile?.username || `UID ${uid}`}！`,
           [{ text: '确定', onPress: () => router.back() }]
         );
       } catch (err) {
         handledRef.current = false;
-        Alert.alert(
+        ngaAlert(
           '登录验证失败',
           err instanceof Error
             ? err.message
@@ -216,7 +216,7 @@ export default function LoginScreen() {
           if (parsed) {
             completeLogin(parsed.uid, parsed.cid, parsed.extraCookie);
           } else {
-            Alert.alert(
+            ngaAlert(
               '未检测到登录凭证',
               '请先在网页内完成登录操作；如果页面一直打不开，可切换“备用线路”或改用“Cookie / UID+CID 导入”。'
             );
@@ -233,7 +233,7 @@ export default function LoginScreen() {
     if (cookieInput.trim()) {
       const parsed = parseCookieString(cookieInput);
       if (!parsed) {
-        Alert.alert(
+        ngaAlert(
           'Cookie 格式不完整',
           '未能识别到 ngaPassportUid 和 ngaPassportCid，请粘贴完整 Cookie 或在下方分别填写 UID 与 CID。'
         );
@@ -244,7 +244,7 @@ export default function LoginScreen() {
     }
 
     if (!uidInput.trim() || !cidInput.trim()) {
-      Alert.alert('请填写凭证', '请粘贴完整 Cookie，或者分别输入 ngaPassportUid 和 ngaPassportCid。');
+      ngaAlert('请填写凭证', '请粘贴完整 Cookie，或者分别输入 ngaPassportUid 和 ngaPassportCid。');
       return;
     }
     completeLogin(uidInput.trim(), cidInput.trim());

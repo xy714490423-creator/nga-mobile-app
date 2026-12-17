@@ -10,6 +10,7 @@ import { useApp } from '../context/AppContext';
 import { bbCodeToPlainPreview } from '../services/bbcodeParser';
 import { formatNgaTime, resolveImageCandidates } from '../services/ngaJson';
 import type { NgaThreadItem } from '../types/nga';
+import { BoardIcon } from './BoardIcon';
 
 function ThreadPreviewThumb({
   url,
@@ -53,6 +54,8 @@ function ThreadPreviewThumb({
 
 interface ThreadRowProps {
   item: NgaThreadItem;
+  forumName?: string;
+  onBoardPress?: (fid: number, forumName?: string) => void;
   onPress: () => void;
   onRemove?: () => void;
   removeLabel?: string;
@@ -60,6 +63,8 @@ interface ThreadRowProps {
 
 export function ThreadRow({
   item,
+  forumName,
+  onBoardPress,
   onPress,
   onRemove,
   removeLabel = '移除',
@@ -67,7 +72,11 @@ export function ThreadRow({
   const router = useRouter();
   const { palette, fontScale } = useApp();
   const isHot = item.replies >= 100;
-  const hasBadges = Boolean(item.isTopped || item.isDigest || item.isCollection || item.isLocked);
+  const resolvedBoardName = (forumName || item.forumName || '').trim();
+  const showBoardPill = Boolean(resolvedBoardName || (onBoardPress && item.fid));
+  const hasBadges = Boolean(
+    showBoardPill || item.isTopped || item.isDigest || item.isCollection || item.isLocked
+  );
   const textOutline = getTextOutlineStyle(palette, 'normal');
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
 
@@ -85,6 +94,51 @@ export function ThreadRow({
     >
       {hasBadges ? (
         <View style={styles.badgeRow}>
+          {showBoardPill ? (
+            <Pressable
+              disabled={!item.fid}
+              onPress={(e) => {
+                e.stopPropagation();
+                if (!item.fid) return;
+                if (onBoardPress) {
+                  onBoardPress(item.fid, resolvedBoardName || undefined);
+                } else {
+                  router.push({
+                    pathname: '/board/[fid]',
+                    params: {
+                      fid: String(item.fid),
+                      name: resolvedBoardName || `版面 ${item.fid}`,
+                    },
+                  });
+                }
+              }}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.boardPill,
+                {
+                  backgroundColor: palette.accentSoft,
+                  borderColor: palette.border,
+                  opacity: pressed ? 0.72 : 1,
+                },
+              ]}
+            >
+              {item.fid ? (
+                <BoardIcon
+                  fid={String(item.fid)}
+                  size={13}
+                  borderRadius={4}
+                  variant="bare"
+                />
+              ) : null}
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                style={[styles.boardPillText, { color: palette.accent }]}
+                numberOfLines={1}
+              >
+                {resolvedBoardName || `FID ${item.fid}`}
+              </Text>
+            </Pressable>
+          ) : null}
           {item.isTopped ? (
             <View style={[styles.badge, { backgroundColor: palette.badgeTopSoft }]}>
               <Text style={[styles.badgeText, { color: palette.badgeTop }]}>置顶</Text>
@@ -276,6 +330,21 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: 5,
     marginBottom: -1,
+  },
+  boardPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    maxWidth: 168,
+  },
+  boardPillText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    paddingRight: 2,
   },
   badge: {
     flexDirection: 'row',

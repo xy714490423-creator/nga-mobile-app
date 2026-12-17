@@ -7,6 +7,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
+import { NgaDialogHost } from '@/components/NgaDialogHost';
 import { getTextOutlineStyle } from '@/constants/ngaTheme';
 import { AppProvider, useApp } from '@/context/AppContext';
 
@@ -43,6 +44,7 @@ function RootNavigator() {
         <Stack.Screen name="login" options={{ title: '登录 NGA 账号' }} />
         <Stack.Screen name="compose" options={{ title: '发表内容' }} />
       </Stack>
+      <NgaDialogHost />
     </View>
   );
 }

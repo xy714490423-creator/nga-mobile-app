@@ -3,7 +3,6 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Animated,
   Dimensions,
   Pressable,
@@ -27,6 +26,7 @@ import { useApp } from '@/context/AppContext';
 import { computeHasMorePages, NgaApiError, ngaApi } from '@/services/ngaApi';
 import { resolveCyclicSwipeIndex } from '@/services/ngaJson';
 import type { NgaFavorFolder, NgaThreadItem } from '@/types/nga';
+import { ngaAlert } from '@/services/ngaDialog';
 
 export default function FavoritesScreen() {
   const router = useRouter();
@@ -282,7 +282,7 @@ export default function FavoritesScreen() {
   }
 
   const handleRemove = (item: NgaThreadItem) => {
-    Alert.alert('取消收藏', `确定将《${item.subject}》从收藏夹移除吗？`, [
+    ngaAlert('取消收藏', `确定将《${item.subject}》从收藏夹移除吗？`, [
       { text: '取消', style: 'cancel' },
       {
         text: '移除',
@@ -292,7 +292,7 @@ export default function FavoritesScreen() {
             await ngaApi.removeFavoriteThread(session, item.tid, 0, page);
             setThreads((prev) => prev.filter((x) => x.tid !== item.tid));
           } catch (err) {
-            Alert.alert('操作失败', err instanceof Error ? err.message : '移除收藏失败');
+            ngaAlert('操作失败', err instanceof Error ? err.message : '移除收藏失败');
           }
         },
       },

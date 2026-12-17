@@ -2,7 +2,6 @@ import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useMemo, useState } from 'react';
 import {
-  Alert,
   BackHandler,
   FlatList,
   Keyboard,
@@ -18,6 +17,7 @@ import { getCardShadow } from '@/constants/ngaTheme';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { formatNgaTime } from '@/services/ngaJson';
+import { ngaAlert } from '@/services/ngaDialog';
 
 export default function HistoryScreen() {
   const router = useRouter();
@@ -52,7 +52,7 @@ export default function HistoryScreen() {
 
   const confirmClear = () => {
     if (history.length === 0) return;
-    Alert.alert('清空历史浏览', '确定要删除所有本地浏览记录吗？此操作无法撤销。', [
+    ngaAlert('清空历史浏览', '确定要删除所有本地浏览记录吗？此操作无法撤销。', [
       { text: '取消', style: 'cancel' },
       {
         text: '清空',

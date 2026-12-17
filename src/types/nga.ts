@@ -36,6 +36,7 @@ export interface NgaSubForum {
 export interface NgaThreadItem {
   tid: number;
   fid: number;
+  forumName?: string;
   stid?: number;
   subject: string;
   author: string;
