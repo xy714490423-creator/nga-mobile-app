@@ -19,8 +19,8 @@ import { ngaAlert } from '@/services/ngaDialog';
 const POLISH_ITEMS: Array<{ key: AiPolishStyle; label: string }> = [
   { key: 'concise', label: '更精简' },
   { key: 'polite', label: '更礼貌' },
-  { key: 'veteran', label: 'NGA老哥风' },
-  { key: 'structured', label: '条理提问' },
+  { key: 'veteran', label: '阴阳怪气' },
+  { key: 'structured', label: '条理清晰' },
 ];
 
 export function AiPolishBar({
@@ -129,6 +129,7 @@ export function AiPolishBar({
         horizontal
         showsHorizontalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
+        style={styles.chipScroll}
         contentContainerStyle={styles.chipRow}
       >
         {POLISH_ITEMS.map((item) => {
@@ -199,6 +200,10 @@ const styles = StyleSheet.create({
   restoreText: {
     fontSize: 12,
     fontWeight: '700',
+  },
+  chipScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
   },
   chipRow: {
     gap: 7,

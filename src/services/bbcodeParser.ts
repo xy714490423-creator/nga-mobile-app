@@ -633,7 +633,7 @@ export function extractImagesFromBbNodes(nodes: BbNode[]): string[] {
 export function bbCodeToPlainPreview(raw: string, maxLen = 120): string {
   const cleaned = unescapeNgaHtml(raw)
     .replace(/<br\s*\/?>/gi, ' ')
-    .replace(/<(?:b|\/b)>/gi, '')
+    .replace(/<[^>]+>/g, '')
     .replace(/\[quote\][\s\S]*?\[\/quote\]/gi, '')
     .replace(/\[b\]Reply to \[pid=[^\]]+\](?:Reply|Topic)\[\/pid\][\s\S]*?\[\/b\]/gi, '')
     .replace(/Reply to \[pid=[^\]]+\](?:Reply|Topic)\[\/pid\] Post by \[uid=-?\d+\][^\[]*\[\/uid\](?:\s*\([^)]+\))?/gi, '')

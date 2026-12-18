@@ -125,11 +125,16 @@ export default function ThreadDetailScreen() {
   const { config: aiConfig, runtime: aiRuntime } = useAiConfig();
   const [aiSummaryVisible, setAiSummaryVisible] = useState(false);
   const [aiSummaryLoading, setAiSummaryLoading] = useState(false);
+  const [aiSummaryStatus, setAiSummaryStatus] = useState<string | null>(null);
   const [aiSummaryError, setAiSummaryError] = useState<string | null>(null);
   const [aiSummaryData, setAiSummaryData] = useState<AiThreadSummaryData | null>(null);
   const [aiSummaryFloorCount, setAiSummaryFloorCount] = useState(0);
+  const [aiCollectedFloors, setAiCollectedFloors] = useState<AiThreadFloorInput[] | null>(null);
   const [aiChatVisible, setAiChatVisible] = useState(false);
   const [aiChatFocusFloor, setAiChatFocusFloor] = useState<AiChatFocusFloor | null>(null);
+  const aiFetchAbortRef = useRef<{ aborted: boolean }>({ aborted: false });
+  const floorToPageMapRef = useRef<Map<number, number>>(new Map());
+  const pendingJumpFloorRef = useRef<number | null>(null);
 
   // Auto-hiding floating HUD state
   const hudAnim = useRef(new Animated.Value(1)).current;
@@ -275,6 +280,9 @@ export default function ThreadDetailScreen() {
         });
         setDetail(res);
         setPage(res.currentPage);
+        for (const p of res.posts) {
+          floorToPageMapRef.current.set(p.lou, res.currentPage);
+        }
 
         if (res.tid > 0 && res.subject) {
           recordHistory({
@@ -290,7 +298,24 @@ export default function ThreadDetailScreen() {
           });
         }
 
-        if (opts.pidQuery) {
+        const pendingFloor = pendingJumpFloorRef.current;
+        if (pendingFloor !== null) {
+          pendingJumpFloorRef.current = null;
+          pendingScrollToBottomUntilRef.current = 0;
+          const jumpIdx = res.posts.findIndex((p) => p.lou === pendingFloor);
+          if (jumpIdx >= 0) {
+            setTimeout(() => {
+              listRef.current?.scrollToIndex({ index: jumpIdx, animated: true, viewPosition: 0.12 });
+            }, 260);
+            showToast(
+              pendingFloor === 0
+                ? '已定位到主楼'
+                : `已跳转到第 ${res.currentPage} 页 #${pendingFloor}`
+            );
+          } else {
+            showToast(`#${pendingFloor} 可能已被删除或折叠`);
+          }
+        } else if (opts.pidQuery) {
           pendingScrollToBottomUntilRef.current = 0;
           const idx = res.posts.findIndex((p) => p.pid === opts.pidQuery);
           if (idx >= 0) {
@@ -912,63 +937,216 @@ export default function ThreadDetailScreen() {
     }
   }, [scheduleIdleHide, showHud]);
 
+  useEffect(() => {
+    aiFetchAbortRef.current.aborted = true;
+    setAiCollectedFloors(null);
+    setAiSummaryData(null);
+    setAiSummaryVisible(false);
+    setAiSummaryError(null);
+    setAiSummaryStatus(null);
+    setAiSummaryLoading(false);
+    floorToPageMapRef.current.clear();
+    pendingJumpFloorRef.current = null;
+  }, [tid]);
+
+  useEffect(() => {
+    setAiCollectedFloors(null);
+  }, [onlyOp, filterAuthorId, aiConfig.floorLimit]);
+
+  const mapNgaPostsToAiFloors = useCallback(
+    (
+      posts: NgaPostItem[],
+      attachBaseUrl: string | undefined,
+      opAuthorId: number | undefined,
+      pageNum: number
+    ): AiThreadFloorInput[] =>
+      posts.map((post) => {
+        const inlineImgs = extractImagesFromBbNodes(parseBbCode(post.content, attachBaseUrl));
+        const extraImgs = post.attachs.filter((a) => a.type === 'img').map((a) => a.url);
+        const imageUrls = Array.from(new Set([...inlineImgs, ...extraImgs]));
+        const commentLines = post.comments
+          .slice(0, 4)
+          .map((c) => `[贴条 ${c.author}: ${bbCodeToPlainPreview(c.content, 120)}]`)
+          .join(' ');
+        const mainPlain = bbCodeToPlainPreview(post.content, 520);
+        return {
+          floor: post.lou,
+          floorLabel: post.lou === 0 ? '#0(主楼)' : `#${post.lou}`,
+          author: post.author,
+          isOp: post.authorid === opAuthorId || post.lou === 0,
+          text: commentLines ? `${mainPlain} ${commentLines}` : mainPlain,
+          imageUrls,
+          page: pageNum,
+        };
+      }),
+    []
+  );
+
   const aiFloorsInput = useMemo<AiThreadFloorInput[]>(() => {
     if (!detail?.posts?.length) return [];
-    return detail.posts.map((post) => {
-      const inlineImgs = extractImagesFromBbNodes(parseBbCode(post.content, detail.attachBaseUrl));
-      const extraImgs = post.attachs.filter((a) => a.type === 'img').map((a) => a.url);
-      const imageUrls = Array.from(new Set([...inlineImgs, ...extraImgs]));
-      const commentLines = post.comments
-        .slice(0, 4)
-        .map((c) => `[贴条 ${c.author}: ${bbCodeToPlainPreview(c.content, 120)}]`)
-        .join(' ');
-      const mainPlain = bbCodeToPlainPreview(post.content, 520);
-      return {
-        floor: post.lou,
-        floorLabel: post.lou === 0 ? '#0(主楼)' : `#${post.lou}`,
-        author: post.author,
-        isOp: post.authorid === detail.authorid || post.lou === 0,
-        text: commentLines ? `${mainPlain} ${commentLines}` : mainPlain,
-        imageUrls,
-      };
-    });
-  }, [detail]);
+    return mapNgaPostsToAiFloors(detail.posts, detail.attachBaseUrl, detail.authorid, detail.currentPage);
+  }, [detail, mapNgaPostsToAiFloors]);
 
-  const runAiSummary = useCallback(async () => {
-    if (!detail || aiSummaryLoading) return;
-    if (!aiRuntime.isConfigured) {
-      setAiSummaryVisible(true);
-      setAiSummaryError('尚未配置 AI 密钥或模型，点下方按钮前往「AI 助手设置」填入即可使用。');
-      return;
-    }
-    setAiSummaryVisible(true);
-    setAiSummaryLoading(true);
-    setAiSummaryError(null);
-    try {
-      let images = undefined;
-      if (aiConfig.autoVision && aiRuntime.supportsVision && aiFloorsInput[0]?.imageUrls?.length) {
-        images = await fetchImagesAsBase64(aiFloorsInput[0].imageUrls, {
-          referer: 'https://bbs.nga.cn/',
-          maxImages: 2,
-        });
+  const aiFloorsForChat = useMemo<AiThreadFloorInput[]>(() => {
+    if (aiCollectedFloors && aiCollectedFloors.length > 0) return aiCollectedFloors;
+    return aiFloorsInput;
+  }, [aiCollectedFloors, aiFloorsInput]);
+
+  const handleCancelAiSummary = useCallback(() => {
+    aiFetchAbortRef.current.aborted = true;
+    setAiSummaryLoading(false);
+    setAiSummaryStatus(null);
+    showToast('已取消 AI 读取');
+  }, [showToast]);
+
+  const runAiSummary = useCallback(
+    async (forceRefresh = false) => {
+      if (!detail || aiSummaryLoading) return;
+      if (!aiRuntime.isConfigured) {
+        setAiSummaryVisible(true);
+        setAiSummaryError('尚未配置 AI 密钥或模型，点下方按钮前往「AI 助手设置」填入即可使用。');
+        return;
       }
-      const { data, includedCount } = await summarizeThreadWithAi({
-        endpoint: aiRuntime,
-        communityName: 'NGA 玩家社区',
-        boardName: detail.forumName || params.forumName,
-        title: detail.subject || params.subject || `帖子 #${tid}`,
-        floors: aiFloorsInput,
-        maxFloors: aiConfig.floorLimit,
-        images,
-      });
-      setAiSummaryData(data);
-      setAiSummaryFloorCount(includedCount);
-    } catch (err) {
-      setAiSummaryError(err instanceof Error ? err.message : '生成省流总结失败，请重试');
-    } finally {
-      setAiSummaryLoading(false);
-    }
-  }, [aiConfig.autoVision, aiConfig.floorLimit, aiFloorsInput, aiRuntime, aiSummaryLoading, detail, params.forumName, params.subject, tid]);
+
+      const abortToken = { aborted: false };
+      aiFetchAbortRef.current.aborted = true;
+      aiFetchAbortRef.current = abortToken;
+
+      setAiSummaryVisible(true);
+      setAiSummaryLoading(true);
+      setAiSummaryError(null);
+      setAiSummaryStatus('正在准备读取帖子楼层…');
+
+      try {
+        const effectiveCap = aiConfig.floorLimit === 0 ? 500 : Math.min(500, Math.max(20, aiConfig.floorLimit));
+        const threadTotalPages = Math.max(1, detail.totalPages || 1);
+        const maxPagesToScan = Math.min(threadTotalPages, Math.ceil(effectiveCap / 20), 25);
+
+        let collectedFloors: AiThreadFloorInput[];
+
+        if (!forceRefresh && aiCollectedFloors && aiCollectedFloors.length > 0) {
+          collectedFloors = aiCollectedFloors;
+        } else if (maxPagesToScan <= 1 && detail.currentPage === 1) {
+          collectedFloors = aiFloorsInput;
+        } else {
+          const byFloor = new Map<number, AiThreadFloorInput>();
+          const effectiveAuthorId = onlyOp
+            ? detail.authorid || undefined
+            : filterAuthorId > 0
+              ? filterAuthorId
+              : undefined;
+
+          let networkFetches = 0;
+          for (let p = 1; p <= maxPagesToScan; p++) {
+            if (abortToken.aborted) return;
+            setAiSummaryStatus(
+              `正在读取第 ${p}/${maxPagesToScan} 页（已收集 ${byFloor.size} 层）…`
+            );
+
+            let pageFloors: AiThreadFloorInput[] = [];
+            if (p === detail.currentPage) {
+              pageFloors = mapNgaPostsToAiFloors(
+                detail.posts,
+                detail.attachBaseUrl,
+                detail.authorid,
+                p
+              );
+            } else {
+              if (networkFetches > 0) {
+                await new Promise((resolve) => setTimeout(resolve, 200));
+                if (abortToken.aborted) return;
+              }
+              networkFetches += 1;
+              try {
+                const pageRes = await ngaApi.fetchThreadDetail({
+                  tid,
+                  page: p,
+                  authorid: effectiveAuthorId,
+                  session,
+                });
+                if (abortToken.aborted) return;
+                pageFloors = mapNgaPostsToAiFloors(
+                  pageRes.posts,
+                  pageRes.attachBaseUrl,
+                  pageRes.authorid || detail.authorid,
+                  p
+                );
+              } catch {
+                if (byFloor.size > 0) break;
+                throw new Error(`读取第 ${p} 页楼层失败，请稍后重试`);
+              }
+            }
+
+            for (const fl of pageFloors) {
+              floorToPageMapRef.current.set(fl.floor, p);
+              if (!byFloor.has(fl.floor)) {
+                byFloor.set(fl.floor, fl);
+              }
+            }
+            if (byFloor.size >= effectiveCap) break;
+          }
+
+          collectedFloors = Array.from(byFloor.values())
+            .sort((a, b) => a.floor - b.floor)
+            .slice(0, effectiveCap);
+        }
+
+        if (abortToken.aborted) return;
+        if (collectedFloors.length === 0) {
+          collectedFloors = aiFloorsInput;
+        }
+        setAiCollectedFloors(collectedFloors);
+        setAiSummaryStatus(`已收集 ${collectedFloors.length} 层，AI 正在提炼省流总结…`);
+
+        let images = undefined;
+        if (aiConfig.autoVision && aiRuntime.supportsVision && collectedFloors[0]?.imageUrls?.length) {
+          images = await fetchImagesAsBase64(collectedFloors[0].imageUrls, {
+            referer: 'https://bbs.nga.cn/',
+            maxImages: 2,
+          });
+        }
+        if (abortToken.aborted) return;
+
+        const { data, includedCount } = await summarizeThreadWithAi({
+          endpoint: aiRuntime,
+          communityName: 'NGA 玩家社区',
+          boardName: detail.forumName || params.forumName,
+          title: detail.subject || params.subject || `帖子 #${tid}`,
+          floors: collectedFloors,
+          maxFloors: aiConfig.floorLimit,
+          images,
+        });
+        if (abortToken.aborted) return;
+        setAiSummaryData(data);
+        setAiSummaryFloorCount(includedCount);
+      } catch (err) {
+        if (!abortToken.aborted) {
+          setAiSummaryError(err instanceof Error ? err.message : '生成省流总结失败，请重试');
+        }
+      } finally {
+        if (!abortToken.aborted) {
+          setAiSummaryLoading(false);
+          setAiSummaryStatus(null);
+        }
+      }
+    },
+    [
+      aiCollectedFloors,
+      aiConfig.autoVision,
+      aiConfig.floorLimit,
+      aiFloorsInput,
+      aiRuntime,
+      aiSummaryLoading,
+      detail,
+      filterAuthorId,
+      mapNgaPostsToAiFloors,
+      onlyOp,
+      params.forumName,
+      params.subject,
+      session,
+      tid,
+    ]
+  );
 
   const handleToggleAiSummary = useCallback(() => {
     if (aiSummaryVisible) {
@@ -979,7 +1157,7 @@ export default function ThreadDetailScreen() {
       setAiSummaryVisible(true);
       return;
     }
-    runAiSummary();
+    runAiSummary(false);
   }, [aiSummaryData, aiSummaryVisible, runAiSummary]);
 
   const handleCopyAiSummary = useCallback(async () => {
@@ -1005,26 +1183,36 @@ export default function ThreadDetailScreen() {
         } catch {
           showToast(`第 #${floorNum} 楼在当前页`);
         }
-      } else {
-        showToast(`#${floorNum} 不在当前页，可通过页码跳转查看`);
+        return;
       }
+
+      const mappedPage = floorToPageMapRef.current.get(floorNum);
+      const estimatedPage = Math.max(
+        1,
+        Math.min(totalPages, Math.floor(Math.max(0, floorNum) / 20) + 1)
+      );
+      const targetPage = mappedPage ?? estimatedPage;
+
+      if (targetPage === page) {
+        showToast(`#${floorNum} 可能已被删除或折叠`);
+        return;
+      }
+
+      pendingJumpFloorRef.current = floorNum;
+      showToast(`正在跳转到第 ${targetPage} 页 #${floorNum}…`);
+      loadThread({ targetPage, opFilter: onlyOp });
     },
-    [detail?.posts, showToast]
+    [detail?.posts, loadThread, onlyOp, page, showToast, totalPages]
   );
 
-  const handleOpenAskFloor = useCallback(
-    (post: NgaPostItem) => {
-      const inlineImgs = extractImagesFromBbNodes(parseBbCode(post.content, detail?.attachBaseUrl));
-      const extraImgs = post.attachs.filter((a) => a.type === 'img').map((a) => a.url);
-      setAiChatFocusFloor({
-        floorLabel: post.lou === 0 ? '主楼' : `#${post.lou}`,
-        author: post.author,
-        text: bbCodeToPlainPreview(post.content, 500),
-        imageUrls: Array.from(new Set([...inlineImgs, ...extraImgs])),
-      });
-      setAiChatVisible(true);
+  const handleCopyAuthorId = useCallback(
+    async (authorName: string) => {
+      const clean = (authorName || '').trim();
+      if (!clean) return;
+      await copyTextNative(clean);
+      showToast(`已复制 ID：${clean}`);
     },
-    [detail?.attachBaseUrl]
+    [showToast]
   );
 
   return (
@@ -1170,7 +1358,13 @@ export default function ThreadDetailScreen() {
               onScroll={handleListScroll}
               onScrollEndDrag={handleScrollSettle}
               onMomentumScrollEnd={handleScrollSettle}
-              onScrollToIndexFailed={() => undefined}
+              onScrollToIndexFailed={(info) => {
+                const offset = Math.max(0, info.averageItemLength * info.index);
+                listRef.current?.scrollToOffset({ offset, animated: true });
+                setTimeout(() => {
+                  listRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.12 });
+                }, 180);
+              }}
               ListFooterComponent={
                 detail ? (
                   <View style={styles.listFooterCue}>
@@ -1263,12 +1457,14 @@ export default function ThreadDetailScreen() {
                   <AiThreadSummaryCard
                     visible={aiSummaryVisible}
                     loading={aiSummaryLoading}
+                    loadingStatus={aiSummaryStatus}
                     error={aiSummaryError}
                     data={aiSummaryData}
                     includedCount={aiSummaryFloorCount}
                     modelLabel={aiRuntime.shortLabel}
                     onClose={() => setAiSummaryVisible(false)}
-                    onRegenerate={runAiSummary}
+                    onCancelLoading={handleCancelAiSummary}
+                    onRegenerate={() => runAiSummary(true)}
                     onCopy={handleCopyAiSummary}
                     onOpenChat={() => {
                       setAiChatFocusFloor(null);
@@ -1308,6 +1504,7 @@ export default function ThreadDetailScreen() {
                 <View style={styles.floorHeader}>
                   <Pressable
                     onPress={() => openUserProfile(item.authorid, item.author, item.avatar)}
+                    onLongPress={() => handleCopyAuthorId(item.author)}
                     style={({ pressed }) => [
                       { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, opacity: pressed ? 0.72 : 1 },
                     ]}
@@ -1429,6 +1626,7 @@ export default function ThreadDetailScreen() {
                       >
                         <Pressable
                           onPress={() => openUserProfile(cm.authorid, cm.author, cm.avatar)}
+                          onLongPress={() => handleCopyAuthorId(cm.author)}
                           hitSlop={4}
                           style={{ alignSelf: 'flex-start' }}
                         >
@@ -1486,28 +1684,15 @@ export default function ThreadDetailScreen() {
                     </Pressable>
                   </View>
 
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                    {aiConfig.enabled ? (
-                      <Pressable
-                        onPress={() => handleOpenAskFloor(item)}
-                        style={[styles.floorActionBtn, { backgroundColor: palette.surfaceAlt }]}
-                      >
-                        <Ionicons name="sparkles-outline" size={13} color={palette.accent} />
-                        <Text style={[styles.floorActionText, subtleOutline, { color: palette.accent }]}>
-                          问AI
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                    <Pressable
-                      onPress={() => handleReplyFloor(item)}
-                      style={[styles.floorActionBtn, { backgroundColor: palette.accentSoft }]}
-                    >
-                      <Ionicons name="chatbox-ellipses-outline" size={14} color={palette.accent} />
-                      <Text style={[styles.floorActionText, subtleOutline, { color: palette.accent }]}>
-                        {item.lou === 0 ? '回复主题' : `回复 #${item.lou}`}
-                      </Text>
-                    </Pressable>
-                  </View>
+                  <Pressable
+                    onPress={() => handleReplyFloor(item)}
+                    style={[styles.floorActionBtn, { backgroundColor: palette.accentSoft }]}
+                  >
+                    <Ionicons name="chatbox-ellipses-outline" size={14} color={palette.accent} />
+                    <Text style={[styles.floorActionText, subtleOutline, { color: palette.accent }]}>
+                      {item.lou === 0 ? '回复主题' : `回复 #${item.lou}`}
+                    </Text>
+                  </Pressable>
                 </View>
               </View>
             );
@@ -1812,10 +1997,13 @@ export default function ThreadDetailScreen() {
       {aiConfig.enabled ? (
         <AiThreadChatModal
           visible={aiChatVisible}
+          threadKey={String(tid)}
           threadTitle={detail?.subject || params.subject || `帖子 #${tid}`}
           boardName={detail?.forumName || params.forumName}
-          floors={aiFloorsInput}
+          floors={aiFloorsForChat}
           focusFloor={aiChatFocusFloor}
+          suggestedQuestions={aiSummaryData?.suggestedQuestions}
+          onJumpFloor={handleJumpFloorFromAi}
           onClose={() => setAiChatVisible(false)}
           onOpenSettings={() => router.push('/ai-settings' as any)}
         />
