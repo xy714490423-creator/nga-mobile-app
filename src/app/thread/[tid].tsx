@@ -26,6 +26,8 @@ import {
 } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { AiThreadChatModal, type AiChatFocusFloor } from '@/components/AiThreadChatModal';
+import { AiThreadSummaryCard } from '@/components/AiThreadSummaryCard';
 import { BBCodeRenderer, PostImageBlock } from '@/components/BBCodeRenderer';
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { GlassSurface } from '@/components/GlassSurface';
@@ -35,7 +37,18 @@ import { ReadingSettingsModal } from '@/components/ReadingSettingsModal';
 import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
-import { extractImagesFromBbNodes, parseBbCode } from '@/services/bbcodeParser';
+import {
+  summarizeThreadWithAi,
+  type AiThreadFloorInput,
+  type AiThreadSummaryData,
+} from '@/services/aiAssistant';
+import { fetchImagesAsBase64, useAiConfig } from '@/services/aiStorage';
+import {
+  bbCodeToPlainPreview,
+  extractImagesFromBbNodes,
+  parseBbCode,
+} from '@/services/bbcodeParser';
+import { copyTextNative } from '../../../modules/nga-native-tools';
 import { ngaApi } from '@/services/ngaApi';
 import {
   evaluateVerticalPull,
@@ -107,6 +120,16 @@ export default function ThreadDetailScreen() {
   const [viewerVisible, setViewerVisible] = useState(false);
   const [viewerIndex, setViewerIndex] = useState(0);
   const [voteDeltas, setVoteDeltas] = useState<Record<number, number>>({});
+
+  // AI Assistant state
+  const { config: aiConfig, runtime: aiRuntime } = useAiConfig();
+  const [aiSummaryVisible, setAiSummaryVisible] = useState(false);
+  const [aiSummaryLoading, setAiSummaryLoading] = useState(false);
+  const [aiSummaryError, setAiSummaryError] = useState<string | null>(null);
+  const [aiSummaryData, setAiSummaryData] = useState<AiThreadSummaryData | null>(null);
+  const [aiSummaryFloorCount, setAiSummaryFloorCount] = useState(0);
+  const [aiChatVisible, setAiChatVisible] = useState(false);
+  const [aiChatFocusFloor, setAiChatFocusFloor] = useState<AiChatFocusFloor | null>(null);
 
   // Auto-hiding floating HUD state
   const hudAnim = useRef(new Animated.Value(1)).current;
@@ -889,6 +912,121 @@ export default function ThreadDetailScreen() {
     }
   }, [scheduleIdleHide, showHud]);
 
+  const aiFloorsInput = useMemo<AiThreadFloorInput[]>(() => {
+    if (!detail?.posts?.length) return [];
+    return detail.posts.map((post) => {
+      const inlineImgs = extractImagesFromBbNodes(parseBbCode(post.content, detail.attachBaseUrl));
+      const extraImgs = post.attachs.filter((a) => a.type === 'img').map((a) => a.url);
+      const imageUrls = Array.from(new Set([...inlineImgs, ...extraImgs]));
+      const commentLines = post.comments
+        .slice(0, 4)
+        .map((c) => `[贴条 ${c.author}: ${bbCodeToPlainPreview(c.content, 120)}]`)
+        .join(' ');
+      const mainPlain = bbCodeToPlainPreview(post.content, 520);
+      return {
+        floor: post.lou,
+        floorLabel: post.lou === 0 ? '#0(主楼)' : `#${post.lou}`,
+        author: post.author,
+        isOp: post.authorid === detail.authorid || post.lou === 0,
+        text: commentLines ? `${mainPlain} ${commentLines}` : mainPlain,
+        imageUrls,
+      };
+    });
+  }, [detail]);
+
+  const runAiSummary = useCallback(async () => {
+    if (!detail || aiSummaryLoading) return;
+    if (!aiRuntime.isConfigured) {
+      setAiSummaryVisible(true);
+      setAiSummaryError('尚未配置 AI 密钥或模型，点下方按钮前往「AI 助手设置」填入即可使用。');
+      return;
+    }
+    setAiSummaryVisible(true);
+    setAiSummaryLoading(true);
+    setAiSummaryError(null);
+    try {
+      let images = undefined;
+      if (aiConfig.autoVision && aiRuntime.supportsVision && aiFloorsInput[0]?.imageUrls?.length) {
+        images = await fetchImagesAsBase64(aiFloorsInput[0].imageUrls, {
+          referer: 'https://bbs.nga.cn/',
+          maxImages: 2,
+        });
+      }
+      const { data, includedCount } = await summarizeThreadWithAi({
+        endpoint: aiRuntime,
+        communityName: 'NGA 玩家社区',
+        boardName: detail.forumName || params.forumName,
+        title: detail.subject || params.subject || `帖子 #${tid}`,
+        floors: aiFloorsInput,
+        maxFloors: aiConfig.floorLimit,
+        images,
+      });
+      setAiSummaryData(data);
+      setAiSummaryFloorCount(includedCount);
+    } catch (err) {
+      setAiSummaryError(err instanceof Error ? err.message : '生成省流总结失败，请重试');
+    } finally {
+      setAiSummaryLoading(false);
+    }
+  }, [aiConfig.autoVision, aiConfig.floorLimit, aiFloorsInput, aiRuntime, aiSummaryLoading, detail, params.forumName, params.subject, tid]);
+
+  const handleToggleAiSummary = useCallback(() => {
+    if (aiSummaryVisible) {
+      setAiSummaryVisible(false);
+      return;
+    }
+    if (aiSummaryData) {
+      setAiSummaryVisible(true);
+      return;
+    }
+    runAiSummary();
+  }, [aiSummaryData, aiSummaryVisible, runAiSummary]);
+
+  const handleCopyAiSummary = useCallback(async () => {
+    if (!aiSummaryData) return;
+    const lines = [
+      `【AI 省流】${detail?.subject || ''}`,
+      aiSummaryData.conclusion,
+      ...aiSummaryData.bullets.map(
+        (b) => `• ${b.text}${b.floors.length ? ` (${b.floors.map((n) => `#${n}`).join(' ')})` : ''}`
+      ),
+    ];
+    await copyTextNative(lines.join('\n'));
+    showToast('已复制 AI 省流总结');
+  }, [aiSummaryData, detail?.subject, showToast]);
+
+  const handleJumpFloorFromAi = useCallback(
+    (floorNum: number) => {
+      const idx = (detail?.posts || []).findIndex((p) => p.lou === floorNum);
+      if (idx >= 0) {
+        try {
+          listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.12 });
+          showToast(floorNum === 0 ? '已定位到主楼' : `已定位到 #${floorNum}`);
+        } catch {
+          showToast(`第 #${floorNum} 楼在当前页`);
+        }
+      } else {
+        showToast(`#${floorNum} 不在当前页，可通过页码跳转查看`);
+      }
+    },
+    [detail?.posts, showToast]
+  );
+
+  const handleOpenAskFloor = useCallback(
+    (post: NgaPostItem) => {
+      const inlineImgs = extractImagesFromBbNodes(parseBbCode(post.content, detail?.attachBaseUrl));
+      const extraImgs = post.attachs.filter((a) => a.type === 'img').map((a) => a.url);
+      setAiChatFocusFloor({
+        floorLabel: post.lou === 0 ? '主楼' : `#${post.lou}`,
+        author: post.author,
+        text: bbCodeToPlainPreview(post.content, 500),
+        imageUrls: Array.from(new Set([...inlineImgs, ...extraImgs])),
+      });
+      setAiChatVisible(true);
+    },
+    [detail?.attachBaseUrl]
+  );
+
   return (
     <View style={[styles.container, { backgroundColor: 'transparent' }]}>
       <CatgirlBackdrop />
@@ -897,6 +1035,38 @@ export default function ThreadDetailScreen() {
           title: detail?.forumName || params.forumName || `帖子 #${tid}`,
           headerRight: () => (
             <View style={styles.headerActions}>
+              {aiConfig.enabled ? (
+                <Pressable onPress={handleToggleAiSummary} hitSlop={8}>
+                  <View
+                    style={[
+                      styles.headerTagBtn,
+                      {
+                        backgroundColor: aiSummaryVisible ? palette.accent : palette.accentSoft,
+                        borderColor: palette.accent,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 3,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name="sparkles"
+                      size={11}
+                      color={aiSummaryVisible ? palette.accentText : palette.accent}
+                    />
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: '800',
+                        color: aiSummaryVisible ? palette.accentText : palette.accent,
+                      }}
+                    >
+                      AI
+                    </Text>
+                  </View>
+                </Pressable>
+              ) : null}
+
               <Pressable onPress={handleToggleOnlyOp} hitSlop={8}>
                 <View
                   style={[
@@ -1040,53 +1210,75 @@ export default function ThreadDetailScreen() {
               }
           ListHeaderComponent={
             detail ? (
-              <Pressable
-                onPress={() => showHud(true)}
-                style={[
-                  styles.threadHeader,
-                  { backgroundColor: palette.surface, borderBottomColor: palette.divider },
-                ]}
-              >
-                <Text
-                  {...ANDROID_SAFE_TEXT_PROPS}
-                  selectable
+              <View>
+                <Pressable
+                  onPress={() => showHud(true)}
                   style={[
-                    styles.threadTitle,
-                    textOutline,
-                    {
-                      color: palette.text,
-                      fontSize: Math.round(17.5 * fontScale * 10) / 10,
-                      lineHeight: Math.round(24.5 * fontScale * 10) / 10,
-                    },
+                    styles.threadHeader,
+                    { backgroundColor: palette.surface, borderBottomColor: palette.divider },
                   ]}
                 >
-                  {detail.subject}
-                </Text>
-                <View style={styles.threadMetaRow}>
-                  <Text style={[styles.threadMeta, subtleOutline, { color: palette.textSecondary }]}>
-                    楼主: {detail.author} · {detail.replies} 回复 · TID {detail.tid}
+                  <Text
+                    {...ANDROID_SAFE_TEXT_PROPS}
+                    selectable
+                    style={[
+                      styles.threadTitle,
+                      textOutline,
+                      {
+                        color: palette.text,
+                        fontSize: Math.round(17.5 * fontScale * 10) / 10,
+                        lineHeight: Math.round(24.5 * fontScale * 10) / 10,
+                      },
+                    ]}
+                  >
+                    {detail.subject}
                   </Text>
-                  {onlyOp ? (
-                    <Text style={[styles.opFilterTag, { color: palette.accent }]}>
-                      已开启只看楼主
+                  <View style={styles.threadMetaRow}>
+                    <Text style={[styles.threadMeta, subtleOutline, { color: palette.textSecondary }]}>
+                      楼主: {detail.author} · {detail.replies} 回复 · TID {detail.tid}
                     </Text>
-                  ) : filterAuthorId > 0 ? (
-                    <Pressable
-                      onPress={(e) => {
-                        e.stopPropagation();
-                        setFilterAuthorId(0);
-                        setFilterAuthorName('');
-                        loadThread({ targetPage: 1, authorFilterId: 0 });
-                      }}
-                      hitSlop={6}
-                    >
+                    {onlyOp ? (
                       <Text style={[styles.opFilterTag, { color: palette.accent }]}>
-                        只看 {filterAuthorName || `UID:${filterAuthorId}`} · 点击清除
+                        已开启只看楼主
                       </Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-              </Pressable>
+                    ) : filterAuthorId > 0 ? (
+                      <Pressable
+                        onPress={(e) => {
+                          e.stopPropagation();
+                          setFilterAuthorId(0);
+                          setFilterAuthorName('');
+                          loadThread({ targetPage: 1, authorFilterId: 0 });
+                        }}
+                        hitSlop={6}
+                      >
+                        <Text style={[styles.opFilterTag, { color: palette.accent }]}>
+                          只看 {filterAuthorName || `UID:${filterAuthorId}`} · 点击清除
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                </Pressable>
+
+                {aiConfig.enabled ? (
+                  <AiThreadSummaryCard
+                    visible={aiSummaryVisible}
+                    loading={aiSummaryLoading}
+                    error={aiSummaryError}
+                    data={aiSummaryData}
+                    includedCount={aiSummaryFloorCount}
+                    modelLabel={aiRuntime.shortLabel}
+                    onClose={() => setAiSummaryVisible(false)}
+                    onRegenerate={runAiSummary}
+                    onCopy={handleCopyAiSummary}
+                    onOpenChat={() => {
+                      setAiChatFocusFloor(null);
+                      setAiChatVisible(true);
+                    }}
+                    onOpenSettings={() => router.push('/ai-settings' as any)}
+                    onJumpFloor={handleJumpFloorFromAi}
+                  />
+                ) : null}
+              </View>
             ) : undefined
           }
           renderItem={({ item }) => {
@@ -1294,15 +1486,28 @@ export default function ThreadDetailScreen() {
                     </Pressable>
                   </View>
 
-                  <Pressable
-                    onPress={() => handleReplyFloor(item)}
-                    style={[styles.floorActionBtn, { backgroundColor: palette.accentSoft }]}
-                  >
-                    <Ionicons name="chatbox-ellipses-outline" size={14} color={palette.accent} />
-                    <Text style={[styles.floorActionText, subtleOutline, { color: palette.accent }]}>
-                      {item.lou === 0 ? '回复主题' : `回复 #${item.lou}`}
-                    </Text>
-                  </Pressable>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    {aiConfig.enabled ? (
+                      <Pressable
+                        onPress={() => handleOpenAskFloor(item)}
+                        style={[styles.floorActionBtn, { backgroundColor: palette.surfaceAlt }]}
+                      >
+                        <Ionicons name="sparkles-outline" size={13} color={palette.accent} />
+                        <Text style={[styles.floorActionText, subtleOutline, { color: palette.accent }]}>
+                          问AI
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    <Pressable
+                      onPress={() => handleReplyFloor(item)}
+                      style={[styles.floorActionBtn, { backgroundColor: palette.accentSoft }]}
+                    >
+                      <Ionicons name="chatbox-ellipses-outline" size={14} color={palette.accent} />
+                      <Text style={[styles.floorActionText, subtleOutline, { color: palette.accent }]}>
+                        {item.lou === 0 ? '回复主题' : `回复 #${item.lou}`}
+                      </Text>
+                    </Pressable>
+                  </View>
                 </View>
               </View>
             );
@@ -1602,6 +1807,19 @@ export default function ThreadDetailScreen() {
         visible={readingSheetVisible}
         onClose={() => setReadingSheetVisible(false)}
       />
+
+      {/* AI Thread Follow-Up Chat Bottom Sheet */}
+      {aiConfig.enabled ? (
+        <AiThreadChatModal
+          visible={aiChatVisible}
+          threadTitle={detail?.subject || params.subject || `帖子 #${tid}`}
+          boardName={detail?.forumName || params.forumName}
+          floors={aiFloorsInput}
+          focusFloor={aiChatFocusFloor}
+          onClose={() => setAiChatVisible(false)}
+          onOpenSettings={() => router.push('/ai-settings' as any)}
+        />
+      ) : null}
 
       {/* Favorite Folder Picker Modal */}
       <Modal

@@ -15,6 +15,7 @@ import {
   View,
 } from 'react-native';
 
+import { AiPolishBar } from '@/components/AiPolishBar';
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { getTextOutlineStyle } from '@/constants/ngaTheme';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
@@ -331,6 +332,13 @@ export default function ComposeScreen() {
               color: palette.text,
             },
           ]}
+        />
+
+        <AiPolishBar
+          draft={content}
+          onApplyDraft={setContent}
+          threadTitle={params.subject}
+          quotePreview={params.quoteContent ? bbCodeToPlainPreview(params.quoteContent, 160) : undefined}
         />
 
         {/* Uploaded Images Preview Strip (with official-style + add slot & 1/10 counter) */}

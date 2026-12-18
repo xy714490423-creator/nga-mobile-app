@@ -38,6 +38,7 @@ import {
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { CATGIRL_WALLPAPER_PRESETS } from '@/constants/wallpapers';
 import { useApp } from '@/context/AppContext';
+import { useAiConfig } from '@/services/aiStorage';
 import type { UpdateCheckResult } from '@/services/updater';
 import type { ThemePreference } from '@/types/nga';
 import { ngaAlert } from '@/services/ngaDialog';
@@ -73,6 +74,7 @@ export default function ProfileScreen() {
   const [updateModalVisible, setUpdateModalVisible] = useState(false);
   const [latestUpdateInfo, setLatestUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const localVersionInfo = getLocalAppVersionInfo();
+  const { config: aiConfig, runtime: aiRuntime } = useAiConfig();
 
   const toggleThemeSection = () => {
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
@@ -784,6 +786,19 @@ export default function ProfileScreen() {
       >
         <Text style={[styles.sectionTitle, { color: palette.text }]}>常用功能</Text>
 
+        <MenuRow
+          icon="sparkles-outline"
+          title="AI 助手设置"
+          subtitle={
+            !aiConfig.enabled
+              ? '已关闭 · 点击重新启用（支持多厂商与自定义端口）'
+              : aiRuntime.isConfigured
+                ? `已就绪 · ${aiRuntime.shortLabel}`
+                : '支持 Google / 火山方舟 / DeepSeek / OpenAI 自定义端口'
+          }
+          badgeText={aiConfig.enabled && aiRuntime.isConfigured ? 'ON' : undefined}
+          onPress={() => router.push('/ai-settings' as any)}
+        />
         <MenuRow
           icon="star-outline"
           title="我的收藏夹"

@@ -151,6 +151,7 @@ function RootNavigator() {
         <Stack.Screen name="user/[uid]" options={{ title: '用户详情' }} />
         <Stack.Screen name="login" options={{ title: '登录 NGA 账号' }} />
         <Stack.Screen name="compose" options={{ title: '发表内容' }} />
+        <Stack.Screen name="ai-settings" options={{ title: 'AI 助手设置' }} />
       </Stack>
 
       {clipPrompt ? (

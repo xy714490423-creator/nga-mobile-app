@@ -16,6 +16,8 @@
     "src/types/**/*.ts",
     "src/constants/boards.ts",
     "src/constants/smiles.ts",
+    "src/constants/aiProviders.ts",
+    "src/services/aiAssistant.ts",
     "src/services/gb18030.ts",
     "src/services/ngaJson.ts",
     "src/services/bbcodeParser.ts",
