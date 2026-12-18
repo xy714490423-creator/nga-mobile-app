@@ -2,7 +2,7 @@
   "expo": {
     "name": "NGA玩家社区",
     "slug": "nga-mobile-app",
-    "version": "1.2.1",
+    "version": "1.2.2",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "ngamobileapp",
@@ -12,14 +12,48 @@
     },
     "android": {
       "package": "cn.nga.mobileclient",
-      "versionCode": 21,
+      "versionCode": 22,
       "adaptiveIcon": {
         "backgroundColor": "#F5EBD4",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
         "backgroundImage": "./assets/images/android-icon-background.png",
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "data": [
+            { "scheme": "nga" },
+            { "scheme": "ngabbs" }
+          ],
+          "category": ["BROWSABLE", "DEFAULT"]
+        },
+        {
+          "action": "VIEW",
+          "autoVerify": false,
+          "data": [
+            { "scheme": "https", "host": "nga.178.com", "pathPrefix": "/read.php" },
+            { "scheme": "http", "host": "nga.178.com", "pathPrefix": "/read.php" },
+            { "scheme": "https", "host": "nga.178.com", "pathPrefix": "/thread.php" },
+            { "scheme": "https", "host": "ngabbs.com", "pathPrefix": "/read.php" },
+            { "scheme": "http", "host": "ngabbs.com", "pathPrefix": "/read.php" },
+            { "scheme": "https", "host": "ngabbs.com", "pathPrefix": "/thread.php" },
+            { "scheme": "https", "host": "bbs.nga.cn", "pathPrefix": "/read.php" },
+            { "scheme": "http", "host": "bbs.nga.cn", "pathPrefix": "/read.php" },
+            { "scheme": "https", "host": "bbs.nga.cn", "pathPrefix": "/thread.php" },
+            { "scheme": "https", "host": "g.nga.cn", "pathPrefix": "/read.php" }
+          ],
+          "category": ["BROWSABLE", "DEFAULT"]
+        },
+        {
+          "action": "SEND",
+          "data": [
+            { "mimeType": "text/plain" }
+          ],
+          "category": ["DEFAULT"]
+        }
+      ]
     },
     "web": {
       "output": "single",

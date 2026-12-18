@@ -22,11 +22,51 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class NgaNativeToolsModule : Module() {
   private val downloadCancelled = AtomicBoolean(false)
+  @Volatile private var pendingIncomingShare: String? = null
+
+  private fun extractShareTextFromIntent(intent: Intent?): String? {
+    if (intent == null) return null
+    if (intent.getBooleanExtra("__nga_share_consumed__", false)) return null
+    return when (intent.action) {
+      Intent.ACTION_SEND -> {
+        val extraText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+        val clipText = intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
+        val chosen = if (!extraText.isNullOrBlank()) extraText else clipText
+        if (!chosen.isNullOrBlank()) {
+          intent.putExtra("__nga_share_consumed__", true)
+          chosen
+        } else {
+          null
+        }
+      }
+      Intent.ACTION_VIEW -> {
+        val dataStr = intent.dataString?.trim()
+        if (!dataStr.isNullOrBlank() && !dataStr.startsWith("ngamobileapp://", ignoreCase = true)) {
+          intent.putExtra("__nga_share_consumed__", true)
+          dataStr
+        } else {
+          null
+        }
+      }
+      else -> null
+    }
+  }
 
   override fun definition() = ModuleDefinition {
     Name("NgaNativeTools")
 
-    Events("onDownloadProgress")
+    Events("onDownloadProgress", "onIncomingShare")
+
+    OnNewIntent { intent ->
+      val extracted = extractShareTextFromIntent(intent)
+      if (!extracted.isNullOrBlank()) {
+        pendingIncomingShare = extracted
+        try {
+          sendEvent("onIncomingShare", mapOf("payload" to extracted))
+        } catch (_: Exception) {
+        }
+      }
+    }
 
     AsyncFunction("setAppBrightnessAsync") { value: Double ->
       val activity = appContext.currentActivity ?: return@AsyncFunction false
@@ -66,6 +106,30 @@ class NgaNativeToolsModule : Module() {
         ?: return@AsyncFunction false
       clipboard.setPrimaryClip(ClipData.newPlainText("nga", text))
       true
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("getClipboardTextAsync") {
+      val ctx = appContext.reactContext ?: return@AsyncFunction ""
+      try {
+        val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+          ?: return@AsyncFunction ""
+        val clip = clipboard.primaryClip ?: return@AsyncFunction ""
+        if (clip.itemCount <= 0) return@AsyncFunction ""
+        val raw = clip.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim() ?: ""
+        if (raw.length > 2048) raw.substring(0, 2048) else raw
+      } catch (_: Exception) {
+        ""
+      }
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("consumeIncomingShareAsync") {
+      val queued = pendingIncomingShare
+      if (!queued.isNullOrBlank()) {
+        pendingIncomingShare = null
+        return@AsyncFunction queued
+      }
+      val fromActivity = extractShareTextFromIntent(appContext.currentActivity?.intent)
+      fromActivity ?: ""
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("cancelApkDownloadAsync") {

@@ -17,14 +17,16 @@ interface NgaNativeToolsNative {
   restoreSystemBrightnessAsync(): Promise<boolean>;
   getSystemBrightnessAsync(): Promise<number>;
   copyToClipboardAsync(text: string): Promise<boolean>;
+  getClipboardTextAsync?: () => Promise<string>;
+  consumeIncomingShareAsync?: () => Promise<string>;
   downloadApkAsync(url: string, fileName: string): Promise<ApkDownloadResult>;
   cancelApkDownloadAsync(): Promise<boolean>;
   canRequestPackageInstallsAsync(): Promise<boolean>;
   openUnknownSourcesSettingsAsync(): Promise<boolean>;
   installApkAsync(filePath: string): Promise<boolean>;
   addListener?: (
-    eventName: 'onDownloadProgress',
-    listener: (event: ApkDownloadProgress) => void
+    eventName: 'onDownloadProgress' | 'onIncomingShare',
+    listener: (event: any) => void
   ) => { remove: () => void };
 }
 
@@ -60,13 +62,58 @@ export async function getSystemBrightness(): Promise<number> {
   }
 }
 
+let lastSelfCopiedText = '';
+
+export function getLastSelfCopiedText(): string {
+  return lastSelfCopiedText;
+}
+
 export async function copyTextNative(text: string): Promise<boolean> {
+  lastSelfCopiedText = text.trim();
   if (!nativeModule?.copyToClipboardAsync) return false;
   try {
     return await nativeModule.copyToClipboardAsync(text);
   } catch {
     return false;
   }
+}
+
+export async function getClipboardTextNative(): Promise<string> {
+  if (!nativeModule?.getClipboardTextAsync) return '';
+  try {
+    return (await nativeModule.getClipboardTextAsync()) || '';
+  } catch {
+    return '';
+  }
+}
+
+export async function consumeIncomingShareNative(): Promise<string> {
+  if (!nativeModule?.consumeIncomingShareAsync) return '';
+  try {
+    return (await nativeModule.consumeIncomingShareAsync()) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function subscribeIncomingShare(
+  listener: (payload: string) => void
+): () => void {
+  if (!nativeModule?.addListener) {
+    return () => undefined;
+  }
+  const sub = nativeModule.addListener('onIncomingShare', (ev: { payload?: string }) => {
+    if (ev?.payload) {
+      listener(ev.payload);
+    }
+  });
+  return () => {
+    try {
+      sub?.remove?.();
+    } catch {
+      // ignore
+    }
+  };
 }
 
 export function subscribeApkDownloadProgress(

@@ -543,3 +543,99 @@ export function evaluateVerticalPull(opts: {
   }
   return { mode: 'first_boundary', ready: false, targetPage: null };
 }
+
+export type NgaShareTarget =
+  | { kind: 'thread'; tid: number; page?: number; pid?: number; authorid?: number }
+  | { kind: 'board'; fid: number };
+
+export function buildNgaRouteFromShare(target: NgaShareTarget): string {
+  if (target.kind === 'board') {
+    return `/board/${target.fid}`;
+  }
+  const q: string[] = [];
+  if (target.page && target.page > 1) q.push(`page=${target.page}`);
+  if (target.pid && target.pid > 0) q.push(`pid=${target.pid}`);
+  if (target.authorid && target.authorid > 0) q.push(`authorid=${target.authorid}`);
+  return q.length > 0 ? `/thread/${target.tid}?${q.join('&')}` : `/thread/${target.tid}`;
+}
+
+/**
+ * Parse NGA thread & board links across official web domains (nga.178.com, ngabbs.com, bbs.nga.cn, g.nga.cn),
+ * wakeup URI schemes (nga://, ngabbs://, ngamobileapp://), and mixed WeChat/QQ share copy-text.
+ */
+export function parseNgaShareLink(rawInput?: string): NgaShareTarget | null {
+  if (!rawInput) return null;
+  let url = rawInput.trim();
+  if (!url) return null;
+
+  if (/\s/.test(url) || (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && url.includes('://'))) {
+    const embedded = url.match(
+      /(?:ngamobileapp|ngabbs|nga|https?):\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'*+,;=%]+/i
+    );
+    if (embedded?.[0]) {
+      url = embedded[0].replace(/[,.!?;:)]+$/, '');
+    }
+  }
+
+  const selfThread = url.match(/^ngamobileapp:\/\/thread\/(\d{4,14})/i);
+  if (selfThread?.[1]) {
+    const tid = Number(selfThread[1]);
+    if (tid > 0) {
+      const pageM = url.match(/[?&]page=(\d+)/i);
+      const pidM = url.match(/[?&]pid=(\d+)/i);
+      return {
+        kind: 'thread',
+        tid,
+        page: pageM?.[1] ? Math.max(1, Number(pageM[1]) || 1) : undefined,
+        pid: pidM?.[1] ? Number(pidM[1]) || undefined : undefined,
+      };
+    }
+  }
+
+  const selfBoard = url.match(/^ngamobileapp:\/\/board\/(-?\d{1,10})/i);
+  if (selfBoard?.[1]) {
+    const fid = Number(selfBoard[1]);
+    if (Number.isFinite(fid) && fid !== 0) {
+      return { kind: 'board', fid };
+    }
+  }
+
+  const isNgaScheme = /^(?:nga|ngabbs):\/\//i.test(url);
+  const isNgaWebHost =
+    /(?:^|\/\/)[^/]*(?:nga\.178\.com|ngabbs\.com|bbs\.nga\.cn|g\.nga\.cn|nga\.cn)/i.test(url);
+
+  if (!isNgaScheme && !isNgaWebHost) {
+    return null;
+  }
+
+  const tidMatch =
+    url.match(/[?&]tid=(\d{4,14})/i) ||
+    (isNgaScheme ? url.match(/(?:\/thread\/|tid=)(\d{4,14})/i) : null);
+  if (tidMatch?.[1]) {
+    const tid = Number(tidMatch[1]);
+    if (tid > 0) {
+      const pageM = url.match(/[?&]page=(\d+)/i);
+      const pidM = url.match(/[?&]pid=(\d+)/i);
+      const authorM = url.match(/[?&]authorid=(\d+)/i);
+      return {
+        kind: 'thread',
+        tid,
+        page: pageM?.[1] ? Math.max(1, Number(pageM[1]) || 1) : undefined,
+        pid: pidM?.[1] ? Number(pidM[1]) || undefined : undefined,
+        authorid: authorM?.[1] ? Number(authorM[1]) || undefined : undefined,
+      };
+    }
+  }
+
+  const fidMatch =
+    url.match(/[?&]fid=(-?\d{1,10})/i) ||
+    (isNgaScheme ? url.match(/(?:\/board\/|\/forum\/|fid=)(-?\d{1,10})/i) : null);
+  if (fidMatch?.[1]) {
+    const fid = Number(fidMatch[1]);
+    if (Number.isFinite(fid) && fid !== 0) {
+      return { kind: 'board', fid };
+    }
+  }
+
+  return null;
+}

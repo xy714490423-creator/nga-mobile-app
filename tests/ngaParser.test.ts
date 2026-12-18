@@ -45,6 +45,7 @@ import {
   subscribeNgaDialog,
 } from '../src/services/ngaDialog';
 import {
+  buildNgaRouteFromShare,
   computeDialedPage,
   decodeNgaBuffer,
   evaluateVerticalPull,
@@ -54,6 +55,7 @@ import {
   normalizeObjectList,
   parseCookieString,
   parseNgaJson,
+  parseNgaShareLink,
   resolveBoardIconCandidates,
   resolveCyclicSwipeIndex,
   resolveImageCandidates,
@@ -1180,4 +1182,30 @@ test('v1.2.1 global search no-match detector, cross-board forumName parsing, and
   assert.equal(second?.buttons.length, 2);
   assert.equal(currentTitle, null);
   unsub();
+});
+
+test('parseNgaShareLink intercepts official nga schemes, web share URLs, negative fid subforums, and mixed WeChat text', () => {
+  const webShare = parseNgaShareLink(
+    '【NGA玩家社区】这份配队攻略超详细 https://ngabbs.com/read.php?tid=42889911&page=2&rand=451 快看'
+  );
+  assert.deepEqual(webShare, {
+    kind: 'thread',
+    tid: 42889911,
+    page: 2,
+    pid: undefined,
+    authorid: undefined,
+  });
+  assert.equal(buildNgaRouteFromShare(webShare!), '/thread/42889911?page=2');
+
+  const schemeWake = parseNgaShareLink('nga://read.php?tid=41990022&pid=778899');
+  assert.equal(schemeWake?.kind, 'thread');
+  if (schemeWake?.kind === 'thread') {
+    assert.equal(schemeWake.tid, 41990022);
+    assert.equal(schemeWake.pid, 778899);
+  }
+  assert.equal(buildNgaRouteFromShare(schemeWake!), '/thread/41990022?pid=778899');
+
+  const negBoard = parseNgaShareLink('https://bbs.nga.cn/thread.php?fid=-7');
+  assert.deepEqual(negBoard, { kind: 'board', fid: -7 });
+  assert.equal(buildNgaRouteFromShare(negBoard!), '/board/-7');
 });
