@@ -812,6 +812,123 @@ export function buildThreadContextText(opts: {
   };
 }
 
+export interface AiSelectedImageCandidate {
+  url: string;
+  floor: number;
+  floorLabel: string;
+  author: string;
+}
+
+export function selectThreadImageCandidates(opts: {
+  floors: AiThreadFloorInput[];
+  question: string;
+  focusFloor?: { floorLabel: string; author: string; imageUrls?: string[] } | null;
+  maxImages?: number;
+}): {
+  selected: AiSelectedImageCandidate[];
+  omittedFloors: number[];
+  totalThreadImages: number;
+} {
+  const limit = Math.max(1, opts.maxImages ?? 12);
+  const selected: AiSelectedImageCandidate[] = [];
+  const seenUrls = new Set<string>();
+  const allUniqueUrls = new Set<string>();
+
+  for (const fl of opts.floors) {
+    for (const rawUrl of fl.imageUrls || []) {
+      const u = rawUrl.trim();
+      if (/^https?:\/\//i.test(u)) allUniqueUrls.add(u);
+    }
+  }
+  if (opts.focusFloor?.imageUrls) {
+    for (const rawUrl of opts.focusFloor.imageUrls) {
+      const u = rawUrl.trim();
+      if (/^https?:\/\//i.test(u)) allUniqueUrls.add(u);
+    }
+  }
+
+  const pushFloorImages = (
+    urls: string[] | undefined,
+    floor: number,
+    floorLabel: string,
+    author: string
+  ) => {
+    if (!urls || urls.length === 0 || selected.length >= limit) return;
+    for (const rawUrl of urls) {
+      if (selected.length >= limit) break;
+      const url = rawUrl.trim();
+      if (!/^https?:\/\//i.test(url) || seenUrls.has(url)) continue;
+      seenUrls.add(url);
+      selected.push({ url, floor, floorLabel, author });
+    }
+  };
+
+  // Priority 1: Explicitly mentioned floor numbers (e.g. 22楼 / #187)
+  const mentionedFloors = extractMentionedFloorsFromQuestion(opts.question);
+  for (const targetFloor of mentionedFloors) {
+    const matched = opts.floors.find((f) => f.floor === targetFloor);
+    if (matched) {
+      pushFloorImages(matched.imageUrls, matched.floor, matched.floorLabel, matched.author);
+    }
+  }
+
+  // Priority 2: Explicitly mentioned author IDs (e.g. TIEMPO123)
+  const mentionedAuthors = findMentionedAuthorsInQuestion(opts.question, opts.floors);
+  if (mentionedAuthors.length > 0) {
+    const authorSet = new Set(mentionedAuthors.map((a) => a.toLowerCase()));
+    for (const fl of opts.floors) {
+      if (selected.length >= limit) break;
+      if (authorSet.has((fl.author || '').trim().toLowerCase())) {
+        pushFloorImages(fl.imageUrls, fl.floor, fl.floorLabel, fl.author);
+      }
+    }
+  }
+
+  // Priority 3: Explicitly focused floor (if any)
+  if (opts.focusFloor?.imageUrls?.length) {
+    pushFloorImages(
+      opts.focusFloor.imageUrls,
+      -1,
+      opts.focusFloor.floorLabel,
+      opts.focusFloor.author
+    );
+  }
+
+  // Priority 4: OP floor images
+  if (opts.floors[0]) {
+    pushFloorImages(
+      opts.floors[0].imageUrls,
+      opts.floors[0].floor,
+      opts.floors[0].floorLabel,
+      opts.floors[0].author
+    );
+  }
+
+  // Priority 5: Remaining thread floors with images (fills up to limit = 12)
+  for (const fl of opts.floors) {
+    if (selected.length >= limit) break;
+    pushFloorImages(fl.imageUrls, fl.floor, fl.floorLabel, fl.author);
+  }
+
+  // Collect floor numbers that still had unselected images (for transparent notice)
+  const omittedFloors: number[] = [];
+  for (const fl of opts.floors) {
+    const hasUnselected = (fl.imageUrls || []).some((rawUrl) => {
+      const u = rawUrl.trim();
+      return /^https?:\/\//i.test(u) && !seenUrls.has(u);
+    });
+    if (hasUnselected && !omittedFloors.includes(fl.floor)) {
+      omittedFloors.push(fl.floor);
+    }
+  }
+
+  return {
+    selected,
+    omittedFloors: omittedFloors.slice(0, 8),
+    totalThreadImages: allUniqueUrls.size,
+  };
+}
+
 function extractFloorNumbersFromText(text: string): number[] {
   const found: number[] = [];
   const regex = /#(\d+)|(\d+)楼/g;
@@ -825,21 +942,228 @@ function extractFloorNumbersFromText(text: string): number[] {
   return found.slice(0, 4);
 }
 
+function sanitizeDirtyJson(raw: string): string {
+  // Escape literal newlines/tabs inside JSON strings and drop trailing commas before } or ]
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        out += ch;
+        continue;
+      }
+      if (ch === '\n') {
+        out += '\\n';
+        continue;
+      }
+      if (ch === '\r') {
+        continue;
+      }
+      if (ch === '\t') {
+        out += '\\t';
+        continue;
+      }
+      out += ch;
+    } else {
+      if (ch === '"') inString = true;
+      out += ch;
+    }
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function repairTruncatedJson(sanitized: string): string | null {
+  const start = sanitized.indexOf('{');
+  if (start < 0) return null;
+  const src = sanitized.slice(start).trim();
+  if (!src) return null;
+
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  let lastValidClosedIdx = -1;
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{' || ch === '[') {
+      stack.push(ch);
+    } else if (ch === '}' || ch === ']') {
+      const top = stack[stack.length - 1];
+      if ((ch === '}' && top === '{') || (ch === ']' && top === '[')) {
+        stack.pop();
+        lastValidClosedIdx = i;
+      }
+    }
+  }
+
+  const candidates: string[] = [];
+
+  let c1 = src;
+  if (inString) {
+    c1 = c1.replace(/\\+$/, '') + '"';
+  }
+  c1 = c1
+    .replace(/,\s*"[^"]*"\s*:\s*$/, '')
+    .replace(/,\s*"[^"]*"\s*$/, '')
+    .replace(/[:,]\s*$/, '');
+  const closeStack1: string[] = [];
+  let inStr1 = false;
+  let esc1 = false;
+  for (let i = 0; i < c1.length; i++) {
+    const ch = c1[i];
+    if (inStr1) {
+      if (esc1) esc1 = false;
+      else if (ch === '\\') esc1 = true;
+      else if (ch === '"') inStr1 = false;
+    } else if (ch === '"') {
+      inStr1 = true;
+    } else if (ch === '{') {
+      closeStack1.push('}');
+    } else if (ch === '[') {
+      closeStack1.push(']');
+    } else if (ch === '}' || ch === ']') {
+      closeStack1.pop();
+    }
+  }
+  candidates.push(c1.replace(/,\s*$/, '') + closeStack1.reverse().join(''));
+
+  if (lastValidClosedIdx > 0 && lastValidClosedIdx < src.length - 1) {
+    const c2 = src.slice(0, lastValidClosedIdx + 1).replace(/,\s*$/, '');
+    const closeStack2: string[] = [];
+    let inStr2 = false;
+    let esc2 = false;
+    for (let i = 0; i < c2.length; i++) {
+      const ch = c2[i];
+      if (inStr2) {
+        if (esc2) esc2 = false;
+        else if (ch === '\\') esc2 = true;
+        else if (ch === '"') inStr2 = false;
+      } else if (ch === '"') {
+        inStr2 = true;
+      } else if (ch === '{') {
+        closeStack2.push('}');
+      } else if (ch === '[') {
+        closeStack2.push(']');
+      } else if (ch === '}' || ch === ']') {
+        closeStack2.pop();
+      }
+    }
+    candidates.push(c2 + closeStack2.reverse().join(''));
+  }
+
+  for (const cand of candidates) {
+    try {
+      const cleaned = cand.replace(/,\s*([}\]])/g, '$1');
+      JSON.parse(cleaned);
+      return cleaned;
+    } catch {
+      // try next repair strategy
+    }
+  }
+  return null;
+}
+
+function tryParseSummaryObject(rawText: string): Record<string, unknown> | null {
+  const stripped = rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const firstBrace = stripped.indexOf('{');
+  if (firstBrace < 0) return null;
+  const lastBrace = stripped.lastIndexOf('}');
+  const jsonSlice =
+    lastBrace > firstBrace ? stripped.slice(firstBrace, lastBrace + 1) : stripped.slice(firstBrace);
+
+  try {
+    const obj = JSON.parse(jsonSlice);
+    if (obj && typeof obj === 'object') return obj as Record<string, unknown>;
+  } catch {
+    // continue
+  }
+
+  const sanitizedFull = sanitizeDirtyJson(stripped.slice(firstBrace));
+  const sanitizedSlice = sanitizeDirtyJson(jsonSlice);
+  try {
+    const obj = JSON.parse(sanitizedSlice);
+    if (obj && typeof obj === 'object') return obj as Record<string, unknown>;
+  } catch {
+    // continue
+  }
+
+  const repaired = repairTruncatedJson(sanitizedFull);
+  if (repaired) {
+    try {
+      const obj = JSON.parse(repaired);
+      if (obj && typeof obj === 'object') return obj as Record<string, unknown>;
+    } catch {
+      // continue
+    }
+  }
+
+  const conclusionM = sanitizedFull.match(/"conclusion"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  if (conclusionM) {
+    let conclusion = conclusionM[1];
+    try {
+      conclusion = JSON.parse(`"${conclusionM[1]}"`);
+    } catch {
+      // keep raw
+    }
+    const bullets: Array<{ text: string; floors: number[] }> = [];
+    const bulletRe = /"text"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"floors"\s*:\s*\[([^\]]*)\]/g;
+    let bm: RegExpExecArray | null;
+    while ((bm = bulletRe.exec(sanitizedFull)) !== null) {
+      let text = bm[1];
+      try {
+        text = JSON.parse(`"${bm[1]}"`);
+      } catch {
+        // keep
+      }
+      const floors = bm[2]
+        .split(',')
+        .map((n) => Number(n.trim()))
+        .filter((n) => Number.isFinite(n));
+      if (text.trim()) bullets.push({ text, floors });
+    }
+    return { conclusion, bullets, stances: [], jargons: [], suggestedQuestions: [] };
+  }
+
+  return null;
+}
+
 export function parseThreadSummaryJson(rawText: string): AiThreadSummaryData {
   const stripped = rawText
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
 
-  let jsonCandidate = stripped;
-  const firstBrace = stripped.indexOf('{');
-  const lastBrace = stripped.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    jsonCandidate = stripped.slice(firstBrace, lastBrace + 1);
-  }
-
-  try {
-    const parsed = JSON.parse(jsonCandidate) as Record<string, unknown>;
+  const parsed = tryParseSummaryObject(stripped);
+  if (parsed) {
     const conclusion =
       typeof parsed.conclusion === 'string' && parsed.conclusion.trim()
         ? stripHtmlTags(parsed.conclusion)
@@ -920,8 +1244,6 @@ export function parseThreadSummaryJson(rawText: string): AiThreadSummaryData {
         suggestedQuestions,
       };
     }
-  } catch {
-    // Gracefully fall back to plain text summary below
   }
 
   const plainLines = stripped
@@ -949,6 +1271,7 @@ export async function summarizeThreadWithAi(opts: {
   floors: AiThreadFloorInput[];
   maxFloors?: number;
   images?: AiImageInput[];
+  imageManifestNote?: string;
   fetchImpl?: typeof fetch;
 }): Promise<{ data: AiThreadSummaryData; includedCount: number }> {
   const { contextText, includedCount } = buildThreadContextText({
@@ -968,8 +1291,20 @@ export async function summarizeThreadWithAi(opts: {
     '  "jargons": [{"term": "帖中出现的黑话/缩写/专有名词", "explain": "大白话解释"}],',
     '  "suggestedQuestions": ["紧扣本帖内容、读者最想接着追问的短问题1（≤16字）", "短问题2（≤16字）", "短问题3（≤16字）"]',
     '}',
-    '要求：bullets 给 3~4 条；stances 给 2~3 条且 percent 总和为 100（无明显争议也可按讨论重心分配）；jargons 若帖中无黑话或术语可返回空数组 []；suggestedQuestions 必须贴合本帖实际话题（不要套用无关模板）；floors 填阿拉伯楼层号。',
+    '硬性要求：',
+    '1. 所有 JSON 字段的文本内容必须严格使用简体中文输出（严禁使用英文总结，原帖专有名词/缩写除外）；',
+    '2. bullets 给 3~4 条；stances 给 2~3 条且 percent 总和为 100；jargons 若帖中无黑话或术语可返回空数组 []；',
+    '3. suggestedQuestions 给 2~3 条贴合本帖实际话题的中文短问题；floors 填阿拉伯楼层号；',
+    '4. 务必确保输出完整且合法的 JSON（字符串内不要直接换行）。',
   ].join('\n');
+
+  const userContent = [
+    '请使用简体中文快速省流总结以下帖子内容（严格按 JSON 格式输出）：',
+    opts.imageManifestNote ? `\n${opts.imageManifestNote}` : '',
+    `\n${contextText}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const res = await callAiChat({
     ...opts.endpoint,
@@ -977,11 +1312,11 @@ export async function summarizeThreadWithAi(opts: {
     messages: [
       {
         role: 'user',
-        content: `请帮我快速省流总结以下帖子内容：\n\n${contextText}`,
+        content: userContent,
         images: opts.images && opts.images.length > 0 ? opts.images : undefined,
       },
     ],
-    maxTokens: 1800,
+    maxTokens: 4096,
     fetchImpl: opts.fetchImpl,
   });
 
@@ -1006,6 +1341,7 @@ export async function askThreadWithAi(opts: {
   history: AiChatMessage[];
   question: string;
   images?: AiImageInput[];
+  imageManifestNote?: string;
   focusFloorNote?: string;
   fetchImpl?: typeof fetch;
 }): Promise<AiChatResponse> {
@@ -1024,14 +1360,15 @@ export async function askThreadWithAi(opts: {
   const systemPrompt = [
     `你是${opts.communityName}贴内阅读助手，负责结合当前帖子楼层（和附带配图）准确、简洁地回答用户提问。`,
     '回答要求：',
-    '1. 优先依据帖内事实回答，引用具体楼层时统一标注为 #数字 格式（如 #6、#14、#23），方便客户端生成可跳转楼层标签；',
-    '2. 若用户询问某位 ID 在本帖的发言或观点，请把该用户在本帖出现的所有楼层按顺序逐层列出，每一层都务必标出对应 #楼号；',
-    '3. 若帖内没提到或当前未抓取到对应楼层，如实说明后再结合常识补充；',
-    '4. 用中文清晰分段回答，避免啰嗦和套话。',
+    '1. 必须全程严格使用简体中文清晰分段回答（严禁擅自切换英文，除非用户明确要求）；',
+    '2. 优先依据帖内事实与随消息附带的配图内容回答，引用具体楼层时统一标注为 #数字 格式（如 #6、#14、#23），方便客户端生成可跳转楼层标签；',
+    '3. 若用户询问某位 ID 在本帖的发言或观点，请把该用户在本帖出现的所有楼层按顺序逐层列出，每一层都务必标出对应 #楼号；若随消息附带了该楼层的配图，请一并结合图片内容描述清楚；',
+    '4. 若帖内没提到或当前未抓取到对应楼层/配图，如实说明后再结合常识补充。',
     '',
     '以下是当前帖子上下文：',
     contextText,
     opts.focusFloorNote ? `\n【用户特别关注的楼层】\n${stripHtmlTags(opts.focusFloorNote)}` : '',
+    opts.imageManifestNote ? `\n${opts.imageManifestNote}` : '',
   ].join('\n');
 
   const trimmedHistory = opts.history.slice(-8);
@@ -1048,7 +1385,7 @@ export async function askThreadWithAi(opts: {
     ...opts.endpoint,
     systemPrompt,
     messages,
-    maxTokens: 1600,
+    maxTokens: 4096,
     fetchImpl: opts.fetchImpl,
   });
 }
@@ -1079,7 +1416,8 @@ export async function polishReplyWithAi(opts: {
   const systemPrompt = [
     `你是${communityLabel}的回帖润色助手。请严格遵循要求改写用户的回复草稿：`,
     `- 目标风格：${styleDesc[opts.style]}`,
-    '- 严禁编造用户没说过的事实，保留原文中的 BBCode/表情标签（如有）。',
+    '- 必须使用简体中文输出改写正文（保留原文中的英文专有名词/缩写和 BBCode/表情标签）。',
+    '- 严禁编造用户没说过的事实。',
     '- 只直接输出改写后的回复正文，不要加引号，不要写“改写如下：”等解释前缀。',
   ].join('\n');
 
@@ -1093,7 +1431,7 @@ export async function polishReplyWithAi(opts: {
     ...opts.endpoint,
     systemPrompt,
     messages: [{ role: 'user', content: contextLines.join('\n\n') }],
-    maxTokens: 800,
+    maxTokens: 2048,
     timeoutMs: 30000,
     fetchImpl: opts.fetchImpl,
   });

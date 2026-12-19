@@ -42,7 +42,7 @@ import {
   type AiThreadFloorInput,
   type AiThreadSummaryData,
 } from '@/services/aiAssistant';
-import { fetchImagesAsBase64, useAiConfig } from '@/services/aiStorage';
+import { fetchLabeledImagesAsBase64, useAiConfig } from '@/services/aiStorage';
 import {
   bbCodeToPlainPreview,
   extractImagesFromBbNodes,
@@ -132,6 +132,11 @@ export default function ThreadDetailScreen() {
   const [aiCollectedFloors, setAiCollectedFloors] = useState<AiThreadFloorInput[] | null>(null);
   const [aiChatVisible, setAiChatVisible] = useState(false);
   const [aiChatFocusFloor, setAiChatFocusFloor] = useState<AiChatFocusFloor | null>(null);
+  const [aiReturnState, setAiReturnState] = useState<{
+    source: 'chat' | 'summary';
+    fromPage: number;
+    jumpedFloor: number;
+  } | null>(null);
   const aiFetchAbortRef = useRef<{ aborted: boolean }>({ aborted: false });
   const floorToPageMapRef = useRef<Map<number, number>>(new Map());
   const pendingJumpFloorRef = useRef<number | null>(null);
@@ -945,6 +950,7 @@ export default function ThreadDetailScreen() {
     setAiSummaryError(null);
     setAiSummaryStatus(null);
     setAiSummaryLoading(false);
+    setAiReturnState(null);
     floorToPageMapRef.current.clear();
     pendingJumpFloorRef.current = null;
   }, [tid]);
@@ -1099,11 +1105,26 @@ export default function ThreadDetailScreen() {
         setAiSummaryStatus(`已收集 ${collectedFloors.length} 层，AI 正在提炼省流总结…`);
 
         let images = undefined;
+        let imageManifestNote: string | undefined;
         if (aiConfig.autoVision && aiRuntime.supportsVision && collectedFloors[0]?.imageUrls?.length) {
-          images = await fetchImagesAsBase64(collectedFloors[0].imageUrls, {
-            referer: 'https://bbs.nga.cn/',
-            maxImages: 2,
-          });
+          const opFloor = collectedFloors[0];
+          const fetched = await fetchLabeledImagesAsBase64(
+            (opFloor.imageUrls || []).slice(0, 4).map((url) => ({
+              url,
+              label: `${opFloor.floorLabel} (${opFloor.author})`,
+            })),
+            {
+              referer: 'https://bbs.nga.cn/',
+              maxImages: 4,
+              maxBytesPerImage: 4_500_000,
+              maxTotalBytes: 10_000_000,
+              timeoutMs: 10000,
+            }
+          );
+          if (fetched.images.length > 0) {
+            images = fetched.images;
+            imageManifestNote = `【主楼附带配图（共 ${fetched.images.length} 张）】\n${fetched.labels.map((l, i) => `图${i + 1}：${l}`).join('\n')}`;
+          }
         }
         if (abortToken.aborted) return;
 
@@ -1115,6 +1136,7 @@ export default function ThreadDetailScreen() {
           floors: collectedFloors,
           maxFloors: aiConfig.floorLimit,
           images,
+          imageManifestNote,
         });
         if (abortToken.aborted) return;
         setAiSummaryData(data);
@@ -1174,7 +1196,13 @@ export default function ThreadDetailScreen() {
   }, [aiSummaryData, detail?.subject, showToast]);
 
   const handleJumpFloorFromAi = useCallback(
-    (floorNum: number) => {
+    (floorNum: number, source: 'chat' | 'summary' = 'summary') => {
+      setAiReturnState({
+        source,
+        fromPage: page,
+        jumpedFloor: floorNum,
+      });
+
       const idx = (detail?.posts || []).findIndex((p) => p.lou === floorNum);
       if (idx >= 0) {
         try {
@@ -1204,6 +1232,22 @@ export default function ThreadDetailScreen() {
     },
     [detail?.posts, loadThread, onlyOp, page, showToast, totalPages]
   );
+
+  const handleReturnToAiOrigin = useCallback(() => {
+    if (!aiReturnState) return;
+    const origin = aiReturnState;
+    setAiReturnState(null);
+    if (origin.source === 'chat') {
+      setAiChatVisible(true);
+    } else {
+      setAiSummaryVisible(true);
+      if (page !== origin.fromPage) {
+        loadThread({ targetPage: origin.fromPage, opFilter: onlyOp });
+      } else {
+        listRef.current?.scrollToOffset({ offset: 0, animated: true });
+      }
+    }
+  }, [aiReturnState, loadThread, onlyOp, page]);
 
   const handleCopyAuthorId = useCallback(
     async (authorName: string) => {
@@ -1471,7 +1515,7 @@ export default function ThreadDetailScreen() {
                       setAiChatVisible(true);
                     }}
                     onOpenSettings={() => router.push('/ai-settings' as any)}
-                    onJumpFloor={handleJumpFloorFromAi}
+                    onJumpFloor={(fl) => handleJumpFloorFromAi(fl, 'summary')}
                   />
                 ) : null}
               </View>
@@ -1993,6 +2037,43 @@ export default function ThreadDetailScreen() {
         onClose={() => setReadingSheetVisible(false)}
       />
 
+      {/* Floating Quick Return Pill after jumping from AI Summary / Chat */}
+      {aiConfig.enabled && aiReturnState && !aiChatVisible ? (
+        <View
+          pointerEvents="box-none"
+          style={[styles.aiReturnPillWrap, { bottom: Math.max(82, insets.bottom + 76) }]}
+        >
+          <View
+            style={[
+              styles.aiReturnPill,
+              getCardShadow(palette, 'md'),
+              {
+                backgroundColor: palette.glassStrongBg,
+                borderColor: palette.accent,
+              },
+            ]}
+          >
+            <Pressable
+              onPress={handleReturnToAiOrigin}
+              style={({ pressed }) => [styles.aiReturnMainBtn, { opacity: pressed ? 0.72 : 1 }]}
+            >
+              <Ionicons name="return-up-back" size={15} color={palette.accent} />
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.aiReturnText, { color: palette.accent }]}>
+                {aiReturnState.source === 'chat' ? '返回 AI 追问' : '返回 AI 总结'}
+              </Text>
+            </Pressable>
+            <View style={[styles.aiReturnSep, { backgroundColor: palette.divider }]} />
+            <Pressable
+              onPress={() => setAiReturnState(null)}
+              hitSlop={8}
+              style={styles.aiReturnCloseBtn}
+            >
+              <Ionicons name="close" size={14} color={palette.textMuted} />
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
       {/* AI Thread Follow-Up Chat Bottom Sheet */}
       {aiConfig.enabled ? (
         <AiThreadChatModal
@@ -2003,7 +2084,7 @@ export default function ThreadDetailScreen() {
           floors={aiFloorsForChat}
           focusFloor={aiChatFocusFloor}
           suggestedQuestions={aiSummaryData?.suggestedQuestions}
-          onJumpFloor={handleJumpFloorFromAi}
+          onJumpFloor={(fl) => handleJumpFloorFromAi(fl, 'chat')}
           onClose={() => setAiChatVisible(false)}
           onOpenSettings={() => router.push('/ai-settings' as any)}
         />
@@ -2455,5 +2536,39 @@ const styles = StyleSheet.create({
     height: '46%',
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
+  },
+  aiReturnPillWrap: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 35,
+  },
+  aiReturnPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 999,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  aiReturnMainBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingLeft: 14,
+    paddingRight: 10,
+    paddingVertical: 8,
+  },
+  aiReturnText: {
+    fontSize: 12.5,
+    fontWeight: '800',
+  },
+  aiReturnSep: {
+    width: StyleSheet.hairlineWidth,
+    height: 16,
+  },
+  aiReturnCloseBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
   },
 });

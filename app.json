@@ -12,7 +12,7 @@
     },
     "android": {
       "package": "cn.nga.mobileclient",
-      "versionCode": 23,
+      "versionCode": 24,
       "adaptiveIcon": {
         "backgroundColor": "#F5EBD4",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
