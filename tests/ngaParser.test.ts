@@ -26,6 +26,7 @@ import {
   extractPreviewThumbnailsFromDetail,
   isNoSearchMatchMessage,
   parseAppApiThreadDetailPayload,
+  parseBoardHotThreadsPayload,
   parseCheckInStatPayload,
   parseFavoriteBoardsPayload,
   parseFavorFoldersPayload,
@@ -1208,4 +1209,259 @@ test('parseNgaShareLink intercepts official nga schemes, web share URLs, negativ
   const negBoard = parseNgaShareLink('https://bbs.nga.cn/thread.php?fid=-7');
   assert.deepEqual(negBoard, { kind: 'board', fid: -7 });
   assert.equal(buildNgaRouteFromShare(negBoard!), '/board/-7');
+});
+
+test('parseBoardHotThreadsPayload parses ranked hot threads, deduplicates tids, extracts thumbnails, and handles entities & anonymous authors', () => {
+  const res = parseBoardHotThreadsPayload(
+    {
+      code: 0,
+      attachPrefix: 'https://img.nga.cn/attachments/',
+      result: [
+        {
+          tid: 48200001,
+          fid: 7,
+          forumname: '艾泽拉斯议事厅 &amp; 综合',
+          subject: '新团本首杀战报 &amp; 职业排行',
+          author: '战术大师',
+          authorid: 10001,
+          lastposter: '路人甲',
+          postdate: 1797500000,
+          lastpost: 1797503600,
+          replies: 328,
+          recommend: 95,
+          type: (1 << 4) | (1 << 10),
+          attachs: [
+            { attachurl: 'mon_202612/24/img1.jpg' },
+            { attachurl: 'mon_202612/24/img1.jpg' },
+            { attachurl: 'mon_202612/24/img2.png' },
+            { attachurl: 'mon_202612/24/img3.webp' },
+            { attachurl: 'mon_202612/24/img4.gif' },
+            { attachurl: 'mon_202612/24/logs.zip' },
+          ],
+        },
+        // Duplicate tid should be skipped without bumping rank
+        {
+          tid: 48200001,
+          fid: 7,
+          forumname: '艾泽拉斯议事厅 &amp; 综合',
+          subject: '重复条目',
+          author: '重复作者',
+          authorid: 10001,
+        },
+        {
+          tid: 48200002,
+          fid: 7,
+          forumname: '大秘境集合石',
+          subject: '匿名吐槽&#39;集合石&#39;奇遇',
+          author: '#anony_8905635a3dc3a79511fc6217423df746',
+          authorid: -1,
+          lastposter: '#anony_8905635a3dc3a79511fc6217423df746',
+          postdate: 1797501000,
+          lastpost: 1797504000,
+          replies: 142,
+          type: 0,
+        },
+      ],
+    },
+    7
+  );
+
+  assert.equal(res.fid, 7);
+  assert.equal(res.forumName, '艾泽拉斯议事厅 & 综合');
+  assert.equal(res.totalRows, 2);
+  assert.equal(res.threads.length, 2);
+
+  const first = res.threads[0];
+  assert.equal(first.tid, 48200001);
+  assert.equal(first.hotRank, 1);
+  assert.equal(first.forumName, '艾泽拉斯议事厅 & 综合');
+  assert.equal(first.subject, '新团本首杀战报 & 职业排行');
+  assert.equal(first.isDigest, true);
+  assert.equal(first.isLocked, true);
+  assert.equal(first.totalImageCount, 4);
+  assert.deepEqual(first.previewImages, [
+    'https://img.nga.cn/attachments/mon_202612/24/img1.jpg',
+    'https://img.nga.cn/attachments/mon_202612/24/img2.png',
+    'https://img.nga.cn/attachments/mon_202612/24/img3.webp',
+  ]);
+
+  const second = res.threads[1];
+  assert.equal(second.tid, 48200002);
+  assert.equal(second.hotRank, 2);
+  assert.equal(second.forumName, '大秘境集合石');
+  assert.equal(second.subject, "匿名吐槽'集合石'奇遇");
+  assert.equal(second.author, '壬柯顾己蓝应 (匿名)');
+  assert.equal(second.lastposter, '壬柯顾己蓝应 (匿名)');
+  assert.equal(second.previewImages, undefined);
+  assert.equal(second.totalImageCount, undefined);
+});
+
+test('parseThreadDetailPayload extracts hotReplies from OP.hotreply with author resolution, deduping, empty filtering, and absent fallback', () => {
+  const detail = parseThreadDetailPayload({
+    data: {
+      __GLOBAL: { _ATTACH_BASE_VIEW: 'img.nga.cn/attachments' },
+      __F: { fid: 7, name: '艾泽拉斯议事厅' },
+      __T: { tid: 48300001, fid: 7, subject: '版本更新热议', author: '楼主本人', authorid: 100, replies: 50 },
+      __U: {
+        '100': { uid: 100, username: '楼主本人' },
+        '201': { uid: 201, username: '高赞神评', avatar: 'http://img.nga.cn/avatars/201.jpg|.a', honor: '议事厅元老' },
+        '202': { uid: 202, username: 'UID:202' },
+      },
+      __R: {
+        '0': {
+          pid: 0,
+          tid: 48300001,
+          fid: 7,
+          lou: 0,
+          authorid: 100,
+          content: '感谢 [uid=202]热心数据党[/uid] 补充测试',
+          postdate: '2026-12-24 10:00',
+          hotreply: [
+            {
+              pid: 89100001,
+              tid: 48300001,
+              fid: 7,
+              lou: 18,
+              authorid: 201,
+              content: '一针见血的总结 [s:ac:goodjob]',
+              postdate: '2026-12-24 10:15',
+              score: 128,
+              attachs: {
+                '0': { attachurl: 'mon_202612/24/hot.png', name: 'hot.png', type: 'img', size: 42 },
+              },
+            },
+            // Duplicate pid should be ignored
+            {
+              pid: 89100001,
+              tid: 48300001,
+              fid: 7,
+              lou: 18,
+              authorid: 201,
+              content: '重复热评',
+              postdate: '2026-12-24 10:15',
+              score: 128,
+            },
+            // Empty entry without content or attachs should be ignored
+            {
+              pid: 89100002,
+              tid: 48300001,
+              fid: 7,
+              lou: 21,
+              authorid: 202,
+              content: '',
+              postdate: '2026-12-24 10:18',
+              score: 10,
+            },
+            // Author resolved via [uid=202] fallback from OP content
+            {
+              pid: 89100003,
+              tid: 48300001,
+              fid: 7,
+              lou: 35,
+              authorid: 202,
+              content: '补一张实测伤害截图',
+              postdate: '2026-12-24 10:30',
+              score: 64,
+            },
+          ],
+        },
+      },
+      __PAGE: 1,
+      __ROWS: 51,
+      __R__ROWS_PAGE: 20,
+    },
+  });
+
+  assert.ok(detail.hotReplies);
+  assert.equal(detail.hotReplies.length, 2);
+
+  const hot1 = detail.hotReplies[0];
+  assert.equal(hot1.pid, 89100001);
+  assert.equal(hot1.lou, 18);
+  assert.equal(hot1.score, 128);
+  assert.equal(hot1.author, '高赞神评');
+  assert.equal(hot1.avatar, 'https://img.nga.cn/avatars/201.jpg');
+  assert.equal(hot1.authorGroup, '议事厅元老');
+  assert.equal(hot1.attachs[0]?.url, 'https://img.nga.cn/attachments/mon_202612/24/hot.png');
+
+  const hot2 = detail.hotReplies[1];
+  assert.equal(hot2.pid, 89100003);
+  assert.equal(hot2.lou, 35);
+  assert.equal(hot2.score, 64);
+  assert.equal(hot2.author, '热心数据党');
+
+  // When hotreply / hotpost is absent, hotReplies must remain undefined
+  const withoutHot = parseThreadDetailPayload({
+    data: {
+      __F: { fid: 7, name: '议事厅' },
+      __T: { tid: 48300002, fid: 7, subject: '普通主题', author: '甲', authorid: 1, replies: 0 },
+      __U: { '1': { uid: 1, username: '甲' } },
+      __R: {
+        '0': {
+          pid: 0,
+          tid: 48300002,
+          fid: 7,
+          lou: 0,
+          authorid: 1,
+          content: '没有热评的普通帖',
+          postdate: '2026-12-24 11:00',
+        },
+      },
+      __PAGE: 1,
+      __ROWS: 1,
+      __R__ROWS_PAGE: 20,
+    },
+  });
+  assert.equal(withoutHot.hotReplies, undefined);
+
+  // Also verify official app_api.php top-level `hot_post` extraction
+  const appHot = parseAppApiThreadDetailPayload({
+    fid: 7,
+    forum_name: '艾泽拉斯议事厅',
+    tsubject: '热评测试',
+    tauthor: '楼主',
+    tauthorid: 1,
+    currentPage: 1,
+    perPage: 20,
+    totalPage: 1,
+    vrows: 1,
+    attachPrefix: 'https://img.nga.cn/attachments/',
+    result: [
+      {
+        pid: 0,
+        tid: 100,
+        fid: 7,
+        lou: 0,
+        content: '主楼',
+        postdate: '2026-12-24 10:00',
+        author: { uid: 1, username: '楼主' },
+      },
+    ],
+    hot_post: [
+      {
+        pid: 9001,
+        tid: 100,
+        fid: 7,
+        lou: 4,
+        vote_good: 45,
+        content: '官方热评内容',
+        postdate: '2026-12-24 11:00',
+        author: { uid: 2, username: '高赞大佬' },
+      },
+      {
+        pid: 9001,
+        tid: 100,
+        fid: 7,
+        lou: 4,
+        vote_good: 45,
+        content: '重复热评',
+        postdate: '2026-12-24 11:00',
+        author: { uid: 2, username: '高赞大佬' },
+      },
+    ],
+  });
+  assert.equal(appHot.hotReplies?.length, 1);
+  assert.equal(appHot.hotReplies?.[0].author, '高赞大佬');
+  assert.equal(appHot.hotReplies?.[0].score, 45);
+  assert.equal(appHot.hotReplies?.[0].recommend, 45);
 });

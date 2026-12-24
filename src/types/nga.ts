@@ -33,6 +33,8 @@ export interface NgaSubForum {
   defaultSelected?: boolean;
 }
 
+export type NgaHotDays = 1 | 7 | 30;
+
 export interface NgaThreadItem {
   tid: number;
   fid: number;
@@ -47,6 +49,7 @@ export interface NgaThreadItem {
   replies: number;
   recommend: number;
   type: number;
+  hotRank?: number;
   isTopped?: boolean;
   isDigest?: boolean;
   isLocked?: boolean;
@@ -131,6 +134,7 @@ export interface NgaThreadDetailResult {
   totalPages: number;
   attachBaseUrl: string;
   posts: NgaPostItem[];
+  hotReplies?: NgaPostItem[];
 }
 
 export interface NgaFavorFolder {

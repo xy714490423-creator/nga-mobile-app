@@ -26,10 +26,18 @@ import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { computeHasMorePages, ngaApi } from '@/services/ngaApi';
 import { ngaStorage } from '@/services/storage';
-import type { NgaSubForum, NgaThreadItem } from '@/types/nga';
+import type { NgaHotDays, NgaSubForum, NgaThreadItem } from '@/types/nga';
 import { ngaAlert } from '@/services/ngaDialog';
 
-type FilterMode = 'lastpost' | 'postdate' | 'digest';
+type FilterMode = 'lastpost' | 'postdate' | 'hot' | 'digest';
+
+const HOT_PAGE_SIZE = 35;
+
+const HOT_DAYS_OPTIONS: Array<{ days: NgaHotDays; label: string }> = [
+  { days: 1, label: '今日热帖' },
+  { days: 7, label: '7日热帖' },
+  { days: 30, label: '30日热帖' },
+];
 
 export default function BoardScreen() {
   const params = useLocalSearchParams<{ fid: string; stid?: string; name?: string }>();
@@ -48,6 +56,7 @@ export default function BoardScreen() {
 
   const fid = params.fid || '';
   const stid = params.stid || '';
+  const supportsHotMode = !stid && Boolean(fid) && fid !== '0';
   const boardFilterKey = stid ? `stid:${stid}` : `fid:${fid}`;
   const [boardName, setBoardName] = useState(params.name || (stid ? `合集 ${stid}` : `版面 ${fid}`));
 
@@ -61,6 +70,9 @@ export default function BoardScreen() {
   const [hasMore, setHasMore] = useState(false);
   const [orderBy, setOrderBy] = useState<'lastpostdesc' | 'postdatedesc'>('lastpostdesc');
   const [recommendOnly, setRecommendOnly] = useState(false);
+  const [hotMode, setHotMode] = useState(false);
+  const [hotDays, setHotDays] = useState<NgaHotDays>(1);
+  const [hotMatchedCount, setHotMatchedCount] = useState<number | null>(null);
   const [searchKey, setSearchKey] = useState('');
   const [activeQuery, setActiveQuery] = useState('');
   const [loading, setLoading] = useState(true);
@@ -70,6 +82,9 @@ export default function BoardScreen() {
   const listRef = useRef<React.ComponentRef<typeof GHFlatList<NgaThreadItem>>>(null);
   const loadingMoreRef = useRef(false);
   const loadedTidsRef = useRef<Set<number>>(new Set());
+  const hotAllThreadsRef = useRef<NgaThreadItem[]>([]);
+  const hotLoadedKeyRef = useRef<string | null>(null);
+  const requestEpochRef = useRef(0);
   const sessionRef = useRef(session);
   sessionRef.current = session;
 
@@ -164,12 +179,30 @@ export default function BoardScreen() {
     }
   );
 
-  // Spring-animated sliding indicator for 最新回复 / 最新发布 / 只看精华 + list switch transition
-  const filterMode: FilterMode = recommendOnly
-    ? 'digest'
-    : orderBy === 'postdatedesc'
-      ? 'postdate'
-      : 'lastpost';
+  // Spring-animated sliding indicator for 最新 / 发帖 / 热帖 / 精华 + list switch transition
+  const filterMode: FilterMode =
+    hotMode && supportsHotMode
+      ? 'hot'
+      : recommendOnly
+        ? 'digest'
+        : orderBy === 'postdatedesc'
+          ? 'postdate'
+          : 'lastpost';
+  const filterOptions = useMemo<Array<{ key: FilterMode; label: string; icon?: 'flame' }>>(() => {
+    if (supportsHotMode) {
+      return [
+        { key: 'lastpost', label: '最新' },
+        { key: 'postdate', label: '发帖' },
+        { key: 'hot', label: '热帖', icon: 'flame' },
+        { key: 'digest', label: '精华' },
+      ];
+    }
+    return [
+      { key: 'lastpost', label: '最新回复' },
+      { key: 'postdate', label: '最新发布' },
+      { key: 'digest', label: '只看精华' },
+    ];
+  }, [supportsHotMode]);
   const chipRectsRef = useRef<Record<string, { x: number; width: number }>>({});
   const [chipTick, setChipTick] = useState(0);
   const pillX = useRef(new Animated.Value(0)).current;
@@ -235,6 +268,16 @@ export default function BoardScreen() {
     };
   }, [boardFilterKey]);
 
+  const filterHotThreads = useCallback((items: NgaThreadItem[], query: string): NgaThreadItem[] => {
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return items;
+    return items.filter(
+      (t) =>
+        t.subject.toLowerCase().includes(trimmed) ||
+        t.author.toLowerCase().includes(trimmed)
+    );
+  }, []);
+
   const loadThreads = useCallback(
     async (
       targetPage: number,
@@ -244,6 +287,103 @@ export default function BoardScreen() {
     ) => {
       if (append && loadingMoreRef.current) return;
       const q = qOverride !== undefined ? qOverride : activeQuery;
+
+      if (filterMode === 'hot') {
+        const cacheKey = `${fid}:${hotDays}:${session?.uid || ''}`;
+        // Local pagination from cached hot list without re-requesting the server
+        if (append) {
+          if (hotLoadedKeyRef.current !== cacheKey) return;
+          loadingMoreRef.current = true;
+          const filtered = filterHotThreads(hotAllThreadsRef.current, q);
+          const start = (targetPage - 1) * HOT_PAGE_SIZE;
+          const nextChunk = filtered.slice(start, start + HOT_PAGE_SIZE);
+          const seen = loadedTidsRef.current;
+          const fresh = nextChunk.filter((x) => !seen.has(x.tid));
+          for (const item of fresh) seen.add(item.tid);
+          if (fresh.length > 0) {
+            setThreads((prev) => [...prev, ...fresh]);
+          }
+          setPage(targetPage);
+          setHasMore(start + nextChunk.length < filtered.length && fresh.length > 0);
+          loadingMoreRef.current = false;
+          return;
+        }
+
+        if (!isRefresh && hotLoadedKeyRef.current === cacheKey) {
+          // Local search filter / reset against already-fetched hot list
+          const filtered = filterHotThreads(hotAllThreadsRef.current, q);
+          const firstChunk = filtered.slice(0, HOT_PAGE_SIZE);
+          thumbEpochRef.current += 1;
+          thumbQueueRef.current = [];
+          thumbAttemptedRef.current = new Set();
+          loadedTidsRef.current = new Set(firstChunk.map((x) => x.tid));
+          setHotMatchedCount(filtered.length);
+          setThreads(firstChunk);
+          const hasAnyApiThumb = firstChunk.some((x) => (x.previewImages?.length || 0) > 0);
+          if (!hasAnyApiThumb) {
+            enqueueLazyThumbnailsRef.current(firstChunk.slice(0, 10));
+          }
+          setPage(1);
+          setHasMore(filtered.length > firstChunk.length);
+          setErrorMsg(null);
+          setLoading(false);
+          listRef.current?.scrollToOffset({ offset: 0, animated: false });
+          return;
+        }
+
+        const reqId = ++requestEpochRef.current;
+        if (!isRefresh) setLoading(true);
+        setErrorMsg(null);
+
+        try {
+          const res = await ngaApi.fetchBoardHotThreads({
+            fid,
+            days: hotDays,
+            session,
+          });
+          if (reqId !== requestEpochRef.current) return;
+
+          if (res.forumName && res.forumName !== '版面主题' && res.forumName !== '版面热帖') {
+            setBoardName(res.forumName);
+          }
+          hotAllThreadsRef.current = res.threads;
+          hotLoadedKeyRef.current = cacheKey;
+
+          const filtered = filterHotThreads(res.threads, q);
+          const firstChunk = filtered.slice(0, HOT_PAGE_SIZE);
+          thumbEpochRef.current += 1;
+          thumbQueueRef.current = [];
+          thumbAttemptedRef.current = new Set();
+          loadedTidsRef.current = new Set(firstChunk.map((x) => x.tid));
+          setHotMatchedCount(filtered.length);
+          setThreads(firstChunk);
+          const hasAnyApiThumb = firstChunk.some((x) => (x.previewImages?.length || 0) > 0);
+          if (!hasAnyApiThumb) {
+            enqueueLazyThumbnailsRef.current(firstChunk.slice(0, 10));
+          }
+          setPage(1);
+          setHasMore(filtered.length > firstChunk.length);
+          if (!isRefresh) {
+            listRef.current?.scrollToOffset({ offset: 0, animated: false });
+          }
+        } catch (err) {
+          if (reqId !== requestEpochRef.current) return;
+          if (!isRefresh) {
+            setThreads([]);
+            setHasMore(false);
+          }
+          setErrorMsg(err instanceof Error ? err.message : '加载版面热帖失败');
+        } finally {
+          if (reqId === requestEpochRef.current) {
+            setLoading(false);
+            loadingMoreRef.current = false;
+            setLoadingMore(false);
+          }
+        }
+        return;
+      }
+
+      const reqId = append ? requestEpochRef.current : ++requestEpochRef.current;
       if (targetPage === 1 && !append && !isRefresh) setLoading(true);
       else if (append) {
         loadingMoreRef.current = true;
@@ -261,6 +401,8 @@ export default function BoardScreen() {
           key: q || undefined,
           session,
         });
+        if (reqId !== requestEpochRef.current) return;
+
         const fallbackName = params.name || (stid ? `合集 ${stid}` : `版面 ${fid}`);
         const resolvedName =
           res.forumName && res.forumName !== '版面主题' ? res.forumName : fallbackName;
@@ -318,14 +460,30 @@ export default function BoardScreen() {
           listRef.current?.scrollToOffset({ offset: 0, animated: false });
         }
       } catch (err) {
+        if (reqId !== requestEpochRef.current) return;
         setErrorMsg(err instanceof Error ? err.message : '加载版面失败');
       } finally {
-        setLoading(false);
-        loadingMoreRef.current = false;
-        setLoadingMore(false);
+        if (reqId === requestEpochRef.current) {
+          setLoading(false);
+          loadingMoreRef.current = false;
+          setLoadingMore(false);
+        }
       }
     },
-    [fid, stid, params.name, recommendOnly, orderBy, activeQuery, session, recordVisitedBoard, subFilterLoaded]
+    [
+      fid,
+      stid,
+      params.name,
+      filterMode,
+      hotDays,
+      recommendOnly,
+      orderBy,
+      activeQuery,
+      session,
+      recordVisitedBoard,
+      subFilterLoaded,
+      filterHotThreads,
+    ]
   );
 
   useEffect(() => {
@@ -341,6 +499,7 @@ export default function BoardScreen() {
         postMutationSignal.ts > lastHandledPostTsRef.current
       ) {
         lastHandledPostTsRef.current = postMutationSignal.ts;
+        hotLoadedKeyRef.current = null;
         loadThreads(1, false);
       }
     }, [postMutationSignal, fid, loadThreads])
@@ -451,18 +610,48 @@ export default function BoardScreen() {
   const handleSelectFilter = (nextMode: FilterMode) => {
     if (nextMode === filterMode) return;
     animateListChange();
-    if (nextMode === 'lastpost') {
+    if (nextMode === 'hot') {
+      if (!supportsHotMode) return;
+      hotAllThreadsRef.current = [];
+      hotLoadedKeyRef.current = null;
+      setHotMatchedCount(null);
+      setHotMode(true);
+    } else if (nextMode === 'lastpost') {
+      hotLoadedKeyRef.current = null;
+      setHotMode(false);
       setRecommendOnly(false);
       setOrderBy('lastpostdesc');
     } else if (nextMode === 'postdate') {
+      hotLoadedKeyRef.current = null;
+      setHotMode(false);
       setRecommendOnly(false);
       setOrderBy('postdatedesc');
     } else {
+      hotLoadedKeyRef.current = null;
+      setHotMode(false);
       setRecommendOnly(true);
     }
   };
 
-  const activePillColor = filterMode === 'digest' ? palette.badgeDigest : palette.accent;
+  const handleSelectHotDays = (nextDays: NgaHotDays) => {
+    if (nextDays === hotDays) return;
+    animateListChange();
+    hotAllThreadsRef.current = [];
+    hotLoadedKeyRef.current = null;
+    setHotMatchedCount(null);
+    setHotDays(nextDays);
+  };
+
+  const hotAccentColor = palette.isDark ? '#E86A38' : '#D95B2B';
+  const hotAccentSoft = palette.isDark
+    ? 'rgba(232, 106, 56, 0.22)'
+    : 'rgba(217, 91, 43, 0.14)';
+  const activePillColor =
+    filterMode === 'hot'
+      ? hotAccentColor
+      : filterMode === 'digest'
+        ? palette.badgeDigest
+        : palette.accent;
 
   return (
     <View style={[styles.container, { backgroundColor: 'transparent' }]}>
@@ -540,7 +729,7 @@ export default function BoardScreen() {
               setActiveQuery(searchKey.trim());
               loadThreads(1, false, searchKey.trim());
             }}
-            placeholder="版内关键词搜索…"
+            placeholder={filterMode === 'hot' ? '在热帖中搜索标题或作者…' : '版内关键词搜索…'}
             placeholderTextColor={palette.textMuted}
             style={[styles.searchInput, { color: palette.text }]}
             returnKeyType="search"
@@ -560,57 +749,66 @@ export default function BoardScreen() {
         </View>
 
         <View style={styles.filterHeaderRow}>
-          <View style={styles.filterRow}>
-            <Animated.View
-              pointerEvents="none"
-              style={[
-                styles.filterActivePill,
-                {
-                  backgroundColor: activePillColor,
-                  left: pillX,
-                  width: pillW,
-                },
-              ]}
-            />
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.filterScroll}
+            contentContainerStyle={styles.filterScrollContent}
+          >
+            <View style={styles.filterRow}>
+              <Animated.View
+                pointerEvents="none"
+                style={[
+                  styles.filterActivePill,
+                  {
+                    backgroundColor: activePillColor,
+                    left: pillX,
+                    width: pillW,
+                  },
+                ]}
+              />
 
-            {(
-              [
-                { key: 'lastpost', label: '最新回复' },
-                { key: 'postdate', label: '最新发布' },
-                { key: 'digest', label: '只看精华' },
-              ] as Array<{ key: FilterMode; label: string }>
-            ).map((opt) => {
-              const active = filterMode === opt.key;
-              return (
-                <Pressable
-                  key={opt.key}
-                  onLayout={(e) => {
-                    const { x, width } = e.nativeEvent.layout;
-                    const prev = chipRectsRef.current[opt.key];
-                    if (!prev || Math.abs(prev.x - x) > 1 || Math.abs(prev.width - width) > 1) {
-                      chipRectsRef.current[opt.key] = { x, width };
-                      setChipTick((n) => n + 1);
-                    }
-                  }}
-                  onPress={() => handleSelectFilter(opt.key)}
-                  style={[
-                    styles.filterChip,
-                    { backgroundColor: active ? 'transparent' : palette.surfaceAlt },
-                  ]}
-                >
-                  <Text
-                    {...ANDROID_SAFE_TEXT_PROPS}
+              {filterOptions.map((opt) => {
+                const active = filterMode === opt.key;
+                return (
+                  <Pressable
+                    key={opt.key}
+                    onLayout={(e) => {
+                      const { x, width } = e.nativeEvent.layout;
+                      const prev = chipRectsRef.current[opt.key];
+                      if (!prev || Math.abs(prev.x - x) > 1 || Math.abs(prev.width - width) > 1) {
+                        chipRectsRef.current[opt.key] = { x, width };
+                        setChipTick((n) => n + 1);
+                      }
+                    }}
+                    onPress={() => handleSelectFilter(opt.key)}
                     style={[
-                      styles.filterText,
-                      { color: active ? '#FFFFFF' : palette.textSecondary },
+                      styles.filterChip,
+                      supportsHotMode && styles.filterChipCompact,
+                      { backgroundColor: active ? 'transparent' : palette.surfaceAlt },
                     ]}
                   >
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+                    {opt.icon ? (
+                      <Ionicons
+                        name={opt.icon}
+                        size={12}
+                        color={active ? '#FFFFFF' : hotAccentColor}
+                      />
+                    ) : null}
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[
+                        styles.filterText,
+                        { color: active ? '#FFFFFF' : palette.textSecondary },
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </ScrollView>
 
           {/* Official-APP-Style Sub-Forum Filter Sheet Trigger */}
           {subForums.length > 0 ? (
@@ -644,6 +842,57 @@ export default function BoardScreen() {
             </Pressable>
           ) : null}
         </View>
+
+        {filterMode === 'hot' ? (
+          <View style={styles.hotSubBar}>
+            <View style={styles.hotDaysRow}>
+              {HOT_DAYS_OPTIONS.map((opt) => {
+                const selected = hotDays === opt.days;
+                return (
+                  <Pressable
+                    key={opt.days}
+                    onPress={() => handleSelectHotDays(opt.days)}
+                    style={({ pressed }) => [
+                      styles.hotDayChip,
+                      {
+                        backgroundColor: selected ? hotAccentSoft : palette.glassBg,
+                        borderColor: selected ? hotAccentColor : palette.glassBorder,
+                        opacity: pressed ? 0.78 : 1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[
+                        styles.hotDayText,
+                        {
+                          color: selected ? hotAccentColor : palette.textSecondary,
+                          fontWeight: selected ? '700' : '600',
+                        },
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <View style={styles.hotCountWrap}>
+              {loading && hotMatchedCount === null ? (
+                <ActivityIndicator size="small" color={hotAccentColor} />
+              ) : hotMatchedCount !== null ? (
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[styles.hotCountText, { color: palette.textMuted }]}
+                  numberOfLines={1}
+                >
+                  {activeQuery ? `匹配 ${hotMatchedCount} 帖` : `共 ${hotMatchedCount} 帖`}
+                </Text>
+              ) : null}
+            </View>
+          </View>
+        ) : null}
 
         {visibleSubForums.length > 0 ? (
           <ScrollView
@@ -708,9 +957,9 @@ export default function BoardScreen() {
         {loading && threads.length === 0 ? (
           <View style={styles.center}>
             <View style={[styles.emptyPill, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
-              <ActivityIndicator size="large" color={palette.accent} />
+              <ActivityIndicator size="large" color={filterMode === 'hot' ? hotAccentColor : palette.accent} />
               <Text style={[styles.hintText, subtleOutline, { color: palette.textSecondary }]}>
-                正在加载帖子列表…
+                {filterMode === 'hot' ? '正在加载热帖排行…' : '正在加载帖子列表…'}
               </Text>
             </View>
           </View>
@@ -729,9 +978,9 @@ export default function BoardScreen() {
                   await loadThreads(1, false, undefined, true);
                   setRefreshing(false);
                 }}
-                colors={[palette.accent]}
+                colors={[filterMode === 'hot' ? hotAccentColor : palette.accent]}
                 progressBackgroundColor={palette.surface}
-                tintColor={palette.accent}
+                tintColor={filterMode === 'hot' ? hotAccentColor : palette.accent}
               />
             }
             renderItem={({ item }) => (
@@ -767,15 +1016,29 @@ export default function BoardScreen() {
             ListEmptyComponent={
               <View style={styles.center}>
                 <View style={[styles.emptyPill, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
-                  <Ionicons name="newspaper-outline" size={34} color={palette.textSecondary} />
+                  <Ionicons
+                    name={filterMode === 'hot' ? 'flame-outline' : 'newspaper-outline'}
+                    size={34}
+                    color={filterMode === 'hot' ? hotAccentColor : palette.textSecondary}
+                  />
                   <Text style={[styles.hintText, textOutline, { color: palette.text }]}>
-                    {errorMsg || '当前筛选条件下暂无可显示的帖子'}
+                    {errorMsg ||
+                      (filterMode === 'hot'
+                        ? activeQuery
+                          ? '当前热帖中暂无匹配搜索词的帖子'
+                          : '当前时间范围暂无热帖'
+                        : '当前筛选条件下暂无可显示的帖子')}
                   </Text>
                   <Pressable
-                    onPress={() => loadThreads(1, false)}
-                    style={[styles.retryBtn, { borderColor: palette.accent }]}
+                    onPress={() => {
+                      hotLoadedKeyRef.current = null;
+                      loadThreads(1, false);
+                    }}
+                    style={[styles.retryBtn, { borderColor: filterMode === 'hot' ? hotAccentColor : palette.accent }]}
                   >
-                    <Text style={{ color: palette.accent, fontWeight: '700' }}>重新加载</Text>
+                    <Text style={{ color: filterMode === 'hot' ? hotAccentColor : palette.accent, fontWeight: '700' }}>
+                      重新加载
+                    </Text>
                   </Pressable>
                 </View>
               </View>
@@ -818,7 +1081,7 @@ export default function BoardScreen() {
               ) : visibleThreads.length > 0 ? (
                 <View style={styles.footerLoader}>
                   <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.footerEndText, { color: palette.textMuted }]}>
-                    — 已加载全部可见帖子 —
+                    {filterMode === 'hot' ? '— 已显示全部热帖 —' : '— 已加载全部可见帖子 —'}
                   </Text>
                 </View>
               ) : undefined
@@ -981,9 +1244,15 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
   },
+  filterScroll: {
+    flex: 1,
+  },
+  filterScrollContent: {
+    flexGrow: 0,
+  },
   filterRow: {
     flexDirection: 'row',
-    gap: 6,
+    gap: 5,
     position: 'relative',
     alignItems: 'center',
   },
@@ -995,15 +1264,54 @@ const styles = StyleSheet.create({
     zIndex: 1,
   },
   filterChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
     paddingHorizontal: 11,
     paddingVertical: 6,
     borderRadius: 14,
     zIndex: 2,
   },
+  filterChipCompact: {
+    paddingHorizontal: 9.5,
+  },
   filterText: {
     fontSize: 12,
     fontWeight: '700',
     paddingHorizontal: 1,
+  },
+  hotSubBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingTop: 1,
+  },
+  hotDaysRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 1,
+  },
+  hotDayChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 11,
+    borderWidth: 1,
+  },
+  hotDayText: {
+    fontSize: 11.5,
+    paddingRight: 1,
+  },
+  hotCountWrap: {
+    minWidth: 44,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+  },
+  hotCountText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
   },
   subTriggerBtn: {
     flexDirection: 'row',
@@ -1013,6 +1321,7 @@ const styles = StyleSheet.create({
     paddingVertical: 5,
     borderRadius: 14,
     borderWidth: 1,
+    flexShrink: 0,
   },
   subTriggerText: {
     fontSize: 11.5,

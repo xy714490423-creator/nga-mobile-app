@@ -31,6 +31,7 @@ import { AiThreadSummaryCard } from '@/components/AiThreadSummaryCard';
 import { BBCodeRenderer, PostImageBlock } from '@/components/BBCodeRenderer';
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { GlassSurface } from '@/components/GlassSurface';
+import { HotRepliesCard } from '@/components/HotRepliesCard';
 import { ImageViewerModal } from '@/components/ImageViewerModal';
 import { PageDialModal } from '@/components/PageDialModal';
 import { ReadingSettingsModal } from '@/components/ReadingSettingsModal';
@@ -414,26 +415,31 @@ export default function ThreadDetailScreen() {
     }, [postMutationSignal, tid, loadThread])
   );
 
-  // Collect all images across current page posts for smooth gallery modal navigation
+  // Collect all images across current page posts and hot replies for smooth gallery modal navigation
   const allPageImages = useMemo(() => {
     if (!detail) return [];
     const urls: string[] = [];
     const seen = new Set<string>();
-    for (const post of detail.posts) {
-      const parsed = parseBbCode(post.content, detail.attachBaseUrl);
-      for (const u of extractImagesFromBbNodes(parsed)) {
-        if (!seen.has(u)) {
-          seen.add(u);
-          urls.push(u);
+    const collectFromPosts = (posts?: NgaPostItem[]) => {
+      if (!posts?.length) return;
+      for (const post of posts) {
+        const parsed = parseBbCode(post.content, detail.attachBaseUrl);
+        for (const u of extractImagesFromBbNodes(parsed)) {
+          if (!seen.has(u)) {
+            seen.add(u);
+            urls.push(u);
+          }
+        }
+        for (const a of post.attachs) {
+          if (a.type === 'img' && !seen.has(a.url)) {
+            seen.add(a.url);
+            urls.push(a.url);
+          }
         }
       }
-      for (const a of post.attachs) {
-        if (a.type === 'img' && !seen.has(a.url)) {
-          seen.add(a.url);
-          urls.push(a.url);
-        }
-      }
-    }
+    };
+    collectFromPosts(detail.posts);
+    collectFromPosts(detail.hotReplies);
     return urls;
   }, [detail]);
 
@@ -1259,6 +1265,30 @@ export default function ThreadDetailScreen() {
     [showToast]
   );
 
+  const handleJumpToHotReply = useCallback(
+    (hr: NgaPostItem) => {
+      if (!hr.pid || hr.pid <= 0) return;
+      setTargetPid(hr.pid);
+      const idx = (detail?.posts || []).findIndex((p) => p.pid === hr.pid);
+      if (idx >= 0) {
+        try {
+          listRef.current?.scrollToIndex({
+            index: idx,
+            animated: true,
+            viewPosition: 0.12,
+          });
+        } catch {
+          // Handled by onScrollToIndexFailed
+        }
+        showToast(hr.lou > 0 ? `已定位到 #${hr.lou}` : '已定位到原楼');
+      } else {
+        showToast(hr.lou > 0 ? `正在跳转到 #${hr.lou}…` : '正在跳转到原楼…');
+        loadThread({ pidQuery: hr.pid });
+      }
+    },
+    [detail?.posts, loadThread, showToast]
+  );
+
   return (
     <View style={[styles.container, { backgroundColor: 'transparent' }]}>
       <CatgirlBackdrop />
@@ -1516,6 +1546,41 @@ export default function ThreadDetailScreen() {
                     }}
                     onOpenSettings={() => router.push('/ai-settings' as any)}
                     onJumpFloor={(fl) => handleJumpFloorFromAi(fl, 'summary')}
+                  />
+                ) : null}
+
+                {detail.currentPage === 1 &&
+                !onlyOp &&
+                filterAuthorId === 0 &&
+                detail.hotReplies &&
+                detail.hotReplies.length > 0 ? (
+                  <HotRepliesCard
+                    hotReplies={detail.hotReplies}
+                    opAuthorId={detail.authorid}
+                    attachBaseUrl={detail.attachBaseUrl}
+                    fontScale={fontScale}
+                    onImagePress={handleImagePress}
+                    onUserPress={openUserProfile}
+                    onJumpToPost={handleJumpToHotReply}
+                    onThreadPress={(nextTid, nextPid) => {
+                      router.push({
+                        pathname: '/thread/[tid]',
+                        params: {
+                          tid: String(nextTid),
+                          pid: nextPid ? String(nextPid) : '',
+                        },
+                      });
+                    }}
+                    onBoardPress={(nextFid, nextStid, label) => {
+                      router.push({
+                        pathname: '/board/[fid]',
+                        params: {
+                          fid: nextFid || '0',
+                          stid: nextStid || '',
+                          name: label || '',
+                        },
+                      });
+                    }}
                   />
                 ) : null}
               </View>

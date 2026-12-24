@@ -3,6 +3,7 @@ import { Buffer } from 'buffer';
 import { FALLBACK_CATEGORIES, getBoardKey, type BoardCategory, type BoardEntry } from '../constants/boards';
 import type {
   NgaFavorFolder,
+  NgaHotDays,
   NgaNotificationsResult,
   NgaPmDetailResult,
   NgaPmMessage,
@@ -348,6 +349,105 @@ export function extractAppApiThreadThumbnails(
   return map;
 }
 
+export function parseBoardHotThreadsPayload(
+  payload: Record<string, unknown>,
+  fallbackFid = 0
+): NgaThreadListResult {
+  const attachPrefix = String(
+    payload.attachPrefix || 'https://img.nga.cn/attachments/'
+  );
+  const rawList = Array.isArray(payload.result)
+    ? (payload.result as Record<string, unknown>[])
+    : normalizeObjectList<Record<string, unknown>>(payload.result);
+
+  let resolvedForumName = '';
+  const seenTid = new Set<number>();
+  const threads: NgaThreadItem[] = [];
+
+  for (const t of rawList) {
+    if (!t || typeof t !== 'object') continue;
+    const tid = Number(t.tid || 0);
+    if (!Number.isFinite(tid) || tid <= 0 || seenTid.has(tid)) continue;
+    seenTid.add(tid);
+
+    const typeNum = Number(t.type || 0);
+    const font = parseTitleFont(typeof t.topic_misc === 'string' ? t.topic_misc : null);
+    const rawAuthor = String(t.author || '');
+    const { displayName: authorName } = getAnonyName(rawAuthor);
+    const rawLastPoster = String(t.lastposter || '');
+    const { displayName: lastPosterName } = getAnonyName(rawLastPoster);
+    const miscVar = t.topic_misc_var as Record<string, unknown> | undefined;
+    const isCollection =
+      Boolean((typeNum & (1 << 15)) !== 0) || Number(miscVar?.['1']) === 33;
+
+    const rawForumName =
+      typeof t.forumname === 'string' && t.forumname.trim()
+        ? unescapeNgaHtml(t.forumname.trim())
+        : '';
+    if (!resolvedForumName && rawForumName) {
+      resolvedForumName = rawForumName;
+    }
+
+    const rawAttachs = normalizeObjectList<Record<string, unknown>>(t.attachs);
+    let previewImages: string[] | undefined;
+    let totalImageCount: number | undefined;
+    if (rawAttachs.length > 0) {
+      const seenImg = new Set<string>();
+      const allUrls: string[] = [];
+      for (const att of rawAttachs) {
+        const rawUrl = String(att?.attachurl || att?.url || '').trim();
+        if (!rawUrl || !PREVIEW_IMAGE_EXT_RE.test(rawUrl)) continue;
+        const resolved = resolveImageUrl(rawUrl, attachPrefix);
+        if (resolved && !seenImg.has(resolved)) {
+          seenImg.add(resolved);
+          allUrls.push(resolved);
+        }
+      }
+      if (allUrls.length > 0) {
+        previewImages = allUrls.slice(0, 3);
+        totalImageCount = allUrls.length;
+        cacheThreadThumb(tid, { urls: previewImages, total: totalImageCount });
+      }
+    }
+
+    threads.push({
+      tid,
+      fid: Number(t.fid ?? fallbackFid),
+      forumName: rawForumName || undefined,
+      stid: font.stid,
+      subject: unescapeNgaHtml(String(t.subject || '无标题')),
+      author: authorName || String(t.authorid || '未知'),
+      authorid: Number(t.authorid || 0),
+      postdate: Number(t.postdate || 0),
+      lastpost: Number(t.lastpost || t.postdate || 0),
+      lastposter: lastPosterName || authorName || '',
+      replies: Number(t.replies || 0),
+      recommend: Number(t.recommend || 0),
+      type: typeNum,
+      hotRank: threads.length + 1,
+      isTopped: false,
+      isDigest: (typeNum & (1 << 4)) !== 0 || Number(t.digest || 0) === 1,
+      isLocked: (typeNum & (1 << 10)) !== 0,
+      isCollection,
+      titleColor: font.color,
+      titleBold: font.bold,
+      titleItalic: font.italic,
+      titleStrike: font.strike,
+      previewImages,
+      totalImageCount,
+    });
+  }
+
+  return {
+    forumName: resolvedForumName || '版面热帖',
+    fid: Number(fallbackFid || threads[0]?.fid || 0),
+    totalRows: threads.length,
+    perPage: threads.length || 35,
+    threads,
+    subForums: [],
+  };
+}
+
 export function parseThreadListPayload(
   payload: Record<string, unknown>,
   fallbackFid = 0
@@ -491,7 +591,7 @@ export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaT
     };
   };
 
-  const posts: NgaPostItem[] = rawPosts.map((r, index) => {
+  const mapRawPost = (r: Record<string, unknown>, index: number): NgaPostItem => {
     const authorid = Number(r.authorid || 0);
     const user = resolveUser(authorid, typeof r.author === 'string' ? r.author : undefined);
 
@@ -546,7 +646,25 @@ export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaT
       comments,
       isAnonymous: user.isAnonymous,
     };
-  });
+  };
+
+  const posts: NgaPostItem[] = rawPosts.map((r, index) => mapRawPost(r, index));
+
+  // Extract official NGA hot replies (`hotreply` / `hotpost`) embedded on the OP post
+  const rawHotReplies = normalizeObjectList<Record<string, unknown>>(
+    rawPosts[0]?.hotreply ?? rawPosts[0]?.hotpost
+  );
+  const seenHotPid = new Set<number>();
+  const hotReplies: NgaPostItem[] = [];
+  for (let i = 0; i < rawHotReplies.length; i++) {
+    const hr = rawHotReplies[i];
+    if (!hr || typeof hr !== 'object') continue;
+    const mapped = mapRawPost(hr, i + 1);
+    if (!mapped.content && mapped.attachs.length === 0) continue;
+    if (mapped.pid > 0 && seenHotPid.has(mapped.pid)) continue;
+    if (mapped.pid > 0) seenHotPid.add(mapped.pid);
+    hotReplies.push(mapped);
+  }
 
   const currentPage = Number(data.__PAGE || 1) || 1;
   const totalRows = Number(data.__ROWS || posts.length) || posts.length;
@@ -570,6 +688,7 @@ export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaT
     totalPages,
     attachBaseUrl,
     posts,
+    hotReplies: hotReplies.length > 0 ? hotReplies : undefined,
   };
 }
 
@@ -631,7 +750,7 @@ export function parseAppApiThreadDetailPayload(
     };
   };
 
-  const posts: NgaPostItem[] = rawPosts.map((r, index) => {
+  const mapAppApiPost = (r: Record<string, unknown>, index: number): NgaPostItem => {
     const author = resolveAuthorObj(r.author, Number(r.authorid || 0));
     const rawAttachs = normalizeObjectList<Record<string, unknown>>(r.attches ?? r.attachs);
     const attachs: NgaPostAttachment[] = rawAttachs
@@ -677,7 +796,7 @@ export function parseAppApiThreadDetailPayload(
       postTimestamp: Number(r.postdatetimestamp || 0),
       fromClient: typeof r.from_client === 'string' ? r.from_client : undefined,
       recommend: Number(r.vote_good ?? r.recommend ?? 0),
-      score: Number(r.score || 0),
+      score: Number(r.score ?? r.vote_good ?? 0),
       alterinfo:
         typeof r.alterinfo === 'string' && r.alterinfo
           ? unescapeNgaHtml(r.alterinfo)
@@ -686,7 +805,25 @@ export function parseAppApiThreadDetailPayload(
       comments,
       isAnonymous: author.isAnonymous,
     };
-  });
+  };
+
+  const posts: NgaPostItem[] = rawPosts.map((r, index) => mapAppApiPost(r, index));
+
+  // Extract official NGA app_api hot replies (`payload.hot_post`)
+  const rawHotPosts = normalizeObjectList<Record<string, unknown>>(
+    payload.hot_post ?? payload.hotpost ?? payload.hotreply ?? rawPosts[0]?.hot_post ?? rawPosts[0]?.hotreply
+  );
+  const seenHotPid = new Set<number>();
+  const hotReplies: NgaPostItem[] = [];
+  for (let i = 0; i < rawHotPosts.length; i++) {
+    const hr = rawHotPosts[i];
+    if (!hr || typeof hr !== 'object') continue;
+    const mapped = mapAppApiPost(hr, i + 1);
+    if (!mapped.content && mapped.attachs.length === 0) continue;
+    if (mapped.pid > 0 && seenHotPid.has(mapped.pid)) continue;
+    if (mapped.pid > 0) seenHotPid.add(mapped.pid);
+    hotReplies.push(mapped);
+  }
 
   const currentPage = Math.max(1, Number(payload.currentPage || 1) || 1);
   const perPage = Math.max(1, Number(payload.perPage || 20) || 20);
@@ -713,6 +850,7 @@ export function parseAppApiThreadDetailPayload(
     totalPages,
     attachBaseUrl,
     posts,
+    hotReplies: hotReplies.length > 0 ? hotReplies : undefined,
   };
 }
 
@@ -1515,6 +1653,27 @@ export const ngaApi = {
       });
     }
     return listRes;
+  },
+
+  async fetchBoardHotThreads(params: {
+    fid: string | number;
+    days?: NgaHotDays;
+    session?: NgaSession | null;
+  }): Promise<NgaThreadListResult> {
+    const days: NgaHotDays = params.days ?? 1;
+    const payload = await requestNga('/app_api.php', {
+      method: 'POST',
+      query: { __lib: 'subject', __act: 'hot' },
+      form: {
+        __lib: 'subject',
+        __act: 'hot',
+        fid: params.fid,
+        days,
+      },
+      session: params.session,
+      userAgent: NGA_OFFICIAL_UA,
+    });
+    return parseBoardHotThreadsPayload(payload, Number(params.fid || 0));
   },
 
   async fetchBoardThreads(params: {

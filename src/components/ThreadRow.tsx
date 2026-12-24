@@ -72,10 +72,11 @@ export function ThreadRow({
   const router = useRouter();
   const { palette, fontScale } = useApp();
   const isHot = item.replies >= 100;
+  const hotRank = typeof item.hotRank === 'number' && item.hotRank > 0 ? item.hotRank : null;
   const resolvedBoardName = (forumName || item.forumName || '').trim();
   const showBoardPill = Boolean(resolvedBoardName || (onBoardPress && item.fid));
   const hasBadges = Boolean(
-    showBoardPill || item.isTopped || item.isDigest || item.isCollection || item.isLocked
+    hotRank !== null || showBoardPill || item.isTopped || item.isDigest || item.isCollection || item.isLocked
   );
   const textOutline = getTextOutlineStyle(palette, 'normal');
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
@@ -94,6 +95,46 @@ export function ThreadRow({
     >
       {hasBadges ? (
         <View style={styles.badgeRow}>
+          {hotRank !== null ? (
+            <View
+              style={[
+                styles.badge,
+                {
+                  backgroundColor:
+                    hotRank === 1
+                      ? palette.badgeTopSoft
+                      : hotRank <= 3
+                        ? palette.goldSoft
+                        : palette.surfaceAlt,
+                },
+              ]}
+            >
+              {hotRank <= 3 ? (
+                <Ionicons
+                  name="flame"
+                  size={10.5}
+                  color={hotRank === 1 ? palette.badgeTop : palette.gold}
+                />
+              ) : null}
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                style={[
+                  styles.badgeText,
+                  styles.hotRankText,
+                  {
+                    color:
+                      hotRank === 1
+                        ? palette.badgeTop
+                        : hotRank <= 3
+                          ? palette.gold
+                          : palette.textSecondary,
+                  },
+                ]}
+              >
+                {hotRank <= 3 ? `热榜 #${hotRank}` : `热 #${hotRank}`}
+              </Text>
+            </View>
+          ) : null}
           {showBoardPill ? (
             <Pressable
               disabled={!item.fid}
@@ -359,6 +400,9 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     letterSpacing: 0.2,
     paddingRight: 1,
+  },
+  hotRankText: {
+    fontVariant: ['tabular-nums'],
   },
   subject: {
     fontSize: 15.5,
