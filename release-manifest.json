@@ -1,11 +1,11 @@
 {
-  "version": "1.4.0",
-  "versionCode": 25,
-  "tag": "v1.4.0",
-  "apkName": "nga-mobile-app-v1.4.0.apk",
-  "apkSize": 41726190,
-  "sha256": "C064608270B7B03E6A1800E476BE285F46B8DA0A6FC7B8FF052BAEEFFCDF2A00",
-  "githubUrl": "https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.4.0/nga-mobile-app-v1.4.0.apk",
-  "publishedAt": "2026-12-24T12:37:26.418Z",
-  "notes": "• 版面新增「🔥 热帖」模式：接入 NGA 原生热帖接口，支持一键切换「今日热帖 / 7日热帖 / 30日热帖」，支持热榜排名徽章、预览缩略图、本地即时分页与热榜内关键词筛选\n• 帖内新增「🔥 热门回复」精选卡片：首屏自动解析 NGA 官方高赞热评，展示赞数、完整 BBCode 与配图大图浏览，支持折叠/展开全部热评及一键跨页「定位原楼」"
+  "version": "1.4.1",
+  "versionCode": 26,
+  "tag": "v1.4.1",
+  "apkName": "nga-mobile-app-v1.4.1.apk",
+  "apkSize": 41732430,
+  "sha256": "1584F488487152F4C2D49E2A39F82B5EF88240C0E3B93DAF133AA9FFA231697C",
+  "githubUrl": "https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.4.1/nga-mobile-app-v1.4.1.apk",
+  "publishedAt": "2026-12-24T13:16:18.407Z",
+  "notes": "• 升级论坛每日签到为完整「打卡 + 自动领奖励」链路：签到与自动签到时以官方客户端身份同步领取 NGA 签到任务奖励（每日签到铜币 mid=2、APP 签到任务 mid=131、连续签到奖励 mid=30），彻底解决只涨签到天数不涨铜币/N币的问题\n• 个人页签到卡片新增奖励结算提示与「已签到 · 领奖励」一键补领按钮，随时可手动核对并补领当日尚未结算的签到铜币与 N 币"
 }
