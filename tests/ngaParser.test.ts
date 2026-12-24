@@ -30,6 +30,7 @@ import {
   parseCheckInStatPayload,
   parseFavoriteBoardsPayload,
   parseFavorFoldersPayload,
+  parseMissionClaimPayload,
   parseNotificationsPayload,
   parsePmDetailPayload,
   parsePmListPayload,
@@ -37,6 +38,7 @@ import {
   parseThreadDetailPayload,
   parseThreadListPayload,
   parseUploadAttachmentResponse,
+  summarizeCheckInRewards,
 } from '../src/services/ngaApi';
 import {
   clearAllNgaDialogs,
@@ -1464,4 +1466,35 @@ test('parseThreadDetailPayload extracts hotReplies from OP.hotreply with author 
   assert.equal(appHot.hotReplies?.[0].author, '高赞大佬');
   assert.equal(appHot.hotReplies?.[0].score, 45);
   assert.equal(appHot.hotReplies?.[0].recommend, 45);
+});
+
+test('parseMissionClaimPayload & summarizeCheckInRewards parse mission outcomes and compute copper/N-coin deltas', () => {
+  const okItem = parseMissionClaimPayload({ data: { '0': '签到任务已完成' } }, 2, '每日签到铜币');
+  assert.equal(okItem.claimed, true);
+  assert.equal(okItem.alreadyCompleted, false);
+
+  const dupItem = parseMissionClaimPayload(
+    { error: ['今天已经完成此任务'] },
+    131,
+    'APP 签到任务'
+  );
+  assert.equal(dupItem.claimed, false);
+  assert.equal(dupItem.alreadyCompleted, true);
+
+  const summaryDelta = summarizeCheckInRewards(
+    [okItem, dupItem],
+    { continued: 7, sum: 31, lastTime: 1000, checkedInToday: false, moneyCopper: 1300, moneyN: 2 },
+    { continued: 8, sum: 32, lastTime: 2000, checkedInToday: true, moneyCopper: 1330, moneyN: 3 }
+  );
+  assert.equal(summaryDelta.copperDelta, 30);
+  assert.equal(summaryDelta.moneyNDelta, 1);
+  assert.equal(summaryDelta.summaryText, '已领签到奖励：+30 铜币 · +1 N币');
+
+  const summaryAlready = summarizeCheckInRewards(
+    [dupItem],
+    { continued: 8, sum: 32, lastTime: 2000, checkedInToday: true, moneyCopper: 1330, moneyN: 3 },
+    { continued: 8, sum: 32, lastTime: 2000, checkedInToday: true, moneyCopper: 1330, moneyN: 3 }
+  );
+  assert.equal(summaryAlready.claimedCount, 0);
+  assert.equal(summaryAlready.summaryText, '今日签到任务奖励已领取');
 });

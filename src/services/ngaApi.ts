@@ -50,6 +50,110 @@ export interface NgaCheckInStat {
   moneyN?: number;
 }
 
+export interface NgaMissionClaimItem {
+  mid: number;
+  label: string;
+  claimed: boolean;
+  alreadyCompleted: boolean;
+  message: string;
+}
+
+export interface NgaCheckInMissionSummary {
+  items: NgaMissionClaimItem[];
+  claimedCount: number;
+  copperDelta: number;
+  moneyNDelta: number;
+  summaryText: string;
+}
+
+export const NGA_CHECKIN_MISSIONS: ReadonlyArray<{ mid: number; label: string }> = [
+  { mid: 2, label: '每日签到铜币' },
+  { mid: 131, label: 'APP 签到任务' },
+  { mid: 30, label: '连续签到奖励' },
+];
+
+export function parseMissionClaimPayload(
+  payload: Record<string, unknown>,
+  mid: number,
+  label: string
+): NgaMissionClaimItem {
+  const err = extractApiError(payload);
+  if (err) {
+    const msg = err.message;
+    const alreadyCompleted = /已完成|已经完成|已领取|已经领取|重复|已签到|已经签到|达上限|次数/.test(msg);
+    return {
+      mid,
+      label,
+      claimed: false,
+      alreadyCompleted,
+      message: msg,
+    };
+  }
+
+  const data = (payload.data || payload.result || payload) as Record<string, unknown>;
+  let msg = '';
+  if (typeof data['0'] === 'string' && data['0'].trim()) {
+    msg = unescapeNgaHtml(data['0'].trim());
+  } else if (typeof data['1'] === 'string' && data['1'].trim()) {
+    msg = unescapeNgaHtml(data['1'].trim());
+  } else if (typeof payload.msg === 'string' && payload.msg.trim()) {
+    msg = unescapeNgaHtml(payload.msg.trim());
+  } else {
+    msg = '任务已提交';
+  }
+
+  const alreadyCompleted = /已经完成过|已领取过|重复领取|今天已经完成|今日已完成/.test(msg);
+  return {
+    mid,
+    label,
+    claimed: !alreadyCompleted,
+    alreadyCompleted,
+    message: msg,
+  };
+}
+
+export function summarizeCheckInRewards(
+  items: NgaMissionClaimItem[],
+  beforeStat: NgaCheckInStat | null,
+  afterStat: NgaCheckInStat | null
+): NgaCheckInMissionSummary {
+  const claimedCount = items.filter((it) => it.claimed).length;
+  const beforeCopper = beforeStat?.moneyCopper;
+  const afterCopper = afterStat?.moneyCopper;
+  const beforeN = beforeStat?.moneyN;
+  const afterN = afterStat?.moneyN;
+
+  const copperDelta =
+    beforeCopper !== undefined && afterCopper !== undefined
+      ? Math.max(0, afterCopper - beforeCopper)
+      : 0;
+  const moneyNDelta =
+    beforeN !== undefined && afterN !== undefined ? Math.max(0, afterN - beforeN) : 0;
+
+  const rewardParts: string[] = [];
+  if (copperDelta > 0) rewardParts.push(`+${copperDelta} 铜币`);
+  if (moneyNDelta > 0) rewardParts.push(`+${moneyNDelta} N币`);
+
+  let summaryText: string;
+  if (rewardParts.length > 0) {
+    summaryText = `已领签到奖励：${rewardParts.join(' · ')}`;
+  } else if (claimedCount > 0) {
+    summaryText = `已提交 ${claimedCount} 项签到奖励任务`;
+  } else if (items.some((it) => it.alreadyCompleted)) {
+    summaryText = '今日签到任务奖励已领取';
+  } else {
+    summaryText = '已同步签到任务（暂无新增可领奖励）';
+  }
+
+  return {
+    items,
+    claimedCount,
+    copperDelta,
+    moneyNDelta,
+    summaryText,
+  };
+}
+
 export function parseCheckInStatPayload(
   payload: Record<string, unknown>,
   nowMs = Date.now()
@@ -2229,16 +2333,79 @@ export const ngaApi = {
     return parseCheckInStatPayload(payload);
   },
 
+  async claimCheckInMissions(
+    session: NgaSession,
+    beforeStatOverride?: NgaCheckInStat | null
+  ): Promise<{ stat: NgaCheckInStat | null; rewards: NgaCheckInMissionSummary }> {
+    const beforeStat =
+      beforeStatOverride !== undefined
+        ? beforeStatOverride
+        : await ngaApi.fetchCheckInStat(session).catch(() => null);
+
+    const items: NgaMissionClaimItem[] = [];
+    for (const mission of NGA_CHECKIN_MISSIONS) {
+      try {
+        const payload = await requestNga('/nuke.php', {
+          method: 'POST',
+          query: {
+            __lib: 'mission',
+            __act: 'checkin_count_add',
+            __output: 11,
+          },
+          form: {
+            access_uid: session.uid,
+            access_token: session.cid,
+            app_id: '1010',
+            mid: mission.mid,
+            get_success_repeat: 1,
+            no_compatible_fix: 1,
+          },
+          session,
+          userAgent: NGA_OFFICIAL_UA,
+        });
+        items.push(parseMissionClaimPayload(payload, mission.mid, mission.label));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '任务请求失败';
+        const alreadyCompleted = /已完成|已经完成|已领取|已经领取|重复|已签到|已经签到|达上限|次数/.test(
+          msg
+        );
+        items.push({
+          mid: mission.mid,
+          label: mission.label,
+          claimed: false,
+          alreadyCompleted,
+          message: msg,
+        });
+      }
+    }
+
+    const afterStat = await ngaApi.fetchCheckInStat(session).catch(() => null);
+    const rewards = summarizeCheckInRewards(items, beforeStat, afterStat);
+    return { stat: afterStat ?? beforeStat, rewards };
+  },
+
   async performCheckIn(
     session: NgaSession
-  ): Promise<{ message: string; alreadyCheckedIn: boolean; stat: NgaCheckInStat | null }> {
+  ): Promise<{
+    message: string;
+    alreadyCheckedIn: boolean;
+    stat: NgaCheckInStat | null;
+    rewards: NgaCheckInMissionSummary;
+  }> {
+    const beforeStat = await ngaApi.fetchCheckInStat(session).catch(() => null);
     let message = '签到成功';
     let alreadyCheckedIn = false;
     try {
       const payload = await requestNga('/nuke.php', {
         method: 'POST',
         query: { __lib: 'check_in', __act: 'check_in', __output: 11 },
+        form: {
+          access_uid: session.uid,
+          access_token: session.cid,
+          app_id: '1010',
+        },
         session,
+        userAgent: NGA_OFFICIAL_UA,
       });
       const data = (payload.data || payload) as Record<string, unknown>;
       if (typeof data['0'] === 'string' && data['0'].trim()) {
@@ -2257,8 +2424,10 @@ export const ngaApi = {
         throw err;
       }
     }
-    const stat = await ngaApi.fetchCheckInStat(session).catch(() => null);
-    return { message, alreadyCheckedIn, stat };
+
+    const { stat, rewards } = await ngaApi.claimCheckInMissions(session, beforeStat);
+    const fullMessage = rewards.summaryText ? `${message}\n${rewards.summaryText}` : message;
+    return { message: fullMessage, alreadyCheckedIn, stat, rewards };
   },
 
   async votePost(

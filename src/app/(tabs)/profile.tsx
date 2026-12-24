@@ -65,8 +65,10 @@ export default function ProfileScreen() {
     autoCheckIn,
     setAutoCheckIn,
     checkInStat,
+    lastCheckInRewardText,
     refreshCheckInStat,
     performCheckInNow,
+    claimCheckInRewardsNow,
   } = useApp();
 
   const [pickingWallpaper, setPickingWallpaper] = useState(false);
@@ -154,9 +156,19 @@ export default function ProfileScreen() {
     }
     setCheckingIn(true);
     try {
-      const res = await performCheckInNow();
-      if (res) {
-        ngaAlert(res.alreadyCheckedIn ? '今日已签到' : '签到成功', res.message);
+      if (checkInStat?.checkedInToday) {
+        const res = await claimCheckInRewardsNow();
+        if (res) {
+          const detailLines = res.rewards.items
+            .map((it) => `• ${it.label}：${it.claimed ? '已领取' : it.alreadyCompleted ? '已领过' : it.message}`)
+            .join('\n');
+          ngaAlert('签到任务奖励', `${res.rewards.summaryText}\n\n${detailLines}`);
+        }
+      } else {
+        const res = await performCheckInNow();
+        if (res) {
+          ngaAlert(res.alreadyCheckedIn ? '今日已签到' : '签到成功', res.message);
+        }
       }
     } catch (err) {
       ngaAlert('签到失败', err instanceof Error ? err.message : '请稍后重试');
@@ -389,10 +401,19 @@ export default function ProfileScreen() {
                   </View>
                 ) : null}
               </View>
+              {lastCheckInRewardText ? (
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[styles.autoCheckInSub, subtleOutline, { color: palette.accent, marginTop: 2 }]}
+                  numberOfLines={2}
+                >
+                  {lastCheckInRewardText}
+                </Text>
+              ) : null}
             </View>
 
             <Pressable
-              disabled={checkingIn || Boolean(checkInStat?.checkedInToday)}
+              disabled={checkingIn}
               onPress={handleCheckIn}
               style={({ pressed }) => [
                 styles.checkInBtn,
@@ -408,7 +429,10 @@ export default function ProfileScreen() {
               ]}
             >
               {checkingIn ? (
-                <ActivityIndicator size="small" color={palette.accentText} />
+                <ActivityIndicator
+                  size="small"
+                  color={checkInStat?.checkedInToday ? palette.accent : palette.accentText}
+                />
               ) : (
                 <Text
                   style={[
@@ -420,7 +444,7 @@ export default function ProfileScreen() {
                     },
                   ]}
                 >
-                  {checkInStat?.checkedInToday ? '已签到' : '签到'}
+                  {checkInStat?.checkedInToday ? '补领奖励' : '签到'}
                 </Text>
               )}
             </Pressable>
@@ -432,7 +456,7 @@ export default function ProfileScreen() {
                 打开 App 自动签到
               </Text>
               <Text style={[styles.autoCheckInSub, subtleOutline, { color: palette.textMuted }]}>
-                每日首次进入或跨天切回前台时自动静默签到
+                每日首次进入或跨天切回前台时自动签到并领取铜币/N币任务奖励
               </Text>
             </View>
             <Switch

@@ -22,7 +22,11 @@ import {
   restoreSystemBrightness,
   setAppBrightness as setNativeAppBrightness,
 } from '../../modules/nga-native-tools';
-import { ngaApi, type NgaCheckInStat } from '../services/ngaApi';
+import {
+  ngaApi,
+  type NgaCheckInMissionSummary,
+  type NgaCheckInStat,
+} from '../services/ngaApi';
 import { ngaStorage } from '../services/storage';
 import { applyBoardOrder, getBjtDayKey } from '../services/storageCore';
 import type {
@@ -61,6 +65,7 @@ interface AppContextValue {
   unreadNotiCount: number;
   autoCheckIn: boolean;
   checkInStat: NgaCheckInStat | null;
+  lastCheckInRewardText: string | null;
   postMutationSignal: PostMutationSignal | null;
   notifyPostCreated: (signal: Omit<PostMutationSignal, 'ts'>) => void;
   refreshUnreadCount: () => Promise<number>;
@@ -76,6 +81,11 @@ interface AppContextValue {
     message: string;
     alreadyCheckedIn: boolean;
     stat: NgaCheckInStat | null;
+    rewards: NgaCheckInMissionSummary;
+  } | null>;
+  claimCheckInRewardsNow: () => Promise<{
+    stat: NgaCheckInStat | null;
+    rewards: NgaCheckInMissionSummary;
   } | null>;
   loginWithCredentials: (uid: string, cid: string, extraCookie?: string) => Promise<NgaUserProfile | null>;
   refreshProfile: () => Promise<void>;
@@ -122,6 +132,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   notiReadTsRef.current = notiReadTs;
   const [autoCheckIn, setAutoCheckInState] = useState<boolean>(true);
   const [checkInStat, setCheckInStat] = useState<NgaCheckInStat | null>(null);
+  const [lastCheckInRewardText, setLastCheckInRewardText] = useState<string | null>(null);
   const [postMutationSignal, setPostMutationSignal] = useState<PostMutationSignal | null>(null);
   const lastAutoCheckInKeyRef = useRef<string>('');
   const autoCheckInRunningRef = useRef<boolean>(false);
@@ -133,7 +144,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const runAutoCheckInIfNeeded = useCallback(
     async (activeSession: NgaSession | null, enabled: boolean) => {
       if (!activeSession?.uid || !enabled || autoCheckInRunningRef.current) return;
-      const todayKey = `${activeSession.uid}:${getBjtDayKey()}`;
+      // v2 suffix ensures users upgrading from <=1.4.0 automatically claim today's check-in missions once
+      const todayKey = `v2:${activeSession.uid}:${getBjtDayKey()}`;
       if (lastAutoCheckInKeyRef.current === todayKey) return;
 
       autoCheckInRunningRef.current = true;
@@ -141,6 +153,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const stat = await ngaApi.fetchCheckInStat(activeSession);
         setCheckInStat(stat);
         if (stat.checkedInToday) {
+          // Already checked in today -> still sync check-in mission rewards once for today
+          const claimed = await ngaApi.claimCheckInMissions(activeSession, stat).catch(() => null);
+          if (claimed?.stat) setCheckInStat(claimed.stat);
+          if (claimed?.rewards?.summaryText) {
+            setLastCheckInRewardText(claimed.rewards.summaryText);
+          }
           lastAutoCheckInKeyRef.current = todayKey;
           await ngaStorage.saveLastAutoCheckIn(todayKey);
           return;
@@ -155,6 +173,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             sum: res.alreadyCheckedIn ? stat.sum : stat.sum + 1,
             continued: res.alreadyCheckedIn ? stat.continued : stat.continued + 1,
           });
+        }
+        if (res.rewards?.summaryText) {
+          setLastCheckInRewardText(res.rewards.summaryText);
         }
         lastAutoCheckInKeyRef.current = todayKey;
         await ngaStorage.saveLastAutoCheckIn(todayKey);
@@ -334,6 +355,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setProfile(null);
     setAccountBoards(null);
     setCheckInStat(null);
+    setLastCheckInRewardText(null);
     setUnreadNotiCount(0);
     await ngaStorage.saveSession(null);
   }, []);
@@ -386,11 +408,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             }
       );
     }
-    const todayKey = `${session.uid}:${getBjtDayKey()}`;
+    if (res.rewards?.summaryText) {
+      setLastCheckInRewardText(res.rewards.summaryText);
+    }
+    const todayKey = `v2:${session.uid}:${getBjtDayKey()}`;
     lastAutoCheckInKeyRef.current = todayKey;
     await ngaStorage.saveLastAutoCheckIn(todayKey);
     return res;
   }, [session]);
+
+  const claimCheckInRewardsNow = useCallback(async () => {
+    if (!session) return null;
+    const res = await ngaApi.claimCheckInMissions(session, checkInStat);
+    if (res.stat) {
+      setCheckInStat(res.stat);
+    }
+    if (res.rewards?.summaryText) {
+      setLastCheckInRewardText(res.rewards.summaryText);
+    }
+    const todayKey = `v2:${session.uid}:${getBjtDayKey()}`;
+    lastAutoCheckInKeyRef.current = todayKey;
+    await ngaStorage.saveLastAutoCheckIn(todayKey);
+    return res;
+  }, [session, checkInStat]);
 
   // Also check on returning to foreground (auto check-in across midnight + unread notifications badge)
   useEffect(() => {
@@ -634,6 +674,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       unreadNotiCount,
       autoCheckIn,
       checkInStat,
+      lastCheckInRewardText,
       postMutationSignal,
       notifyPostCreated,
       refreshUnreadCount,
@@ -646,6 +687,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setAutoCheckIn,
       refreshCheckInStat,
       performCheckInNow,
+      claimCheckInRewardsNow,
       loginWithCredentials,
       refreshProfile,
       refreshFavoriteBoards,
@@ -682,6 +724,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       unreadNotiCount,
       autoCheckIn,
       checkInStat,
+      lastCheckInRewardText,
       postMutationSignal,
       notifyPostCreated,
       refreshUnreadCount,
@@ -694,6 +737,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setAutoCheckIn,
       refreshCheckInStat,
       performCheckInNow,
+      claimCheckInRewardsNow,
       loginWithCredentials,
       refreshProfile,
       refreshFavoriteBoards,
