@@ -26,7 +26,7 @@ import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { computeHasMorePages, ngaApi } from '@/services/ngaApi';
 import { ngaStorage } from '@/services/storage';
-import type { NgaHotDays, NgaSubForum, NgaThreadItem } from '@/types/nga';
+import type { NgaHotDays, NgaHotWindowMatch, NgaSubForum, NgaThreadItem } from '@/types/nga';
 import { ngaAlert } from '@/services/ngaDialog';
 
 type FilterMode = 'lastpost' | 'postdate' | 'hot' | 'digest';
@@ -34,9 +34,9 @@ type FilterMode = 'lastpost' | 'postdate' | 'hot' | 'digest';
 const HOT_PAGE_SIZE = 35;
 
 const HOT_DAYS_OPTIONS: Array<{ days: NgaHotDays; label: string }> = [
-  { days: 1, label: '今日热帖' },
-  { days: 7, label: '7日热帖' },
-  { days: 30, label: '30日热帖' },
+  { days: 1, label: '24小时' },
+  { days: 3, label: '近3日' },
+  { days: 7, label: '近7日' },
 ];
 
 export default function BoardScreen() {
@@ -73,6 +73,7 @@ export default function BoardScreen() {
   const [hotMode, setHotMode] = useState(false);
   const [hotDays, setHotDays] = useState<NgaHotDays>(1);
   const [hotMatchedCount, setHotMatchedCount] = useState<number | null>(null);
+  const [hotWindowMatch, setHotWindowMatch] = useState<NgaHotWindowMatch>('created');
   const [searchKey, setSearchKey] = useState('');
   const [activeQuery, setActiveQuery] = useState('');
   const [loading, setLoading] = useState(true);
@@ -340,14 +341,27 @@ export default function BoardScreen() {
             fid,
             days: hotDays,
             session,
+            forceRefresh: isRefresh,
           });
           if (reqId !== requestEpochRef.current) return;
 
           if (res.forumName && res.forumName !== '版面主题' && res.forumName !== '版面热帖') {
             setBoardName(res.forumName);
           }
+          if (res.subForums && res.subForums.length > 0) {
+            setSubForums((prev) => (prev.length === 0 ? res.subForums : prev));
+            if (!subFilterLoaded) {
+              const defaultHidden = res.subForums
+                .filter((sf) => sf.defaultSelected === false)
+                .map((sf) => sf.key);
+              if (defaultHidden.length > 0) {
+                setHiddenSubKeys((prev) => (prev.size === 0 ? new Set(defaultHidden) : prev));
+              }
+            }
+          }
           hotAllThreadsRef.current = res.threads;
           hotLoadedKeyRef.current = cacheKey;
+          setHotWindowMatch(res.hotWindowMatch || 'created');
 
           const filtered = filterHotThreads(res.threads, q);
           const firstChunk = filtered.slice(0, HOT_PAGE_SIZE);
@@ -500,6 +514,7 @@ export default function BoardScreen() {
       ) {
         lastHandledPostTsRef.current = postMutationSignal.ts;
         hotLoadedKeyRef.current = null;
+        ngaApi.clearBoardHotCache(fid);
         loadThreads(1, false);
       }
     }, [postMutationSignal, fid, loadThreads])
@@ -615,6 +630,7 @@ export default function BoardScreen() {
       hotAllThreadsRef.current = [];
       hotLoadedKeyRef.current = null;
       setHotMatchedCount(null);
+      setHotWindowMatch('created');
       setHotMode(true);
     } else if (nextMode === 'lastpost') {
       hotLoadedKeyRef.current = null;
@@ -639,6 +655,7 @@ export default function BoardScreen() {
     hotAllThreadsRef.current = [];
     hotLoadedKeyRef.current = null;
     setHotMatchedCount(null);
+    setHotWindowMatch('created');
     setHotDays(nextDays);
   };
 
@@ -887,7 +904,13 @@ export default function BoardScreen() {
                   style={[styles.hotCountText, { color: palette.textMuted }]}
                   numberOfLines={1}
                 >
-                  {activeQuery ? `匹配 ${hotMatchedCount} 帖` : `共 ${hotMatchedCount} 帖`}
+                  {activeQuery
+                    ? `匹配 ${hotMatchedCount} 帖`
+                    : hotWindowMatch === 'active'
+                      ? `近期活跃 · ${hotMatchedCount} 帖`
+                      : hotWindowMatch === 'all'
+                        ? `本版热门 · ${hotMatchedCount} 帖`
+                        : `共 ${hotMatchedCount} 帖`}
                 </Text>
               ) : null}
             </View>

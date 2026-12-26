@@ -33,7 +33,9 @@ export interface NgaSubForum {
   defaultSelected?: boolean;
 }
 
-export type NgaHotDays = 1 | 7 | 30;
+export type NgaHotDays = 1 | 3 | 7;
+
+export type NgaHotWindowMatch = 'created' | 'active' | 'all';
 
 export interface NgaThreadItem {
   tid: number;
@@ -75,6 +77,7 @@ export interface NgaThreadListResult {
   threads: NgaThreadItem[];
   subForums: NgaSubForum[];
   toppedTid?: number;
+  hotWindowMatch?: NgaHotWindowMatch;
 }
 
 export interface NgaPostComment {

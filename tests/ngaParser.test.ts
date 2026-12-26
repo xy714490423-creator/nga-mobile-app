@@ -20,6 +20,7 @@ import {
 } from '../src/services/bbcodeParser';
 import {
   buildMultipartUploadBody,
+  computeBoardThreadHotScore,
   computeHasMorePages,
   extractApiError,
   extractAppApiThreadThumbnails,
@@ -38,6 +39,7 @@ import {
   parseThreadDetailPayload,
   parseThreadListPayload,
   parseUploadAttachmentResponse,
+  rankBoardHotThreads,
   summarizeCheckInRewards,
 } from '../src/services/ngaApi';
 import {
@@ -1497,4 +1499,420 @@ test('parseMissionClaimPayload & summarizeCheckInRewards parse mission outcomes 
   );
   assert.equal(summaryAlready.claimedCount, 0);
   assert.equal(summaryAlready.summaryText, '今日签到任务奖励已领取');
+});
+
+type HotTestThreadItem = Parameters<typeof computeBoardThreadHotScore>[0];
+
+function makeHotTestThread(overrides: Partial<HotTestThreadItem> & { tid: number }): HotTestThreadItem {
+  const fid = overrides.fid ?? 7;
+  const postdate = overrides.postdate ?? 1_800_000_000;
+  const base = parseThreadListPayload(
+    {
+      data: {
+        __F: { fid, name: overrides.forumName ?? '艾泽拉斯议事厅' },
+        __T: {
+          '0': {
+            tid: overrides.tid,
+            fid,
+            subject: overrides.subject ?? `测试热帖 #${overrides.tid}`,
+            author: overrides.author ?? '测试坛友',
+            authorid: 1001,
+            postdate,
+            lastpost: overrides.lastpost ?? postdate,
+            lastposter: overrides.lastposter ?? '最后回复者',
+            replies: overrides.replies ?? 10,
+            recommend: overrides.recommend ?? 0,
+            type: 0,
+          },
+        },
+      },
+    },
+    fid
+  ).threads[0];
+  return {
+    ...base,
+    ...overrides,
+  };
+}
+
+test('rankBoardHotThreads enforces strict rolling 24h (days=1) window and deduplicates across official & board pools', () => {
+  const nowSec = 1_800_000_000;
+
+  // Verify hot score formula: replies * 2.2 + recommend * 1.2 + (inOfficialHot ? 10 : 0)
+  const sample = makeHotTestThread({ tid: 50000, replies: 50, recommend: 10 });
+  assert.ok(Math.abs(computeBoardThreadHotScore(sample, false) - (50 * 2.2 + 10 * 1.2)) < 1e-6);
+  assert.ok(Math.abs(computeBoardThreadHotScore(sample, true) - (50 * 2.2 + 10 * 1.2 + 10)) < 1e-6);
+
+  const officialHotPool = [
+    // Yesterday 27h-old official hot thread (even with high replies & recent lastpost) must be excluded
+    makeHotTestThread({
+      tid: 50001,
+      subject: '昨日27小时前高回复旧帖',
+      postdate: nowSec - 27 * 3600,
+      lastpost: nowSec - 1 * 3600,
+      replies: 950,
+      recommend: 220,
+      hotRank: 1,
+    }),
+    // 18h-old thread present in both pools (higher recommend here, fewer previewImages)
+    makeHotTestThread({
+      tid: 50002,
+      subject: '18小时前双池重合热帖',
+      postdate: nowSec - 18 * 3600,
+      lastpost: nowSec - 2 * 3600,
+      replies: 120,
+      recommend: 45,
+      previewImages: ['https://img.nga.cn/attachments/mon_202612/26/a.jpg'],
+      totalImageCount: 1,
+      hotRank: 4,
+    }),
+  ];
+
+  const regularBoardPool = [
+    // Duplicate tid=50002 with higher replies and richer previewImages
+    makeHotTestThread({
+      tid: 50002,
+      subject: '18小时前双池重合热帖',
+      postdate: nowSec - 18 * 3600,
+      lastpost: nowSec - 300,
+      replies: 148,
+      recommend: 30,
+      previewImages: [
+        'https://img.nga.cn/attachments/mon_202612/26/a.jpg',
+        'https://img.nga.cn/attachments/mon_202612/26/b.jpg',
+        'https://img.nga.cn/attachments/mon_202612/26/c.jpg',
+      ],
+      totalImageCount: 4,
+    }),
+    // 5h-old regular board thread
+    makeHotTestThread({
+      tid: 50003,
+      subject: '5小时前版面新热帖',
+      postdate: nowSec - 5 * 3600,
+      lastpost: nowSec - 600,
+      replies: 60,
+      recommend: 15,
+    }),
+  ];
+
+  const ranked = rankBoardHotThreads({
+    pools: [
+      { threads: officialHotPool, isOfficialHot: true },
+      { threads: regularBoardPool, isOfficialHot: false },
+    ],
+    days: 1,
+    nowSec,
+  });
+
+  assert.equal(ranked.windowMatch, 'created');
+  assert.deepEqual(
+    ranked.threads.map((t) => t.tid),
+    [50002, 50003]
+  );
+  assert.deepEqual(
+    ranked.threads.map((t) => t.hotRank),
+    [1, 2]
+  );
+  assert.equal(ranked.threads[0].replies, 148);
+  assert.equal(ranked.threads[0].recommend, 45);
+  assert.deepEqual(ranked.threads[0].previewImages, [
+    'https://img.nga.cn/attachments/mon_202612/26/a.jpg',
+    'https://img.nga.cn/attachments/mon_202612/26/b.jpg',
+    'https://img.nga.cn/attachments/mon_202612/26/c.jpg',
+  ]);
+});
+
+test('rankBoardHotThreads excludes isTopped, isCollection, and excludedTids across merged pools', () => {
+  const nowSec = 1_800_000_000;
+
+  // Simulate app_api official hot pool lacking board isTopped / isCollection flags
+  const officialHot = parseBoardHotThreadsPayload(
+    {
+      code: 0,
+      result: [
+        {
+          tid: 60001,
+          fid: 7,
+          subject: '版务置顶公告（官方热榜未带置顶位）',
+          author: '版主甲',
+          authorid: 1,
+          postdate: nowSec - 3 * 3600,
+          lastpost: nowSec - 300,
+          replies: 500,
+          recommend: 80,
+          type: 0,
+        },
+        {
+          tid: 60002,
+          fid: 7,
+          subject: '攻略合集入口（官方热榜未带合集位）',
+          author: '版主乙',
+          authorid: 2,
+          postdate: nowSec - 4 * 3600,
+          lastpost: nowSec - 400,
+          replies: 420,
+          recommend: 60,
+          type: 0,
+        },
+        {
+          tid: 60003,
+          fid: 7,
+          subject: '子版面镜像贴 mirrorId',
+          author: '系统',
+          authorid: 3,
+          postdate: nowSec - 2 * 3600,
+          lastpost: nowSec - 200,
+          replies: 310,
+          recommend: 40,
+          type: 0,
+        },
+      ],
+    },
+    7
+  ).threads;
+
+  const boardThreads = [
+    makeHotTestThread({
+      tid: 60001,
+      isTopped: true,
+      postdate: nowSec - 3 * 3600,
+      lastpost: nowSec - 300,
+      replies: 505,
+    }),
+    makeHotTestThread({
+      tid: 60002,
+      isCollection: true,
+      postdate: nowSec - 4 * 3600,
+      lastpost: nowSec - 400,
+      replies: 425,
+    }),
+    // Reverse order check: first seen with isCollection=true, later seen without flag
+    makeHotTestThread({
+      tid: 60004,
+      isCollection: true,
+      postdate: nowSec - 5 * 3600,
+      lastpost: nowSec - 500,
+      replies: 280,
+    }),
+    makeHotTestThread({
+      tid: 60005,
+      subject: '正常24小时玩家讨论热帖',
+      postdate: nowSec - 6 * 3600,
+      lastpost: nowSec - 600,
+      replies: 96,
+      recommend: 18,
+    }),
+  ];
+
+  const extraPool = [
+    makeHotTestThread({
+      tid: 60004,
+      isCollection: false,
+      postdate: nowSec - 5 * 3600,
+      lastpost: nowSec - 450,
+      replies: 290,
+    }),
+  ];
+
+  const ranked = rankBoardHotThreads({
+    pools: [
+      { threads: officialHot, isOfficialHot: true },
+      { threads: boardThreads, isOfficialHot: false },
+      { threads: extraPool, isOfficialHot: false },
+    ],
+    days: 1,
+    excludedTids: new Set([60003]),
+    nowSec,
+  });
+
+  assert.equal(ranked.windowMatch, 'created');
+  assert.deepEqual(
+    ranked.threads.map((t) => t.tid),
+    [60005]
+  );
+  assert.equal(ranked.threads[0].hotRank, 1);
+});
+
+test('rankBoardHotThreads recovers when official hot pool is empty and ranks rolling 1d / 3d / 7d windows accurately', () => {
+  const nowSec = 1_800_000_000;
+  const fid = 859; // 鸣潮 (official hot endpoint may return [])
+
+  const postdateDescPool = [
+    // 6h old -> score = 80 * 2.2 + 20 * 1.2 = 200
+    makeHotTestThread({
+      tid: 70001,
+      fid,
+      forumName: '鸣潮',
+      postdate: nowSec - 6 * 3600,
+      lastpost: nowSec - 1800,
+      replies: 80,
+      recommend: 20,
+    }),
+    // 14h old -> score = 150 * 2.2 + 10 * 1.2 = 342
+    makeHotTestThread({
+      tid: 70002,
+      fid,
+      forumName: '鸣潮',
+      postdate: nowSec - 14 * 3600,
+      lastpost: nowSec - 3600,
+      replies: 150,
+      recommend: 10,
+    }),
+  ];
+
+  const lastpostDescPool = [
+    // 48h (2d) old -> score = 260 * 2.2 + 50 * 1.2 = 632
+    makeHotTestThread({
+      tid: 70003,
+      fid,
+      forumName: '鸣潮',
+      postdate: nowSec - 48 * 3600,
+      lastpost: nowSec - 2 * 3600,
+      replies: 260,
+      recommend: 50,
+    }),
+    // 5d old -> score = 400 * 2.2 + 80 * 1.2 = 976
+    makeHotTestThread({
+      tid: 70004,
+      fid,
+      forumName: '鸣潮',
+      postdate: nowSec - 5 * 86400,
+      lastpost: nowSec - 3 * 3600,
+      replies: 400,
+      recommend: 80,
+    }),
+    // 9d old -> outside even 7d window
+    makeHotTestThread({
+      tid: 70005,
+      fid,
+      forumName: '鸣潮',
+      postdate: nowSec - 9 * 86400,
+      lastpost: nowSec - 4 * 3600,
+      replies: 999,
+      recommend: 300,
+    }),
+  ];
+
+  const pools = [
+    { threads: [], isOfficialHot: true },
+    { threads: postdateDescPool, isOfficialHot: false },
+    { threads: lastpostDescPool, isOfficialHot: false },
+  ];
+
+  const hot24h = rankBoardHotThreads({ pools, days: 1, nowSec });
+  assert.equal(hot24h.windowMatch, 'created');
+  assert.deepEqual(
+    hot24h.threads.map((t) => t.tid),
+    [70002, 70001]
+  );
+  assert.deepEqual(
+    hot24h.threads.map((t) => t.hotRank),
+    [1, 2]
+  );
+
+  const hot3d = rankBoardHotThreads({ pools, days: 3, nowSec });
+  assert.equal(hot3d.windowMatch, 'created');
+  assert.deepEqual(
+    hot3d.threads.map((t) => t.tid),
+    [70003, 70002, 70001]
+  );
+  assert.deepEqual(
+    hot3d.threads.map((t) => t.hotRank),
+    [1, 2, 3]
+  );
+
+  const hot7d = rankBoardHotThreads({ pools, days: 7, nowSec });
+  assert.equal(hot7d.windowMatch, 'created');
+  assert.deepEqual(
+    hot7d.threads.map((t) => t.tid),
+    [70004, 70003, 70002, 70001]
+  );
+  assert.deepEqual(
+    hot7d.threads.map((t) => t.hotRank),
+    [1, 2, 3, 4]
+  );
+});
+
+test('rankBoardHotThreads falls back gracefully to active replies and all engaged threads on quiet boards', () => {
+  const nowSec = 1_800_000_000;
+
+  // Case A: 0 threads created within 24h, but 2 threads received replies within 24h -> windowMatch === 'active'
+  const activeFallback = rankBoardHotThreads({
+    pools: [
+      {
+        threads: [
+          makeHotTestThread({
+            tid: 80001,
+            postdate: nowSec - 3 * 86400,
+            lastpost: nowSec - 4 * 3600,
+            replies: 45,
+            recommend: 8,
+          }),
+          makeHotTestThread({
+            tid: 80002,
+            postdate: nowSec - 5 * 86400,
+            lastpost: nowSec - 10 * 3600,
+            replies: 110,
+            recommend: 15,
+          }),
+          // Older than 24h on both postdate and lastpost -> excluded when 'active' matches exist
+          makeHotTestThread({
+            tid: 80003,
+            postdate: nowSec - 8 * 86400,
+            lastpost: nowSec - 40 * 3600,
+            replies: 500,
+            recommend: 60,
+          }),
+        ],
+      },
+    ],
+    days: 1,
+    nowSec,
+  });
+
+  assert.equal(activeFallback.windowMatch, 'active');
+  assert.deepEqual(
+    activeFallback.threads.map((t) => t.tid),
+    [80002, 80001]
+  );
+  assert.deepEqual(
+    activeFallback.threads.map((t) => t.hotRank),
+    [1, 2]
+  );
+
+  // Case B: All threads have both postdate and lastpost older than window -> windowMatch === 'all'
+  const allFallback = rankBoardHotThreads({
+    pools: [
+      {
+        threads: [
+          makeHotTestThread({
+            tid: 90001,
+            postdate: nowSec - 15 * 86400,
+            lastpost: nowSec - 10 * 86400,
+            replies: 32,
+            recommend: 6,
+          }),
+          makeHotTestThread({
+            tid: 90002,
+            postdate: nowSec - 20 * 86400,
+            lastpost: nowSec - 12 * 86400,
+            replies: 95,
+            recommend: 20,
+          }),
+        ],
+      },
+    ],
+    days: 1,
+    nowSec,
+  });
+
+  assert.equal(allFallback.windowMatch, 'all');
+  assert.deepEqual(
+    allFallback.threads.map((t) => t.tid),
+    [90002, 90001]
+  );
+  assert.deepEqual(
+    allFallback.threads.map((t) => t.hotRank),
+    [1, 2]
+  );
 });

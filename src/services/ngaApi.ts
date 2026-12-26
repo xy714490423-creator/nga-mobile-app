@@ -4,6 +4,7 @@ import { FALLBACK_CATEGORIES, getBoardKey, type BoardCategory, type BoardEntry }
 import type {
   NgaFavorFolder,
   NgaHotDays,
+  NgaHotWindowMatch,
   NgaNotificationsResult,
   NgaPmDetailResult,
   NgaPmMessage,
@@ -550,6 +551,266 @@ export function parseBoardHotThreadsPayload(
     threads,
     subForums: [],
   };
+}
+
+export function computeBoardThreadHotScore(
+  item: NgaThreadItem,
+  inOfficialHot = false
+): number {
+  const replies = Math.max(0, Number(item.replies) || 0);
+  const recommend = Math.max(0, Number(item.recommend) || 0);
+  return replies * 2.2 + recommend * 1.2 + (inOfficialHot ? 10 : 0);
+}
+
+export function rankBoardHotThreads(params: {
+  pools: Array<{ threads: NgaThreadItem[]; isOfficialHot?: boolean }>;
+  days: NgaHotDays;
+  excludedTids?: Iterable<number>;
+  nowSec?: number;
+}): { threads: NgaThreadItem[]; windowMatch: NgaHotWindowMatch } {
+  const blockedTids = new Set<number>();
+  if (params.excludedTids) {
+    for (const rawId of params.excludedTids) {
+      const id = Number(rawId);
+      if (Number.isFinite(id) && id > 0) {
+        blockedTids.add(id);
+      }
+    }
+  }
+
+  const mergedMap = new Map<number, NgaThreadItem>();
+  const officialHotSet = new Set<number>();
+
+  for (const pool of params.pools) {
+    for (const item of pool?.threads || []) {
+      const tid = Number(item?.tid || 0);
+      if (!Number.isFinite(tid) || tid <= 0) continue;
+
+      if (item.isTopped === true || item.isCollection === true) {
+        blockedTids.add(tid);
+        mergedMap.delete(tid);
+        officialHotSet.delete(tid);
+        continue;
+      }
+
+      if (blockedTids.has(tid)) continue;
+
+      if (pool.isOfficialHot) {
+        officialHotSet.add(tid);
+      }
+
+      const existing = mergedMap.get(tid);
+      if (!existing) {
+        const postdate = Number(item.postdate) || 0;
+        const lastpost = Number(item.lastpost || item.postdate) || 0;
+        const replies = Math.max(0, Number(item.replies) || 0);
+        const recommend = Number(item.recommend) || 0;
+        const hasOwnImages = Array.isArray(item.previewImages) && item.previewImages.length > 0;
+        const cachedThumb = !hasOwnImages ? threadThumbCache.get(tid) : null;
+        const previewImages = hasOwnImages
+          ? [...item.previewImages!]
+          : cachedThumb && cachedThumb.urls.length > 0
+            ? [...cachedThumb.urls]
+            : undefined;
+        const rawTotalImg = Math.max(
+          Number(item.totalImageCount) || 0,
+          cachedThumb?.total || 0,
+          previewImages?.length || 0
+        );
+        const totalImageCount = rawTotalImg > 0 ? rawTotalImg : undefined;
+
+        mergedMap.set(tid, {
+          ...item,
+          tid,
+          fid: Number(item.fid) || 0,
+          postdate,
+          lastpost,
+          replies,
+          recommend,
+          type: Number(item.type) || 0,
+          isTopped: false,
+          isCollection: false,
+          previewImages,
+          totalImageCount,
+        });
+      } else {
+        const postdate = existing.postdate > 0 ? existing.postdate : Number(item.postdate) || 0;
+        const incomingLastpost = Number(item.lastpost) || 0;
+        const lastpost = Math.max(existing.lastpost || 0, incomingLastpost, postdate);
+        const replies = Math.max(existing.replies || 0, Number(item.replies) || 0);
+        const recommend = Math.max(existing.recommend || 0, Number(item.recommend) || 0);
+
+        const hasOwnImages = Array.isArray(item.previewImages) && item.previewImages.length > 0;
+        const cachedThumb =
+          !hasOwnImages && !(existing.previewImages && existing.previewImages.length > 0)
+            ? threadThumbCache.get(tid)
+            : null;
+        const incomingImages = hasOwnImages
+          ? item.previewImages!
+          : cachedThumb && cachedThumb.urls.length > 0
+            ? cachedThumb.urls
+            : undefined;
+        const previewImages =
+          (incomingImages?.length || 0) > (existing.previewImages?.length || 0)
+            ? [...incomingImages!]
+            : existing.previewImages;
+        const rawTotalImg = Math.max(
+          Number(existing.totalImageCount) || 0,
+          Number(item.totalImageCount) || 0,
+          cachedThumb?.total || 0,
+          previewImages?.length || 0
+        );
+        const totalImageCount = rawTotalImg > 0 ? rawTotalImg : undefined;
+
+        const forumName =
+          existing.forumName && existing.forumName.trim()
+            ? existing.forumName
+            : item.forumName && item.forumName.trim()
+              ? item.forumName
+              : undefined;
+        const stid = existing.stid || item.stid;
+        const subject =
+          existing.subject && existing.subject.trim() && existing.subject !== '无标题'
+            ? existing.subject
+            : item.subject && item.subject.trim()
+              ? item.subject
+              : existing.subject || '无标题';
+        const author =
+          existing.author && existing.author.trim() && existing.author !== '未知'
+            ? existing.author
+            : item.author && item.author.trim()
+              ? item.author
+              : existing.author || '未知';
+        const authorid = existing.authorid || Number(item.authorid) || 0;
+        const lastposter =
+          incomingLastpost > (existing.lastpost || 0) && item.lastposter && item.lastposter.trim()
+            ? item.lastposter
+            : existing.lastposter && existing.lastposter.trim()
+              ? existing.lastposter
+              : item.lastposter || '';
+        const replySnippet = existing.replySnippet ?? item.replySnippet;
+        const titleColor = existing.titleColor || item.titleColor;
+        const titleBold = existing.titleBold ? true : item.titleBold ?? existing.titleBold;
+        const titleItalic = existing.titleItalic ? true : item.titleItalic ?? existing.titleItalic;
+        const titleStrike = existing.titleStrike ? true : item.titleStrike ?? existing.titleStrike;
+        const isDigest = Boolean(existing.isDigest || item.isDigest);
+        const isLocked = Boolean(existing.isLocked || item.isLocked);
+
+        mergedMap.set(tid, {
+          ...existing,
+          fid: existing.fid || Number(item.fid) || 0,
+          forumName,
+          stid,
+          subject,
+          author,
+          authorid,
+          postdate,
+          lastpost,
+          lastposter,
+          replies,
+          recommend,
+          type: existing.type || Number(item.type) || 0,
+          isTopped: false,
+          isCollection: false,
+          isDigest,
+          isLocked,
+          titleColor,
+          titleBold,
+          titleItalic,
+          titleStrike,
+          replySnippet,
+          previewImages,
+          totalImageCount,
+        });
+      }
+    }
+  }
+
+  const candidates = Array.from(mergedMap.values());
+  const wallNow = params.nowSec ?? Math.floor(Date.now() / 1000);
+  const maxAllowedTs = wallNow + 86400;
+  let maxValidTs = 0;
+  for (const t of candidates) {
+    if (t.postdate > 0 && t.postdate <= maxAllowedTs && t.postdate > maxValidTs) {
+      maxValidTs = t.postdate;
+    }
+    if (t.lastpost > 0 && t.lastpost <= maxAllowedTs && t.lastpost > maxValidTs) {
+      maxValidTs = t.lastpost;
+    }
+  }
+  const refNow = Math.max(wallNow, maxValidTs || 0);
+  const cutoff = refNow - params.days * 86400;
+
+  const sortAndRank = (list: NgaThreadItem[]): NgaThreadItem[] =>
+    [...list]
+      .sort((a, b) => {
+        const scoreDiff =
+          computeBoardThreadHotScore(b, officialHotSet.has(b.tid)) -
+          computeBoardThreadHotScore(a, officialHotSet.has(a.tid));
+        if (Math.abs(scoreDiff) > 1e-9) return scoreDiff;
+        if (b.replies !== a.replies) return b.replies - a.replies;
+        if (b.recommend !== a.recommend) return b.recommend - a.recommend;
+        return (b.lastpost || b.postdate || 0) - (a.lastpost || a.postdate || 0);
+      })
+      .map((item, idx) => ({
+        ...item,
+        hotRank: idx + 1,
+      }));
+
+  const createdInWindow = candidates.filter((t) => t.postdate > 0 && t.postdate >= cutoff);
+  const createdWithEngagement = createdInWindow.filter(
+    (t) => t.replies > 0 || t.recommend > 0
+  );
+  const primary =
+    createdWithEngagement.length > 0 ? createdWithEngagement : createdInWindow;
+  if (primary.length > 0) {
+    return { threads: sortAndRank(primary), windowMatch: 'created' };
+  }
+
+  const activeInWindow = candidates.filter(
+    (t) => Math.max(t.lastpost || 0, t.postdate || 0) >= cutoff
+  );
+  const activeWithEngagement = activeInWindow.filter(
+    (t) => t.replies > 0 || t.recommend > 0
+  );
+  const activePick =
+    activeWithEngagement.length > 0 ? activeWithEngagement : activeInWindow;
+  if (activePick.length > 0) {
+    return { threads: sortAndRank(activePick), windowMatch: 'active' };
+  }
+
+  const anyEngaged = candidates.filter((t) => t.replies > 0 || t.recommend > 0);
+  return {
+    threads: sortAndRank(anyEngaged.length > 0 ? anyEngaged : candidates),
+    windowMatch: 'all',
+  };
+}
+
+const BOARD_HOT_POOL_CACHE_TTL_MS = 90_000;
+const BOARD_HOT_POOL_CACHE_MAX_ENTRIES = 15;
+
+interface BoardHotPoolCacheEntry {
+  expiresAt: number;
+  fid: number;
+  forumName: string;
+  subForums: NgaSubForum[];
+  excludedTids: number[];
+  pools: Array<{ threads: NgaThreadItem[]; isOfficialHot?: boolean }>;
+}
+
+const boardHotPoolCache = new Map<string, BoardHotPoolCacheEntry>();
+
+export function clearBoardHotCache(fid?: string | number): void {
+  if (fid !== undefined) {
+    const prefix = `${String(fid).trim()}::`;
+    for (const key of Array.from(boardHotPoolCache.keys())) {
+      if (key.startsWith(prefix)) {
+        boardHotPoolCache.delete(key);
+      }
+    }
+  } else {
+    boardHotPoolCache.clear();
+  }
 }
 
 export function parseThreadListPayload(
@@ -1759,25 +2020,201 @@ export const ngaApi = {
     return listRes;
   },
 
+  clearBoardHotCache(fid?: string | number): void {
+    clearBoardHotCache(fid);
+  },
+
   async fetchBoardHotThreads(params: {
     fid: string | number;
     days?: NgaHotDays;
     session?: NgaSession | null;
+    forceRefresh?: boolean;
   }): Promise<NgaThreadListResult> {
     const days: NgaHotDays = params.days ?? 1;
-    const payload = await requestNga('/app_api.php', {
-      method: 'POST',
-      query: { __lib: 'subject', __act: 'hot' },
-      form: {
-        __lib: 'subject',
-        __act: 'hot',
-        fid: params.fid,
+    const fidStr = String(params.fid).trim();
+    const fallbackFid = Number(params.fid || 0);
+    const cacheKey = `${fidStr}::${params.session?.uid || 'anon'}`;
+
+    if (params.forceRefresh) {
+      boardHotPoolCache.delete(cacheKey);
+    }
+
+    const cachedEntry = boardHotPoolCache.get(cacheKey);
+    if (cachedEntry && cachedEntry.expiresAt > Date.now()) {
+      const ranked = rankBoardHotThreads({
+        pools: cachedEntry.pools,
         days,
-      },
-      session: params.session,
-      userAgent: NGA_OFFICIAL_UA,
+        excludedTids: cachedEntry.excludedTids,
+      });
+      return {
+        forumName: cachedEntry.forumName,
+        fid: cachedEntry.fid,
+        totalRows: ranked.threads.length,
+        perPage: ranked.threads.length || 35,
+        threads: ranked.threads,
+        subForums: cachedEntry.subForums,
+        hotWindowMatch: ranked.windowMatch,
+      };
+    }
+
+    const hotDaysList: NgaHotDays[] = [1, 3, 7];
+    const officialPromises = hotDaysList.map(async (d) => {
+      const payload = await requestNga('/app_api.php', {
+        method: 'POST',
+        query: { __lib: 'subject', __act: 'hot' },
+        form: {
+          __lib: 'subject',
+          __act: 'hot',
+          fid: params.fid,
+          days: d,
+        },
+        session: params.session,
+        userAgent: NGA_OFFICIAL_UA,
+      });
+      return parseBoardHotThreadsPayload(payload, fallbackFid);
     });
-    return parseBoardHotThreadsPayload(payload, Number(params.fid || 0));
+
+    const livePageSpecs: Array<{ page: number; orderBy: 'lastpostdesc' | 'postdatedesc' }> = [
+      { page: 1, orderBy: 'lastpostdesc' },
+      { page: 2, orderBy: 'lastpostdesc' },
+      { page: 1, orderBy: 'postdatedesc' },
+      { page: 2, orderBy: 'postdatedesc' },
+    ];
+    const livePromises = livePageSpecs.map((spec) =>
+      ngaApi.fetchBoardThreads({
+        fid: params.fid,
+        page: spec.page,
+        orderBy: spec.orderBy,
+        session: params.session,
+      })
+    );
+
+    const settled = await Promise.allSettled([...officialPromises, ...livePromises]);
+    if (!settled.some((r) => r.status === 'fulfilled')) {
+      const firstRejected = settled.find(
+        (r): r is PromiseRejectedResult => r.status === 'rejected'
+      );
+      if (firstRejected?.reason) {
+        throw firstRejected.reason;
+      }
+      throw new NgaApiError('加载版面热帖失败');
+    }
+
+    const officialSettled = settled.slice(0, 3);
+    const liveSettled = settled.slice(3);
+
+    const pools: Array<{ threads: NgaThreadItem[]; isOfficialHot?: boolean }> = [];
+    const excludedTidSet = new Set<number>();
+    let subForums: NgaSubForum[] = [];
+
+    for (const r of officialSettled) {
+      if (r.status !== 'fulfilled') continue;
+      const res = r.value;
+      pools.push({ threads: res.threads, isOfficialHot: true });
+      if (typeof res.toppedTid === 'number' && Number.isFinite(res.toppedTid) && res.toppedTid > 0) {
+        excludedTidSet.add(res.toppedTid);
+      }
+      for (const t of res.threads) {
+        if ((t.isTopped || t.isCollection) && Number.isFinite(t.tid) && t.tid > 0) {
+          excludedTidSet.add(t.tid);
+        }
+      }
+    }
+
+    for (const r of liveSettled) {
+      if (r.status !== 'fulfilled') continue;
+      const res = r.value;
+      pools.push({ threads: res.threads, isOfficialHot: false });
+      if (subForums.length === 0 && res.subForums.length > 0) {
+        subForums = res.subForums;
+      }
+      if (typeof res.toppedTid === 'number' && Number.isFinite(res.toppedTid) && res.toppedTid > 0) {
+        excludedTidSet.add(res.toppedTid);
+      }
+      for (const sf of res.subForums) {
+        if (typeof sf.mirrorId === 'number' && Number.isFinite(sf.mirrorId) && sf.mirrorId > 0) {
+          excludedTidSet.add(sf.mirrorId);
+        }
+      }
+      for (const t of res.threads) {
+        if ((t.isTopped || t.isCollection) && Number.isFinite(t.tid) && t.tid > 0) {
+          excludedTidSet.add(t.tid);
+        }
+      }
+    }
+
+    let liveForumName = '';
+    for (const r of liveSettled) {
+      if (r.status === 'fulfilled') {
+        const name = r.value.forumName?.trim() || '';
+        if (name && name !== '版面主题') {
+          liveForumName = name;
+          break;
+        }
+      }
+    }
+    let officialForumName = '';
+    if (!liveForumName) {
+      for (const r of officialSettled) {
+        if (r.status === 'fulfilled') {
+          const name = r.value.forumName?.trim() || '';
+          if (name && name !== '版面热帖') {
+            officialForumName = name;
+            break;
+          }
+        }
+      }
+    }
+    const forumName = liveForumName || officialForumName || '版面热帖';
+
+    let resolvedFid = Number.isFinite(fallbackFid) && fallbackFid !== 0 ? fallbackFid : 0;
+    if (!resolvedFid) {
+      for (const r of [...liveSettled, ...officialSettled]) {
+        if (r.status === 'fulfilled' && Number.isFinite(r.value.fid) && r.value.fid !== 0) {
+          resolvedFid = r.value.fid;
+          break;
+        }
+      }
+    }
+
+    const excludedTids = Array.from(excludedTidSet);
+    const nowMs = Date.now();
+    for (const [k, v] of Array.from(boardHotPoolCache.entries())) {
+      if (v.expiresAt <= nowMs) {
+        boardHotPoolCache.delete(k);
+      }
+    }
+    boardHotPoolCache.delete(cacheKey);
+    while (boardHotPoolCache.size >= BOARD_HOT_POOL_CACHE_MAX_ENTRIES) {
+      const oldestKey = boardHotPoolCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      boardHotPoolCache.delete(oldestKey);
+    }
+
+    const entry: BoardHotPoolCacheEntry = {
+      expiresAt: nowMs + BOARD_HOT_POOL_CACHE_TTL_MS,
+      fid: resolvedFid,
+      forumName,
+      subForums,
+      excludedTids,
+      pools,
+    };
+    boardHotPoolCache.set(cacheKey, entry);
+
+    const ranked = rankBoardHotThreads({
+      pools: entry.pools,
+      days,
+      excludedTids: entry.excludedTids,
+    });
+    return {
+      forumName: entry.forumName,
+      fid: entry.fid,
+      totalRows: ranked.threads.length,
+      perPage: ranked.threads.length || 35,
+      threads: ranked.threads,
+      subForums: entry.subForums,
+      hotWindowMatch: ranked.windowMatch,
+    };
   },
 
   async fetchBoardThreads(params: {
