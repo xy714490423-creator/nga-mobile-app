@@ -8,7 +8,11 @@ import { getCardShadow, getTextOutlineStyle } from '../constants/ngaTheme';
 import { ANDROID_SAFE_TEXT_PROPS } from '../constants/textSafety';
 import { useApp } from '../context/AppContext';
 import { bbCodeToPlainPreview } from '../services/bbcodeParser';
-import { formatNgaTime, resolveImageCandidates } from '../services/ngaJson';
+import {
+  formatThreadRowTime,
+  resolveImageCandidates,
+  type ThreadRowTimeMode,
+} from '../services/ngaJson';
 import type { NgaThreadItem } from '../types/nga';
 import { BoardIcon } from './BoardIcon';
 
@@ -54,6 +58,7 @@ function ThreadPreviewThumb({
 
 interface ThreadRowProps {
   item: NgaThreadItem;
+  timeMode?: ThreadRowTimeMode;
   forumName?: string;
   onBoardPress?: (fid: number, forumName?: string) => void;
   onPress: () => void;
@@ -63,6 +68,7 @@ interface ThreadRowProps {
 
 export function ThreadRow({
   item,
+  timeMode = 'lastpost',
   forumName,
   onBoardPress,
   onPress,
@@ -76,8 +82,15 @@ export function ThreadRow({
   const resolvedBoardName = (forumName || item.forumName || '').trim();
   const showBoardPill = Boolean(resolvedBoardName || (onBoardPress && item.fid));
   const hasBadges = Boolean(
-    hotRank !== null || showBoardPill || item.isTopped || item.isDigest || item.isCollection || item.isLocked
+    hotRank !== null ||
+      showBoardPill ||
+      item.isTopped ||
+      item.isDigest ||
+      item.isCollection ||
+      item.isForumMirror ||
+      item.isLocked
   );
+  const timeLabel = formatThreadRowTime(item, timeMode);
   const textOutline = getTextOutlineStyle(palette, 'normal');
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
 
@@ -195,6 +208,11 @@ export function ThreadRow({
               <Text style={[styles.badgeText, { color: palette.gold }]}>合集</Text>
             </View>
           ) : null}
+          {item.isForumMirror ? (
+            <View style={[styles.badge, { backgroundColor: palette.goldSoft }]}>
+              <Text style={[styles.badgeText, { color: palette.gold }]}>子版</Text>
+            </View>
+          ) : null}
           {item.isLocked ? (
             <View style={[styles.badge, { backgroundColor: palette.surfaceAlt }]}>
               <Ionicons name="lock-closed" size={10} color={palette.textMuted} />
@@ -293,7 +311,8 @@ export function ThreadRow({
             }}
             hitSlop={6}
             style={({ pressed }) => [
-              { flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 1, opacity: pressed ? 0.65 : 1 },
+              styles.authorBtn,
+              { opacity: pressed ? 0.65 : 1 },
             ]}
           >
             <View style={[styles.authorDot, { backgroundColor: palette.surfaceAlt }]}>
@@ -307,10 +326,18 @@ export function ThreadRow({
               {item.author}
             </Text>
           </Pressable>
-          <Text style={[styles.dot, subtleOutline, { color: palette.textMuted }]}>·</Text>
-          <Text style={[styles.metaTime, subtleOutline, { color: palette.textMuted }]}>
-            {formatNgaTime(item.lastpost || item.postdate)}
-          </Text>
+          {timeLabel ? (
+            <>
+              <Text style={[styles.dot, subtleOutline, { color: palette.textMuted }]}>·</Text>
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                numberOfLines={1}
+                style={[styles.metaTime, subtleOutline, { color: palette.textMuted }]}
+              >
+                {timeLabel}
+              </Text>
+            </>
+          ) : null}
         </View>
 
         <View style={styles.metaRight}>
@@ -475,14 +502,23 @@ const styles = StyleSheet.create({
   },
   metaLeft: {
     flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
+  },
+  authorBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flexShrink: 1,
+    minWidth: 0,
   },
   metaRight: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+    flexShrink: 0,
   },
   authorDot: {
     width: 16,
@@ -490,6 +526,7 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
   metaText: {
     fontSize: 12,
@@ -499,9 +536,12 @@ const styles = StyleSheet.create({
   },
   metaTime: {
     fontSize: 11.5,
+    flexShrink: 0,
+    paddingRight: 1,
   },
   dot: {
     fontSize: 12,
+    flexShrink: 0,
   },
   replyBadge: {
     flexDirection: 'row',

@@ -38,6 +38,7 @@ import {
   parseReadHtmlThreadDetail,
   parseThreadDetailPayload,
   parseThreadListPayload,
+  parseToppedTopicIds,
   parseUploadAttachmentResponse,
   rankBoardHotThreads,
   summarizeCheckInRewards,
@@ -54,6 +55,8 @@ import {
   computeDialedPage,
   decodeNgaBuffer,
   evaluateVerticalPull,
+  formatNgaTime,
+  formatThreadRowTime,
   getAnonyName,
   isThreadScrollAtBottom,
   NGA_DEFAULT_BOARD_ICON_URL,
@@ -61,6 +64,7 @@ import {
   parseCookieString,
   parseNgaJson,
   parseNgaShareLink,
+  parseTitleFont,
   resolveBoardIconCandidates,
   resolveCyclicSwipeIndex,
   resolveImageCandidates,
@@ -1915,4 +1919,217 @@ test('rankBoardHotThreads falls back gracefully to active replies and all engage
     allFallback.threads.map((t) => t.hotRank),
     [1, 2]
   );
+});
+
+test('formatThreadRowTime switches cleanly between lastpost reply time and postdate creation time', () => {
+  const nowMs = 1_800_000_000 * 1000;
+  // Thread created 2 hours ago, replied 10 seconds ago (fid=428 新帖 scenario)
+  const item = {
+    postdate: 1_800_000_000 - 2 * 3600,
+    lastpost: 1_800_000_000 - 10,
+  };
+
+  assert.equal(formatThreadRowTime(item, 'lastpost', nowMs), '刚刚');
+  assert.equal(formatThreadRowTime(item, 'postdate', nowMs), '2小时前 发布');
+  assert.equal(formatThreadRowTime(item, undefined, nowMs), '刚刚');
+
+  // Fallback when one timestamp is missing, zero, or string "0"
+  assert.equal(
+    formatThreadRowTime({ postdate: 0, lastpost: 1_800_000_000 - 300 }, 'postdate', nowMs),
+    '5分钟前 发布'
+  );
+  assert.equal(
+    formatThreadRowTime({ postdate: '0', lastpost: 1_800_000_000 - 300 }, 'postdate', nowMs),
+    '5分钟前 发布'
+  );
+  assert.equal(
+    formatThreadRowTime({ postdate: 1_800_000_000 - 900, lastpost: '0' }, 'lastpost', nowMs),
+    '15分钟前'
+  );
+  assert.equal(formatThreadRowTime({ postdate: 0, lastpost: 0 }, 'postdate', nowMs), '');
+  assert.equal(formatThreadRowTime({ postdate: '   ', lastpost: '0' }, 'postdate', nowMs), '');
+  assert.equal(formatThreadRowTime({ postdate: 0, lastpost: 0 }, 'lastpost', nowMs), '');
+
+  // Slight negative clock skew (phone 5s behind NGA server) must still render '刚刚' instead of MM-DD HH:mm
+  assert.equal(formatNgaTime(1_800_000_005, nowMs), '刚刚');
+  assert.equal(
+    formatThreadRowTime({ postdate: 1_800_000_008, lastpost: 1_800_000_008 }, 'postdate', nowMs),
+    '刚刚 发布'
+  );
+});
+
+test('parseToppedTopicIds & parseThreadListPayload detect multi-ID topped_topic, deduplicate active stickies, and handle collections & forum mirrors accurately', () => {
+  assert.deepEqual(parseToppedTopicIds(47616854), [47616854]);
+  assert.deepEqual(parseToppedTopicIds('47616854, 48028065 47616854'), [47616854, 48028065]);
+  assert.deepEqual(parseToppedTopicIds(['101', 202, '']), [101, 202]);
+  assert.deepEqual(parseToppedTopicIds({ '0': 301, '1': '402, 503' }), [301, 402, 503]);
+  assert.deepEqual(parseToppedTopicIds(null), []);
+
+  // Verify _SFID decoding in parseTitleFont (e.g. fid=428 测试阶段游戏讨论区 -> sfid=822)
+  const mirrorFont = parseTitleFont('AwAAAzYBAAAAIA');
+  assert.equal(mirrorFont.sfid, 822);
+  assert.equal(mirrorFont.bold, true);
+
+  // Simulate real fid=428 / fid=854 page-1 payload:
+  // - __F.topped_topic is header topic 47616854 (not in __T)
+  // - Row 0 (tid=48028065) is a board-pinned sticky thread with icon:0 ahead of normal index rows
+  // - Row 1 (tid=48143544) is a hidden stub (icon:0, postdate:0) -> must NOT be marked topped
+  // - Row 2 & 3 are normal forum-index rows (no `icon` field)
+  // - Duplicate of tid=48028065 inside forum-index rows -> must be deduplicated cleanly
+  // - Red+Bold thread with topic_misc_var: { "1": 33 } -> must NOT be falsely classified as isCollection
+  // - Subforum mirror row (tid=29182246, type=2097152, topic_misc="AwAAAzYBAAAAIA") -> isForumMirror=true, mirrorFid=822
+  // - Trailing bottom-recommended row (icon:0 AFTER firstNormalIdx) -> must NOT be marked topped
+  const boardPayload = {
+    data: {
+      __ROWS: 1200,
+      __T__ROWS_PAGE: 35,
+      __F: {
+        fid: 428,
+        name: '手机 网页游戏综合讨论',
+        topped_topic: '47616854',
+      },
+      __T: [
+        {
+          tid: 48028065,
+          fid: 428,
+          icon: 0,
+          topic_misc: 'AQAAACI',
+          subject: '[新闻搬运] 2026年11月份国产网络游戏审批信息',
+          author: 'PolygonPanda',
+          authorid: 63146818,
+          postdate: 1796257810,
+          lastpost: 1796257810,
+          replies: 0,
+          recommend: 10,
+          type: 134217728,
+        },
+        {
+          tid: 48143544,
+          fid: 428,
+          icon: 0,
+          subject: '帐号权限不足',
+          author: '',
+          authorid: 0,
+          postdate: 0,
+          lastpost: 0,
+          replies: 0,
+          type: 0,
+        },
+        {
+          tid: 29182246,
+          fid: 635,
+          topic_misc: 'AwAAAzYBAAAAIA',
+          topic_misc_var: { '1': 32, '3': 822 },
+          parent: { '0': 635, '2': '版面镜像' },
+          subject: '测试阶段游戏讨论区',
+          author: 'admin',
+          authorid: 1,
+          postdate: 1635406101,
+          lastpost: 1798386008,
+          replies: 0,
+          type: 2097152,
+        },
+        {
+          tid: 48183574,
+          fid: 428,
+          topic_misc_var: { '1': 33 },
+          subject: '[红粗标题] 七麦和iOS畅销榜科普',
+          author: '摸鱼到天亮',
+          authorid: 67399223,
+          postdate: 1798382534,
+          lastpost: 1798384461,
+          replies: 12,
+          type: 8192,
+        },
+        // Duplicate active sticky in Phase 2 index should be deduplicated
+        {
+          tid: 48028065,
+          fid: 428,
+          subject: '[新闻搬运] 2026年11月份国产网络游戏审批信息',
+          author: 'PolygonPanda',
+          authorid: 63146818,
+          postdate: 1796257810,
+          lastpost: 1796257810,
+          replies: 0,
+          type: 134217728,
+        },
+        {
+          tid: 48151589,
+          fid: 428,
+          icon: 0,
+          subject: '回归邀请集中楼',
+          author: '版务',
+          authorid: 100,
+          postdate: 1797905325,
+          lastpost: 1798364629,
+          replies: 55,
+          recommend: 10,
+          type: 0,
+        },
+      ],
+    },
+  };
+
+  const parsedBoard = parseThreadListPayload(boardPayload, 428, { detectLeadingStickies: true });
+  assert.deepEqual(parsedBoard.toppedTids, [47616854, 48028065]);
+  // 6 input rows -> 5 deduplicated output rows
+  assert.equal(parsedBoard.threads.length, 5);
+  assert.equal(parsedBoard.threads[0].isTopped, true);
+  assert.equal(parsedBoard.threads[1].isTopped, false);
+  // Mirror row
+  assert.equal(parsedBoard.threads[2].isForumMirror, true);
+  assert.equal(parsedBoard.threads[2].mirrorFid, 822);
+  assert.equal(parsedBoard.threads[2].forumName, undefined);
+  // Red+bold row must NOT be falsely marked isCollection
+  assert.equal(parsedBoard.threads[3].isCollection, false);
+  // Trailing bottom-recommended row must NOT be marked topped
+  assert.equal(parsedBoard.threads[4].isTopped, false);
+
+  // Login-gated board where page 1 has [1 sticky + permission stubs only] must still detect sticky
+  const gatedBoard = parseThreadListPayload(
+    {
+      data: {
+        __F: { fid: 843, name: '国际新闻' },
+        __T: [
+          { tid: 9001, fid: 843, icon: 0, subject: '版规置顶', author: '版主', authorid: 1, postdate: 1790000000, lastpost: 1790000000 },
+          { tid: 9002, fid: 843, icon: 0, subject: '未登录', author: '', authorid: 0, postdate: 0, lastpost: 0 },
+        ],
+      },
+    },
+    843,
+    { detectLeadingStickies: true }
+  );
+  assert.equal(gatedBoard.threads[0].isTopped, true);
+  assert.equal(gatedBoard.threads[1].isTopped, false);
+
+  // Multi-reply searchpost=1 rows for the same tid with distinct __P.pid must NOT be collapsed
+  const myReplies = parseThreadListPayload(
+    {
+      data: {
+        __T: [
+          { tid: 777, fid: 7, subject: '同一主题', author: '甲', authorid: 1, postdate: 100, __P: { pid: 1001, content: '第一条回复', postdate: 110 } },
+          { tid: 777, fid: 7, subject: '同一主题', author: '甲', authorid: 1, postdate: 100, __P: { pid: 1002, content: '第二条回复', postdate: 120 } },
+        ],
+      },
+    },
+    0,
+    { detectLeadingStickies: false }
+  );
+  assert.equal(myReplies.threads.length, 2);
+
+  // When detectLeadingStickies is false (e.g. favorites / user threads / search), only explicit topped_topic matches
+  const parsedNonBoard = parseThreadListPayload(boardPayload, 0, { detectLeadingStickies: false });
+  assert.deepEqual(parsedNonBoard.toppedTids, [47616854]);
+  assert.equal(parsedNonBoard.threads[0].isTopped, false);
+
+  // Verify hot thread ranking excludes leading board stickies, forum mirrors, AND permission-denied stubs
+  const hotRanked = rankBoardHotThreads({
+    pools: [{ threads: parsedBoard.threads, isOfficialHot: false }],
+    days: 7,
+    excludedTids: parsedBoard.toppedTids,
+    nowSec: 1798385000,
+  });
+  assert.equal(hotRanked.threads.some((t) => t.tid === 48028065), false);
+  assert.equal(hotRanked.threads.some((t) => t.tid === 29182246), false);
+  assert.equal(hotRanked.threads.some((t) => t.tid === 48143544), false);
 });

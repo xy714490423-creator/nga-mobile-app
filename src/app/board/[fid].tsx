@@ -63,9 +63,11 @@ export default function BoardScreen() {
   const [threads, setThreads] = useState<NgaThreadItem[]>([]);
   const [subForums, setSubForums] = useState<NgaSubForum[]>([]);
   const [hiddenSubKeys, setHiddenSubKeys] = useState<Set<string>>(new Set());
-  const [subFilterLoaded, setSubFilterLoaded] = useState(false);
   const [subModalVisible, setSubModalVisible] = useState(false);
+  const subFilterCustomizedRef = useRef(false);
+  const subFilterBoardKeyRef = useRef(boardFilterKey);
 
+  const [activeBoardKey, setActiveBoardKey] = useState(boardFilterKey);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
   const [orderBy, setOrderBy] = useState<'lastpostdesc' | 'postdatedesc'>('lastpostdesc');
@@ -80,6 +82,7 @@ export default function BoardScreen() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorIsAppend, setErrorIsAppend] = useState(false);
   const listRef = useRef<React.ComponentRef<typeof GHFlatList<NgaThreadItem>>>(null);
   const loadingMoreRef = useRef(false);
   const loadedTidsRef = useRef<Set<number>>(new Set());
@@ -148,6 +151,7 @@ export default function BoardScreen() {
         if (
           !item ||
           item.isCollection ||
+          item.isForumMirror ||
           item.previewImages?.length ||
           (item.type & 8192) === 0 ||
           thumbAttemptedRef.current.has(item.tid)
@@ -180,7 +184,7 @@ export default function BoardScreen() {
     }
   );
 
-  // Spring-animated sliding indicator for 最新 / 发帖 / 热帖 / 精华 + list switch transition
+  // Spring-animated sliding indicator for 回复 / 新帖 / 热帖 / 精华 + list switch transition
   const filterMode: FilterMode =
     hotMode && supportsHotMode
       ? 'hot'
@@ -192,8 +196,8 @@ export default function BoardScreen() {
   const filterOptions = useMemo<Array<{ key: FilterMode; label: string; icon?: 'flame' }>>(() => {
     if (supportsHotMode) {
       return [
-        { key: 'lastpost', label: '最新' },
-        { key: 'postdate', label: '发帖' },
+        { key: 'lastpost', label: '回复' },
+        { key: 'postdate', label: '新帖' },
         { key: 'hot', label: '热帖', icon: 'flame' },
         { key: 'digest', label: '精华' },
       ];
@@ -204,20 +208,58 @@ export default function BoardScreen() {
       { key: 'digest', label: '只看精华' },
     ];
   }, [supportsHotMode]);
+  const chipModePrefix = supportsHotMode ? 'hot:' : 'std:';
   const chipRectsRef = useRef<Record<string, { x: number; width: number }>>({});
   const [chipTick, setChipTick] = useState(0);
   const pillX = useRef(new Animated.Value(0)).current;
   const pillW = useRef(new Animated.Value(0)).current;
-  const pillReadyRef = useRef(false);
+  const pillReadyPrefixRef = useRef<string | null>(null);
+  const [pillReadyPrefix, setPillReadyPrefix] = useState<string | null>(null);
+  const isPillReady = pillReadyPrefix === chipModePrefix;
   const listAnim = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
-    const rect = chipRectsRef.current[filterMode];
+    if (activeBoardKey === boardFilterKey) return;
+    requestEpochRef.current += 1;
+    thumbEpochRef.current += 1;
+    thumbQueueRef.current = [];
+    thumbAttemptedRef.current = new Set();
+    loadingMoreRef.current = false;
+    loadedTidsRef.current = new Set();
+    hotAllThreadsRef.current = [];
+    hotLoadedKeyRef.current = null;
+    subFilterBoardKeyRef.current = boardFilterKey;
+    subFilterCustomizedRef.current = false;
+    setBoardName(params.name || (stid ? `合集 ${stid}` : `版面 ${fid}`));
+    setThreads([]);
+    setSubForums([]);
+    setHiddenSubKeys(new Set());
+    setSubModalVisible(false);
+    setPage(1);
+    setHasMore(false);
+    setHotMode(false);
+    setHotDays(1);
+    setRecommendOnly(false);
+    setOrderBy('lastpostdesc');
+    setHotMatchedCount(null);
+    setHotWindowMatch('created');
+    setSearchKey('');
+    setActiveQuery('');
+    setErrorMsg(null);
+    setErrorIsAppend(false);
+    setLoading(true);
+    setLoadingMore(false);
+    setActiveBoardKey(boardFilterKey);
+  }, [activeBoardKey, boardFilterKey, fid, stid, params.name]);
+
+  useEffect(() => {
+    const rect = chipRectsRef.current[`${chipModePrefix}${filterMode}`];
     if (!rect || rect.width <= 0) return;
-    if (!pillReadyRef.current) {
-      pillReadyRef.current = true;
+    if (pillReadyPrefixRef.current !== chipModePrefix) {
+      pillReadyPrefixRef.current = chipModePrefix;
       pillX.setValue(rect.x);
       pillW.setValue(rect.width);
+      setPillReadyPrefix(chipModePrefix);
     } else {
       Animated.parallel([
         Animated.spring(pillX, {
@@ -236,7 +278,7 @@ export default function BoardScreen() {
         }),
       ]).start();
     }
-  }, [filterMode, chipTick, pillX, pillW]);
+  }, [chipModePrefix, filterMode, chipTick, pillX, pillW]);
 
   const animateListChange = useCallback(() => {
     listAnim.setValue(0);
@@ -250,17 +292,16 @@ export default function BoardScreen() {
   // Load saved per-board sub-forum filter preferences
   useEffect(() => {
     let active = true;
-    setSubFilterLoaded(false);
+    subFilterBoardKeyRef.current = boardFilterKey;
+    subFilterCustomizedRef.current = false;
     ngaStorage
       .loadSubForumHiddenMap()
       .then((all) => {
-        if (!active) return;
+        if (!active || subFilterBoardKeyRef.current !== boardFilterKey) return;
         const saved = all[boardFilterKey];
         if (Array.isArray(saved)) {
+          subFilterCustomizedRef.current = true;
           setHiddenSubKeys(new Set(saved));
-          setSubFilterLoaded(true);
-        } else {
-          setSubFilterLoaded(false);
         }
       })
       .catch(() => undefined);
@@ -312,6 +353,9 @@ export default function BoardScreen() {
 
         if (!isRefresh && hotLoadedKeyRef.current === cacheKey) {
           // Local search filter / reset against already-fetched hot list
+          requestEpochRef.current += 1;
+          loadingMoreRef.current = false;
+          setLoadingMore(false);
           const filtered = filterHotThreads(hotAllThreadsRef.current, q);
           const firstChunk = filtered.slice(0, HOT_PAGE_SIZE);
           thumbEpochRef.current += 1;
@@ -327,6 +371,7 @@ export default function BoardScreen() {
           setPage(1);
           setHasMore(filtered.length > firstChunk.length);
           setErrorMsg(null);
+          setErrorIsAppend(false);
           setLoading(false);
           listRef.current?.scrollToOffset({ offset: 0, animated: false });
           return;
@@ -335,6 +380,7 @@ export default function BoardScreen() {
         const reqId = ++requestEpochRef.current;
         if (!isRefresh) setLoading(true);
         setErrorMsg(null);
+        setErrorIsAppend(false);
 
         try {
           const res = await ngaApi.fetchBoardHotThreads({
@@ -350,7 +396,7 @@ export default function BoardScreen() {
           }
           if (res.subForums && res.subForums.length > 0) {
             setSubForums((prev) => (prev.length === 0 ? res.subForums : prev));
-            if (!subFilterLoaded) {
+            if (!subFilterCustomizedRef.current) {
               const defaultHidden = res.subForums
                 .filter((sf) => sf.defaultSelected === false)
                 .map((sf) => sf.key);
@@ -385,7 +431,9 @@ export default function BoardScreen() {
           if (!isRefresh) {
             setThreads([]);
             setHasMore(false);
+            setPage(1);
           }
+          setErrorIsAppend(false);
           setErrorMsg(err instanceof Error ? err.message : '加载版面热帖失败');
         } finally {
           if (reqId === requestEpochRef.current) {
@@ -404,6 +452,7 @@ export default function BoardScreen() {
         setLoadingMore(true);
       }
       setErrorMsg(null);
+      setErrorIsAppend(false);
 
       try {
         const res = await ngaApi.fetchBoardThreads({
@@ -432,7 +481,7 @@ export default function BoardScreen() {
         }
         setSubForums(res.subForums);
         // Apply NGA server default checkmarks only if user hasn't customized this board yet
-        if (!subFilterLoaded && res.subForums.length > 0) {
+        if (!subFilterCustomizedRef.current && res.subForums.length > 0) {
           const defaultHidden = res.subForums
             .filter((sf) => sf.defaultSelected === false)
             .map((sf) => sf.key);
@@ -475,6 +524,12 @@ export default function BoardScreen() {
         }
       } catch (err) {
         if (reqId !== requestEpochRef.current) return;
+        if (!append && !isRefresh) {
+          setThreads([]);
+          setHasMore(false);
+          setPage(1);
+        }
+        setErrorIsAppend(append);
         setErrorMsg(err instanceof Error ? err.message : '加载版面失败');
       } finally {
         if (reqId === requestEpochRef.current) {
@@ -495,14 +550,14 @@ export default function BoardScreen() {
       activeQuery,
       session,
       recordVisitedBoard,
-      subFilterLoaded,
       filterHotThreads,
     ]
   );
 
   useEffect(() => {
+    if (activeBoardKey !== boardFilterKey) return;
     loadThreads(1, false);
-  }, [loadThreads]);
+  }, [activeBoardKey, boardFilterKey, loadThreads]);
 
   useFocusEffect(
     useCallback(() => {
@@ -522,7 +577,7 @@ export default function BoardScreen() {
 
   const toggleSubForum = useCallback(
     (sf: NgaSubForum) => {
-      setSubFilterLoaded(true);
+      subFilterCustomizedRef.current = true;
       setHiddenSubKeys((prev) => {
         const next = new Set(prev);
         if (next.has(sf.key)) next.delete(sf.key);
@@ -535,13 +590,13 @@ export default function BoardScreen() {
   );
 
   const selectAllSubForums = useCallback(() => {
-    setSubFilterLoaded(true);
+    subFilterCustomizedRef.current = true;
     setHiddenSubKeys(new Set());
     ngaStorage.saveBoardHiddenSubForums(boardFilterKey, []).catch(() => undefined);
   }, [boardFilterKey]);
 
   const resetDefaultSubForums = useCallback(() => {
-    setSubFilterLoaded(true);
+    subFilterCustomizedRef.current = true;
     const defaults = subForums.filter((sf) => sf.defaultSelected === false).map((sf) => sf.key);
     setHiddenSubKeys(new Set(defaults));
     ngaStorage.saveBoardHiddenSubForums(boardFilterKey, defaults).catch(() => undefined);
@@ -622,15 +677,29 @@ export default function BoardScreen() {
     });
   };
 
+  const resetListForFilterSwitch = () => {
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
+    setThreads([]);
+    setHasMore(false);
+    setPage(1);
+    setErrorMsg(null);
+    setErrorIsAppend(false);
+    setLoading(true);
+  };
+
   const handleSelectFilter = (nextMode: FilterMode) => {
     if (nextMode === filterMode) return;
+    if (nextMode === 'hot' && !supportsHotMode) return;
     animateListChange();
+    resetListForFilterSwitch();
     if (nextMode === 'hot') {
-      if (!supportsHotMode) return;
       hotAllThreadsRef.current = [];
       hotLoadedKeyRef.current = null;
       setHotMatchedCount(null);
       setHotWindowMatch('created');
+      setRecommendOnly(false);
+      setOrderBy('lastpostdesc');
       setHotMode(true);
     } else if (nextMode === 'lastpost') {
       hotLoadedKeyRef.current = null;
@@ -646,12 +715,14 @@ export default function BoardScreen() {
       hotLoadedKeyRef.current = null;
       setHotMode(false);
       setRecommendOnly(true);
+      setOrderBy('lastpostdesc');
     }
   };
 
   const handleSelectHotDays = (nextDays: NgaHotDays) => {
     if (nextDays === hotDays) return;
     animateListChange();
+    resetListForFilterSwitch();
     hotAllThreadsRef.current = [];
     hotLoadedKeyRef.current = null;
     setHotMatchedCount(null);
@@ -743,8 +814,13 @@ export default function BoardScreen() {
             value={searchKey}
             onChangeText={setSearchKey}
             onSubmitEditing={() => {
-              setActiveQuery(searchKey.trim());
-              loadThreads(1, false, searchKey.trim());
+              const nextQ = searchKey.trim();
+              if (nextQ !== activeQuery) {
+                resetListForFilterSwitch();
+                setActiveQuery(nextQ);
+              } else {
+                loadThreads(1, false, nextQ);
+              }
             }}
             placeholder={filterMode === 'hot' ? '在热帖中搜索标题或作者…' : '版内关键词搜索…'}
             placeholderTextColor={palette.textMuted}
@@ -755,8 +831,10 @@ export default function BoardScreen() {
             <Pressable
               onPress={() => {
                 setSearchKey('');
-                setActiveQuery('');
-                loadThreads(1, false, '');
+                if (activeQuery !== '') {
+                  resetListForFilterSwitch();
+                  setActiveQuery('');
+                }
               }}
               hitSlop={8}
             >
@@ -772,7 +850,7 @@ export default function BoardScreen() {
             style={styles.filterScroll}
             contentContainerStyle={styles.filterScrollContent}
           >
-            <View style={styles.filterRow}>
+            <View key={chipModePrefix} style={styles.filterRow}>
               <Animated.View
                 pointerEvents="none"
                 style={[
@@ -781,20 +859,22 @@ export default function BoardScreen() {
                     backgroundColor: activePillColor,
                     left: pillX,
                     width: pillW,
+                    opacity: isPillReady ? 1 : 0,
                   },
                 ]}
               />
 
               {filterOptions.map((opt) => {
                 const active = filterMode === opt.key;
+                const rectKey = `${chipModePrefix}${opt.key}`;
                 return (
                   <Pressable
                     key={opt.key}
                     onLayout={(e) => {
                       const { x, width } = e.nativeEvent.layout;
-                      const prev = chipRectsRef.current[opt.key];
+                      const prev = chipRectsRef.current[rectKey];
                       if (!prev || Math.abs(prev.x - x) > 1 || Math.abs(prev.width - width) > 1) {
-                        chipRectsRef.current[opt.key] = { x, width };
+                        chipRectsRef.current[rectKey] = { x, width };
                         setChipTick((n) => n + 1);
                       }
                     }}
@@ -802,7 +882,13 @@ export default function BoardScreen() {
                     style={[
                       styles.filterChip,
                       supportsHotMode && styles.filterChipCompact,
-                      { backgroundColor: active ? 'transparent' : palette.surfaceAlt },
+                      {
+                        backgroundColor: active
+                          ? isPillReady
+                            ? 'transparent'
+                            : activePillColor
+                          : palette.surfaceAlt,
+                      },
                     ]}
                   >
                     {opt.icon ? (
@@ -977,7 +1063,7 @@ export default function BoardScreen() {
           },
         ]}
       >
-        {loading && threads.length === 0 ? (
+        {activeBoardKey !== boardFilterKey || (loading && threads.length === 0) ? (
           <View style={styles.center}>
             <View style={[styles.emptyPill, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
               <ActivityIndicator size="large" color={filterMode === 'hot' ? hotAccentColor : palette.accent} />
@@ -1009,11 +1095,21 @@ export default function BoardScreen() {
             renderItem={({ item }) => (
               <ThreadRow
                 item={item}
+                timeMode={filterMode === 'postdate' ? 'postdate' : 'lastpost'}
                 onPress={() => {
-                  if (item.isCollection) {
+                  if (item.isForumMirror && item.mirrorFid) {
                     router.push({
                       pathname: '/board/[fid]',
-                      params: { fid: '0', stid: String(item.tid), name: item.subject },
+                      params: { fid: String(item.mirrorFid), stid: '', name: item.subject },
+                    });
+                  } else if (item.isCollection) {
+                    router.push({
+                      pathname: '/board/[fid]',
+                      params: {
+                        fid: '0',
+                        stid: String(item.collectionStid || item.tid),
+                        name: item.subject,
+                      },
                     });
                   } else {
                     router.push({
@@ -1076,17 +1172,21 @@ export default function BoardScreen() {
                 </View>
               ) : errorMsg && visibleThreads.length > 0 ? (
                 <Pressable
-                  onPress={() => loadThreads(page + 1, true)}
+                  onPress={() =>
+                    errorIsAppend ? loadThreads(page + 1, true) : loadThreads(1, false)
+                  }
                   style={[
                     styles.footerErrorCard,
                     { backgroundColor: palette.card, borderColor: palette.accent },
                   ]}
                 >
                   <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.footerErrorText, { color: palette.text }]}>
-                    加载第 {page + 1} 页失败：{errorMsg}
+                    {errorIsAppend
+                      ? `加载第 ${page + 1} 页失败：${errorMsg}`
+                      : `刷新失败：${errorMsg}`}
                   </Text>
                   <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.loadMoreText, { color: palette.accent }]}>
-                    点击重试第 {page + 1} 页
+                    {errorIsAppend ? `点击重试第 ${page + 1} 页` : '点击重新加载'}
                   </Text>
                 </Pressable>
               ) : hasMore && visibleThreads.length > 0 ? (

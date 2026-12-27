@@ -324,14 +324,22 @@ export function resolveImageCandidates(
   return out;
 }
 
+export type ThreadRowTimeMode = 'lastpost' | 'postdate';
+
 export function formatNgaTime(timestampSecOrStr: number | string, nowMs = Date.now()): string {
-  if (typeof timestampSecOrStr === 'string' && !/^\d+$/.test(timestampSecOrStr.trim())) {
-    return timestampSecOrStr;
+  if (typeof timestampSecOrStr === 'string') {
+    const trimmed = timestampSecOrStr.trim();
+    if (!trimmed) return '';
+    if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+      return trimmed;
+    }
+    timestampSecOrStr = trimmed;
   }
   const ts = Number(timestampSecOrStr);
   if (!Number.isFinite(ts) || ts <= 0) return '';
   const diffSec = Math.floor(nowMs / 1000 - ts);
-  if (diffSec >= 0 && diffSec < 60) return '刚刚';
+  // Tolerate up to 5 minutes of client-behind-server clock skew as '刚刚'
+  if (diffSec >= -300 && diffSec < 60) return '刚刚';
   if (diffSec >= 60 && diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
   if (diffSec >= 3600 && diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`;
   const d = new Date(ts * 1000);
@@ -346,8 +354,23 @@ export function formatNgaTime(timestampSecOrStr: number | string, nowMs = Date.n
   return `${d.getFullYear()}-${mm}-${dd} ${hh}:${mi}`;
 }
 
+export function formatThreadRowTime(
+  item: { postdate?: number | string; lastpost?: number | string },
+  timeMode: ThreadRowTimeMode = 'lastpost',
+  nowMs = Date.now()
+): string {
+  const primary = timeMode === 'postdate' ? item.postdate : item.lastpost;
+  const secondary = timeMode === 'postdate' ? item.lastpost : item.postdate;
+  const formatted =
+    (primary !== undefined ? formatNgaTime(primary, nowMs) : '') ||
+    (secondary !== undefined ? formatNgaTime(secondary, nowMs) : '');
+  if (!formatted) return '';
+  return timeMode === 'postdate' ? `${formatted} 发布` : formatted;
+}
+
 export function parseTitleFont(topicMisc?: string | null): {
   stid?: number;
+  sfid?: number;
   color?: string;
   bold?: boolean;
   italic?: boolean;
@@ -358,6 +381,7 @@ export function parseTitleFont(topicMisc?: string | null): {
     const bytes = Buffer.from(topicMisc, 'base64');
     const out: {
       stid?: number;
+      sfid?: number;
       color?: string;
       bold?: boolean;
       italic?: boolean;
@@ -373,6 +397,15 @@ export function parseTitleFont(topicMisc?: string | null): {
         bytes[i + 4];
       if (kind === 2) {
         out.stid = val;
+      } else if (kind === 3) {
+        const signedVal =
+          (bytes[i + 1] << 24) |
+          (bytes[i + 2] << 16) |
+          (bytes[i + 3] << 8) |
+          bytes[i + 4];
+        if (signedVal !== 0) {
+          out.sfid = signedVal;
+        }
       } else if (kind === 1) {
         const bits = val.toString(2).split('').reverse().join('');
         if (bits[0] === '1') out.color = '#C0392B';

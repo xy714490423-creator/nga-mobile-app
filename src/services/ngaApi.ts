@@ -482,15 +482,25 @@ export function parseBoardHotThreadsPayload(
     const rawLastPoster = String(t.lastposter || '');
     const { displayName: lastPosterName } = getAnonyName(rawLastPoster);
     const miscVar = t.topic_misc_var as Record<string, unknown> | undefined;
-    const isCollection =
-      Boolean((typeNum & (1 << 15)) !== 0) || Number(miscVar?.['1']) === 33;
+    const isCollection = (typeNum & (1 << 15)) !== 0;
+    const quoteFrom = Number(t.quote_from || 0);
+    const collectionStid = isCollection ? (quoteFrom > 0 ? quoteFrom : tid) : undefined;
+    const isForumMirror = (typeNum & (1 << 21)) !== 0;
+    const rawMirrorFid =
+      font.sfid || (miscVar?.['3'] !== undefined ? Number(miscVar['3']) : 0) || 0;
+    const mirrorFid =
+      isForumMirror && Number.isFinite(rawMirrorFid) && rawMirrorFid !== 0
+        ? rawMirrorFid
+        : undefined;
 
     const rawForumName =
       typeof t.forumname === 'string' && t.forumname.trim()
         ? unescapeNgaHtml(t.forumname.trim())
         : '';
-    if (!resolvedForumName && rawForumName) {
-      resolvedForumName = rawForumName;
+    const effectiveForumName =
+      isForumMirror && rawForumName === '版面镜像' ? '' : rawForumName;
+    if (!resolvedForumName && effectiveForumName) {
+      resolvedForumName = effectiveForumName;
     }
 
     const rawAttachs = normalizeObjectList<Record<string, unknown>>(t.attachs);
@@ -517,8 +527,8 @@ export function parseBoardHotThreadsPayload(
 
     threads.push({
       tid,
-      fid: Number(t.fid ?? fallbackFid),
-      forumName: rawForumName || undefined,
+      fid: mirrorFid ?? Number(t.fid ?? fallbackFid),
+      forumName: effectiveForumName || undefined,
       stid: font.stid,
       subject: unescapeNgaHtml(String(t.subject || '无标题')),
       author: authorName || String(t.authorid || '未知'),
@@ -534,6 +544,9 @@ export function parseBoardHotThreadsPayload(
       isDigest: (typeNum & (1 << 4)) !== 0 || Number(t.digest || 0) === 1,
       isLocked: (typeNum & (1 << 10)) !== 0,
       isCollection,
+      collectionStid,
+      isForumMirror,
+      mirrorFid,
       titleColor: font.color,
       titleBold: font.bold,
       titleItalic: font.italic,
@@ -586,7 +599,14 @@ export function rankBoardHotThreads(params: {
       const tid = Number(item?.tid || 0);
       if (!Number.isFinite(tid) || tid <= 0) continue;
 
-      if (item.isTopped === true || item.isCollection === true) {
+      const typeVal = Number(item.type) || 0;
+      if (
+        item.isTopped === true ||
+        item.isCollection === true ||
+        item.isForumMirror === true ||
+        (typeVal & (1 << 15)) !== 0 ||
+        (typeVal & (1 << 21)) !== 0
+      ) {
         blockedTids.add(tid);
         mergedMap.delete(tid);
         officialHotSet.delete(tid);
@@ -594,6 +614,11 @@ export function rankBoardHotThreads(params: {
       }
 
       if (blockedTids.has(tid)) continue;
+
+      const rawPostdate = Number(item.postdate) || 0;
+      const rawLastpost = Number(item.lastpost) || 0;
+      // Exclude unindexed permission-denied / login-gated placeholder stubs (postdate: 0, lastpost: 0)
+      if (rawPostdate <= 0 && rawLastpost <= 0) continue;
 
       if (pool.isOfficialHot) {
         officialHotSet.add(tid);
@@ -813,9 +838,45 @@ export function clearBoardHotCache(fid?: string | number): void {
   }
 }
 
+export function parseToppedTopicIds(raw: unknown): number[] {
+  const out: number[] = [];
+  const seen = new Set<number>();
+  const pushId = (val: unknown) => {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0 && Number.isInteger(n) && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
+  };
+
+  const pushPrimitiveOrParts = (item: unknown) => {
+    if (typeof item === 'number') {
+      pushId(item);
+    } else if (typeof item === 'string') {
+      for (const part of item.split(/[\s,;|]+/)) {
+        if (part) pushId(part);
+      }
+    }
+  };
+
+  if (typeof raw === 'number' || typeof raw === 'string') {
+    pushPrimitiveOrParts(raw);
+  } else if (Array.isArray(raw)) {
+    for (const item of raw) {
+      pushPrimitiveOrParts(item);
+    }
+  } else if (raw && typeof raw === 'object') {
+    for (const item of Object.values(raw as Record<string, unknown>)) {
+      pushPrimitiveOrParts(item);
+    }
+  }
+  return out;
+}
+
 export function parseThreadListPayload(
   payload: Record<string, unknown>,
-  fallbackFid = 0
+  fallbackFid = 0,
+  options?: { detectLeadingStickies?: boolean }
 ): NgaThreadListResult {
   const data = (payload.data || payload) as Record<string, unknown>;
   const fObj = (data.__F || {}) as Record<string, unknown>;
@@ -839,9 +900,67 @@ export function parseThreadListPayload(
     }
   }
 
-  const toppedTid = typeof fObj.topped_topic === 'number' ? fObj.topped_topic : undefined;
+  const mirrorFidByTid = new Map<number, number>();
+  for (const sf of subForums) {
+    if (sf.mirrorId && sf.fid) {
+      const fidNum = Number(sf.fid);
+      if (Number.isFinite(fidNum) && fidNum !== 0) {
+        mirrorFidByTid.set(sf.mirrorId, fidNum);
+      }
+    }
+  }
 
-  const threads: NgaThreadItem[] = rawThreads.map((t) => {
+  const toppedTidSet = new Set<number>(parseToppedTopicIds(fObj.topped_topic));
+  const resolvedFidNum = Number(fObj.fid ?? fallbackFid) || 0;
+  const shouldDetectLeadingStickies =
+    options?.detectLeadingStickies !== undefined
+      ? options.detectLeadingStickies
+      : resolvedFidNum !== 0;
+
+  if (shouldDetectLeadingStickies && rawThreads.length > 0) {
+    // In NGA thread.php (__output=11), normal forum-index rows omit `icon` (`icon === undefined`),
+    // whereas board-pinned sticky threads prepended at the top of page 1 come from full thread rows
+    // carrying `icon` (e.g. `icon: 0`) and `postdate > 0` ahead of the first normal index row
+    // (or ahead of `postdate <= 0` permission-denied stubs on login/reputation-gated boards).
+    const firstNormalIdx = rawThreads.findIndex(
+      (r) =>
+        !Object.prototype.hasOwnProperty.call(r, 'icon') &&
+        Number(r.postdate || 0) > 0 &&
+        Number(r.tid || 0) > 0
+    );
+    const firstStubIdx =
+      firstNormalIdx === -1
+        ? rawThreads.findIndex(
+            (r) => Number(r.tid || 0) > 0 && Number(r.postdate || 0) <= 0
+          )
+        : -1;
+    const stickyScanLimit =
+      firstNormalIdx > 0
+        ? firstNormalIdx
+        : firstNormalIdx === -1 && firstStubIdx > 0
+          ? firstStubIdx
+          : rawThreads.length === 1
+            ? 1
+            : 0;
+    for (let i = 0; i < stickyScanLimit; i++) {
+      const row = rawThreads[i];
+      const rowTid = Number(row.tid || 0);
+      const rowPostdate = Number(row.postdate || 0);
+      if (
+        Object.prototype.hasOwnProperty.call(row, 'icon') &&
+        row.icon !== undefined &&
+        rowTid > 0 &&
+        rowPostdate > 0
+      ) {
+        toppedTidSet.add(rowTid);
+      }
+    }
+  }
+
+  const seenRowKeys = new Set<string>();
+  const threads: NgaThreadItem[] = [];
+  for (const t of rawThreads) {
+    const tidNum = Number(t.tid || 0);
     const typeNum = Number(t.type || 0);
     const font = parseTitleFont(typeof t.topic_misc === 'string' ? t.topic_misc : null);
     const rawAuthor = String(t.author || '');
@@ -849,8 +968,19 @@ export function parseThreadListPayload(
     const rawLastPoster = String(t.lastposter || '');
     const { displayName: lastPosterName } = getAnonyName(rawLastPoster);
     const miscVar = t.topic_misc_var as Record<string, unknown> | undefined;
-    const isCollection =
-      Boolean((typeNum & (1 << 15)) !== 0) || Number(miscVar?.['1']) === 33;
+    const isCollection = (typeNum & (1 << 15)) !== 0;
+    const quoteFrom = Number(t.quote_from || 0);
+    const collectionStid = isCollection ? (quoteFrom > 0 ? quoteFrom : tidNum) : undefined;
+    const isForumMirror = (typeNum & (1 << 21)) !== 0;
+    const rawMirrorFid =
+      font.sfid ||
+      (miscVar?.['3'] !== undefined ? Number(miscVar['3']) : 0) ||
+      mirrorFidByTid.get(tidNum) ||
+      0;
+    const mirrorFid =
+      isForumMirror && Number.isFinite(rawMirrorFid) && rawMirrorFid !== 0
+        ? rawMirrorFid
+        : undefined;
 
     let replySnippet: NgaThreadItem['replySnippet'];
     const pObj = t.__P as Record<string, unknown> | undefined;
@@ -862,16 +992,27 @@ export function parseThreadListPayload(
       };
     }
 
+    if (tidNum > 0) {
+      const dedupeKey = `${tidNum}_${replySnippet?.pid || 0}`;
+      if (seenRowKeys.has(dedupeKey)) {
+        continue;
+      }
+      seenRowKeys.add(dedupeKey);
+    }
+
     const parentObj = t.parent as Record<string, unknown> | undefined;
     const rawForumName =
       (parentObj && typeof parentObj['2'] === 'string' && parentObj['2'].trim()) ||
       (typeof t.forumname === 'string' && t.forumname.trim()) ||
       '';
+    const cleanedForumName = rawForumName ? unescapeNgaHtml(rawForumName) : '';
+    const effectiveForumName =
+      isForumMirror && cleanedForumName === '版面镜像' ? undefined : cleanedForumName || undefined;
 
-    return {
-      tid: Number(t.tid || 0),
-      fid: Number(t.fid ?? fallbackFid),
-      forumName: rawForumName ? unescapeNgaHtml(rawForumName) : undefined,
+    threads.push({
+      tid: tidNum,
+      fid: mirrorFid ?? Number(t.fid ?? fallbackFid),
+      forumName: effectiveForumName,
       stid: font.stid,
       subject: unescapeNgaHtml(String(t.subject || '无标题')),
       author: authorName || String(t.authorid || '未知'),
@@ -882,20 +1023,26 @@ export function parseThreadListPayload(
       replies: Number(t.replies || 0),
       recommend: Number(t.recommend || 0),
       type: typeNum,
-      isTopped: toppedTid ? Number(t.tid) === toppedTid : false,
+      isTopped: tidNum > 0 && toppedTidSet.has(tidNum),
       isDigest: (typeNum & (1 << 4)) !== 0 || Number(t.digest || 0) === 1,
       isLocked: (typeNum & (1 << 10)) !== 0,
       isCollection,
+      collectionStid,
+      isForumMirror,
+      mirrorFid,
       titleColor: font.color,
       titleBold: font.bold,
       titleItalic: font.italic,
       titleStrike: font.strike,
       replySnippet,
-    };
-  });
+    });
+  }
 
   const perPage = Number(data.__T__ROWS_PAGE || 35) || 35;
   const totalRows = Number(data.__ROWS || threads.length) || threads.length;
+
+  const toppedTids = Array.from(toppedTidSet);
+  const toppedTid = toppedTids[0];
 
   return {
     forumName: unescapeNgaHtml(String(fObj.name || '版面主题')),
@@ -905,6 +1052,7 @@ export function parseThreadListPayload(
     threads,
     subForums,
     toppedTid,
+    toppedTids,
   };
 }
 
@@ -1990,7 +2138,7 @@ export const ngaApi = {
       };
     }
 
-    const listRes = parseThreadListPayload(payload, 0);
+    const listRes = parseThreadListPayload(payload, 0, { detectLeadingStickies: false });
     if (appSearchPayload && typeof appSearchPayload === 'object') {
       const thumbMap = extractAppApiThreadThumbnails(appSearchPayload);
       if (thumbMap.size > 0) {
@@ -2114,8 +2262,19 @@ export const ngaApi = {
       if (typeof res.toppedTid === 'number' && Number.isFinite(res.toppedTid) && res.toppedTid > 0) {
         excludedTidSet.add(res.toppedTid);
       }
+      if (Array.isArray(res.toppedTids)) {
+        for (const id of res.toppedTids) {
+          if (typeof id === 'number' && Number.isFinite(id) && id > 0) {
+            excludedTidSet.add(id);
+          }
+        }
+      }
       for (const t of res.threads) {
-        if ((t.isTopped || t.isCollection) && Number.isFinite(t.tid) && t.tid > 0) {
+        if (
+          (t.isTopped || t.isCollection || t.isForumMirror) &&
+          Number.isFinite(t.tid) &&
+          t.tid > 0
+        ) {
           excludedTidSet.add(t.tid);
         }
       }
@@ -2131,13 +2290,24 @@ export const ngaApi = {
       if (typeof res.toppedTid === 'number' && Number.isFinite(res.toppedTid) && res.toppedTid > 0) {
         excludedTidSet.add(res.toppedTid);
       }
+      if (Array.isArray(res.toppedTids)) {
+        for (const id of res.toppedTids) {
+          if (typeof id === 'number' && Number.isFinite(id) && id > 0) {
+            excludedTidSet.add(id);
+          }
+        }
+      }
       for (const sf of res.subForums) {
         if (typeof sf.mirrorId === 'number' && Number.isFinite(sf.mirrorId) && sf.mirrorId > 0) {
           excludedTidSet.add(sf.mirrorId);
         }
       }
       for (const t of res.threads) {
-        if ((t.isTopped || t.isCollection) && Number.isFinite(t.tid) && t.tid > 0) {
+        if (
+          (t.isTopped || t.isCollection || t.isForumMirror) &&
+          Number.isFinite(t.tid) &&
+          t.tid > 0
+        ) {
           excludedTidSet.add(t.tid);
         }
       }
@@ -2199,7 +2369,11 @@ export const ngaApi = {
       excludedTids,
       pools,
     };
-    boardHotPoolCache.set(cacheKey, entry);
+    const hasPage1LiveStickyCheck =
+      liveSettled[0]?.status === 'fulfilled' || liveSettled[2]?.status === 'fulfilled';
+    if (hasPage1LiveStickyCheck) {
+      boardHotPoolCache.set(cacheKey, entry);
+    }
 
     const ranked = rankBoardHotThreads({
       pools: entry.pools,
@@ -2282,7 +2456,13 @@ export const ngaApi = {
         subForums: [],
       };
     }
-    const listRes = parseThreadListPayload(payload, Number(params.fid || 0));
+    const listRes = parseThreadListPayload(payload, Number(params.fid || 0), {
+      detectLeadingStickies:
+        (params.page || 1) === 1 &&
+        !params.recommend &&
+        !params.key?.trim() &&
+        !(params.stid !== undefined && String(params.stid).trim() !== '' && String(params.stid).trim() !== '0'),
+    });
 
     if (appListPayload && typeof appListPayload === 'object') {
       const thumbMap = extractAppApiThreadThumbnails(appListPayload);
@@ -2483,7 +2663,7 @@ export const ngaApi = {
       query: { favor: folderId, page, __output: 11 },
       session,
     });
-    return parseThreadListPayload(payload, 0);
+    return parseThreadListPayload(payload, 0, { detectLeadingStickies: false });
   },
 
   async addFavoriteThread(session: NgaSession, tid: number, pid = 0, folder = '1'): Promise<void> {
@@ -2535,7 +2715,7 @@ export const ngaApi = {
       },
       session,
     });
-    return parseThreadListPayload(payload, 0);
+    return parseThreadListPayload(payload, 0, { detectLeadingStickies: false });
   },
 
   async fetchMyThreads(
@@ -2559,7 +2739,7 @@ export const ngaApi = {
       },
       session,
     });
-    return parseThreadListPayload(payload, 0);
+    return parseThreadListPayload(payload, 0, { detectLeadingStickies: false });
   },
 
   async fetchUserReplies(
@@ -2577,7 +2757,7 @@ export const ngaApi = {
       },
       session,
     });
-    return parseThreadListPayload(payload, 0);
+    return parseThreadListPayload(payload, 0, { detectLeadingStickies: false });
   },
 
   async fetchNotifications(session: NgaSession): Promise<NgaNotificationsResult> {

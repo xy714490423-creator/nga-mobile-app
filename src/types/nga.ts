@@ -56,6 +56,9 @@ export interface NgaThreadItem {
   isDigest?: boolean;
   isLocked?: boolean;
   isCollection?: boolean;
+  collectionStid?: number;
+  isForumMirror?: boolean;
+  mirrorFid?: number;
   titleColor?: string;
   titleBold?: boolean;
   titleItalic?: boolean;
@@ -77,6 +80,7 @@ export interface NgaThreadListResult {
   threads: NgaThreadItem[];
   subForums: NgaSubForum[];
   toppedTid?: number;
+  toppedTids?: number[];
   hotWindowMatch?: NgaHotWindowMatch;
 }
 

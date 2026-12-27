@@ -258,6 +258,7 @@ export default function ForumHomeScreen() {
           (item) =>
             item &&
             !item.isCollection &&
+            !item.isForumMirror &&
             !item.previewImages?.length &&
             (item.type & 8192) !== 0 &&
             !thumbAttemptedRef.current.has(item.tid)
@@ -977,12 +978,28 @@ export default function ForumHomeScreen() {
                         },
                       })
                     }
-                    onPress={() =>
-                      router.push({
-                        pathname: '/thread/[tid]',
-                        params: { tid: String(item.tid) },
-                      })
-                    }
+                    onPress={() => {
+                      if (item.isForumMirror && item.mirrorFid) {
+                        router.push({
+                          pathname: '/board/[fid]',
+                          params: { fid: String(item.mirrorFid), stid: '', name: item.subject },
+                        });
+                      } else if (item.isCollection) {
+                        router.push({
+                          pathname: '/board/[fid]',
+                          params: {
+                            fid: '0',
+                            stid: String(item.collectionStid || item.tid),
+                            name: item.subject,
+                          },
+                        });
+                      } else {
+                        router.push({
+                          pathname: '/thread/[tid]',
+                          params: { tid: String(item.tid) },
+                        });
+                      }
+                    }}
                   />
                 );
               }}
