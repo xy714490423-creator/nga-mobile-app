@@ -2,7 +2,7 @@
   "expo": {
     "name": "NGA玩家社区",
     "slug": "nga-mobile-app",
-    "version": "1.4.3",
+    "version": "1.5.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "ngamobileapp",
@@ -12,7 +12,8 @@
     },
     "android": {
       "package": "cn.nga.mobileclient",
-      "versionCode": 28,
+      "versionCode": 29,
+      "allowBackup": false,
       "adaptiveIcon": {
         "backgroundColor": "#F5EBD4",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
@@ -34,13 +35,10 @@
           "autoVerify": false,
           "data": [
             { "scheme": "https", "host": "nga.178.com", "pathPrefix": "/read.php" },
-            { "scheme": "http", "host": "nga.178.com", "pathPrefix": "/read.php" },
             { "scheme": "https", "host": "nga.178.com", "pathPrefix": "/thread.php" },
             { "scheme": "https", "host": "ngabbs.com", "pathPrefix": "/read.php" },
-            { "scheme": "http", "host": "ngabbs.com", "pathPrefix": "/read.php" },
             { "scheme": "https", "host": "ngabbs.com", "pathPrefix": "/thread.php" },
             { "scheme": "https", "host": "bbs.nga.cn", "pathPrefix": "/read.php" },
-            { "scheme": "http", "host": "bbs.nga.cn", "pathPrefix": "/read.php" },
             { "scheme": "https", "host": "bbs.nga.cn", "pathPrefix": "/thread.php" },
             { "scheme": "https", "host": "g.nga.cn", "pathPrefix": "/read.php" }
           ],
@@ -64,7 +62,9 @@
       [
         "expo-image-picker",
         {
-          "photosPermission": "允许访问相册以在发帖和回复中上传图片"
+          "photosPermission": "允许访问相册以在发帖和回复中上传图片",
+          "cameraPermission": false,
+          "microphonePermission": false
         }
       ],
       [

@@ -206,6 +206,9 @@ export function parseCheckInStatPayload(
 const NGA_BASE_URL = 'https://bbs.nga.cn';
 const NGA_USER_AGENT = 'NGA_WP_JW';
 const NGA_OFFICIAL_UA = 'Nga_Official/90900';
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+const UPLOAD_REQUEST_TIMEOUT_MS = 30_000;
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 
 export class NgaApiError extends Error {
   readonly code?: number;
@@ -221,56 +224,429 @@ export class NgaApiError extends Error {
 
 let cachedGuestJs = `${Math.floor(Date.now() / 1000)}`;
 
+function stringifyContent(val: unknown): string {
+  if (val === undefined || val === null) return '';
+  return String(val);
+}
+
+function toOptionalNumber(val: unknown): number | undefined {
+  if (val === undefined || val === null) return undefined;
+  if (typeof val === 'string' && val.trim() === '') return undefined;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function parseNextPageFlag(raw: unknown): boolean {
+  if (raw === null || raw === undefined || raw === false || raw === 0) return false;
+  if (typeof raw === 'string') {
+    const t = raw.trim().toLowerCase();
+    if (!t || t === '0' || t === 'false' || t === 'null') return false;
+    return true;
+  }
+  return Boolean(raw);
+}
+
+function stripLoneSurrogates(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < input.length ? input.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += input[i] + input[i + 1];
+        i += 1;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      // Skip lone low surrogate to prevent URIError in encodeURIComponent
+    } else {
+      out += input[i];
+    }
+  }
+  return out;
+}
+
+function encodeAstralCharsAsEntities(input: string): string {
+  const clean = stripLoneSurrogates(input);
+  let out = '';
+  for (const ch of clean) {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined && cp > 0xffff) {
+      out += `&#${cp};`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function encodeFormBody(params: Record<string, string | number | undefined>): string {
   const parts: string[] = [];
   for (const [k, v] of Object.entries(params)) {
     if (v === undefined) continue;
-    parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+    parts.push(
+      `${encodeURIComponent(stripLoneSurrogates(k))}=${encodeURIComponent(stripLoneSurrogates(String(v)))}`
+    );
   }
   return parts.join('&');
 }
 
-export function extractApiError(payload: Record<string, unknown>): NgaApiError | null {
-  const errField = payload.error;
-  const dataField = payload.data as Record<string, unknown> | undefined;
-  const msgObj = dataField?.__MESSAGE as Record<string, unknown> | undefined;
+function hasValidSessionCredentials(session?: NgaSession | null): boolean {
+  if (!session) return false;
+  const uid =
+    typeof session.uid === 'string'
+      ? session.uid.replace(/[\u0000-\u001f\u007f-\uffff;]/g, '').trim()
+      : '';
+  const cid =
+    typeof session.cid === 'string'
+      ? session.cid.replace(/[\u0000-\u001f\u007f-\uffff;]/g, '').trim()
+      : '';
+  return Boolean(uid && cid);
+}
 
-  let rawMessage = '';
+function extractGuestJsChallengeToken(text: string): string | null {
+  if (!text || text.length > 16_384) return null;
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('window.script_muti_get_var_store=')) {
+    return null;
+  }
+  const looksLikeChallenge =
+    /ERROR\s*:\s*15/i.test(trimmed) ||
+    (/<script\b/i.test(trimmed) && /document\.cookie/i.test(trimmed)) ||
+    trimmed.includes('访客不能直接访问');
+  if (!looksLikeChallenge) return null;
+  const match = trimmed.match(/guestJs=([A-Za-z0-9._-]{4,128})/);
+  return match?.[1] || null;
+}
+
+function assertSafeNgaUploadUrl(attachUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(attachUrl);
+  } catch {
+    throw new NgaApiError('无效的图片上传地址');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new NgaApiError('拒绝通过非 HTTPS 地址上传附件');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  const allowed =
+    host === 'nga.cn' ||
+    host.endsWith('.nga.cn') ||
+    host === 'ngabbs.com' ||
+    host.endsWith('.ngabbs.com') ||
+    host === '178.com' ||
+    host.endsWith('.178.com');
+  if (!allowed) {
+    throw new NgaApiError('拒绝向非 NGA 官方域名发送上传凭证与 Cookie');
+  }
+  return parsed.toString();
+}
+
+async function fetchAndReadWithTimeout<T>(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  reader: (res: Response, controller: AbortController) => Promise<T>,
+  externalSignal?: AbortSignal
+): Promise<{ status: number; ok: boolean; headers: Response['headers']; data: T }> {
+  if (externalSignal?.aborted) {
+    throw new NgaApiError('请求已取消');
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onExternalAbort: (() => void) | undefined;
+
+  const abortPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new NgaApiError(`网络请求超时（${Math.round(timeoutMs / 1000)}秒），请稍后重试`));
+    }, timeoutMs);
+
+    onExternalAbort = () => {
+      controller.abort();
+      reject(new NgaApiError('请求已取消'));
+    };
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  });
+  abortPromise.catch(() => {});
+
+  try {
+    const workPromise = (async () => {
+      const res = await fetch(url, {
+        ...init,
+        signal: controller.signal,
+      });
+      const data = await reader(res, controller);
+      return {
+        status: res.status,
+        ok: res.ok,
+        headers: res.headers,
+        data,
+      };
+    })();
+    workPromise.catch(() => {});
+
+    return await Promise.race([workPromise, abortPromise]);
+  } catch (err) {
+    if (timedOut) {
+      throw new NgaApiError(`网络请求超时（${Math.round(timeoutMs / 1000)}秒），请稍后重试`);
+    }
+    if (externalSignal?.aborted) {
+      throw new NgaApiError('请求已取消');
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+export async function fetchBufferWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+  beforeRead?: (res: Response) => void
+): Promise<{ status: number; ok: boolean; headers: Response['headers']; buffer: ArrayBuffer }> {
+  const { status, ok, headers, data } = await fetchAndReadWithTimeout(
+    url,
+    init,
+    timeoutMs,
+    async (res, controller) => {
+      if (beforeRead) {
+        try {
+          beforeRead(res);
+        } catch (err) {
+          controller.abort();
+          throw err;
+        }
+      }
+      return await res.arrayBuffer();
+    },
+    externalSignal
+  );
+  return { status, ok, headers, buffer: data };
+}
+
+export async function fetchTextWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<{ status: number; ok: boolean; headers: Response['headers']; text: string }> {
+  const { status, ok, headers, data } = await fetchAndReadWithTimeout(
+    url,
+    init,
+    timeoutMs,
+    async (res) => await res.text(),
+    externalSignal
+  );
+  return { status, ok, headers, text: data };
+}
+
+const AUTH_ERROR_CODES = new Set([1, 14, 2048]);
+const AUTH_ERROR_TEXT_RE =
+  /请先登录|请登录|你必须先登录|你必须登录|你没有登录|登录已失效|登录失效|登录已过期|尚未登录|未登录|需要登录|访客不能直接访问/;
+const NGA_SUCCESS_MESSAGE_RE =
+  /发[贴帖]完毕|发[贴帖]成功|发表成功|回复完毕|回复成功|编辑完毕|修改完毕|操作成功|操作完毕|提交成功|发送成功|修改成功|删除成功|收藏成功|取消收藏成功|签到成功|任务已完成/;
+const NGA_FAILURE_HINT_RE =
+  /请先登录|请登录|你必须先登录|你必须登录|你没有登录|登录已失效|登录失效|未登录|访客不能直接访问|权限不足|没有权限|无权|禁言|禁止|封禁|间隔|过短|过长|太短|太长|不能|无法|失败|错误|不存在|已被删除|已锁定|没找到|没有符合|无符合|无此页|没有找到相关|签名|敏感|频繁|威望不足|审核中|待审核|冷却/;
+
+function parseNonZeroCode(val: unknown): number | undefined {
+  if (val === undefined || val === null) return undefined;
+  const str = String(val).trim();
+  if (!str || !/^-?\d+$/.test(str)) return undefined;
+  const num = Number(str);
+  return Number.isFinite(num) && num !== 0 ? num : undefined;
+}
+
+function parsePositiveIntId(val: unknown): number | undefined {
+  if (val === undefined || val === null) return undefined;
+  const str = String(val).trim();
+  if (!/^\d+$/.test(str)) return undefined;
+  const num = Number(str);
+  return Number.isSafeInteger(num) && num > 0 ? num : undefined;
+}
+
+function hasDataBusinessPayload(dataField: unknown): boolean {
+  if (Array.isArray(dataField)) return dataField.length > 0;
+  if (!dataField || typeof dataField !== 'object') return false;
+  return Object.entries(dataField as Record<string, unknown>).some(([k, v]) => {
+    if (k === '__MESSAGE' || k === 'time' || k === 'encode') return false;
+    if (k === 'tid' || k === 'pid') {
+      return parsePositiveIntId(v) !== undefined;
+    }
+    return v !== undefined && v !== null && v !== '';
+  });
+}
+
+function extractPostSuccessRedirect(
+  data: Record<string, unknown>,
+  msg?: Record<string, unknown>
+): { url: string; tid?: number; pid?: number } | null {
+  const candidates = [msg?.['4'], msg?.['2'], msg?.['5'], data.url, data.redirect, data.jump];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const readM = trimmed.match(/(?:^|\/)read\.php\?([^"'#\s]+)/i);
+    if (!readM?.[1]) continue;
+    const qs = readM[1];
+    const tidM = qs.match(/(?:^|&)tid=([1-9]\d*)(?:&|$)/i);
+    const pidM = qs.match(/(?:^|&)pid=([1-9]\d*)(?:&|$)/i);
+    const tid = tidM?.[1] ? parsePositiveIntId(tidM[1]) : undefined;
+    const pid = pidM?.[1] ? parsePositiveIntId(pidM[1]) : undefined;
+    if (tid !== undefined || pid !== undefined) {
+      return { url: trimmed, tid, pid };
+    }
+  }
+  return null;
+}
+
+export function extractApiError(
+  payload: Record<string, unknown> | null | undefined,
+  options?: { allowSuccessMessage?: boolean }
+): NgaApiError | null {
+  void options;
+  if (!payload || typeof payload !== 'object') return null;
+
+  const errField = payload.error;
+  const dataField =
+    payload.data && typeof payload.data === 'object'
+      ? (payload.data as Record<string, unknown>)
+      : undefined;
+  const msgObj =
+    dataField?.__MESSAGE && typeof dataField.__MESSAGE === 'object'
+      ? (dataField.__MESSAGE as Record<string, unknown>)
+      : undefined;
+
   let code: number | undefined;
+  let msgText = '';
+  let hasExplicitMsgErrorCode = false;
 
   if (msgObj) {
-    const codeVal = Number(msgObj['0']);
-    if (Number.isFinite(codeVal)) code = codeVal;
+    // In NGA data.__MESSAGE, key '0' is often the banner text "提示信息" while key '3' holds
+    // the HTTP/status code (200 on success, or an error code like 2048/403/39).
+    const rawCode3 = parseNonZeroCode(msgObj['3']);
+    const code3 = rawCode3 !== undefined && rawCode3 !== 200 ? rawCode3 : undefined;
+    const rawCode0 = parseNonZeroCode(msgObj['0']);
+    const code0 = rawCode0 !== undefined && rawCode0 !== 200 ? rawCode0 : undefined;
+    if (code3 !== undefined) {
+      code = code3;
+      hasExplicitMsgErrorCode = true;
+    } else if (code0 !== undefined) {
+      code = code0;
+      hasExplicitMsgErrorCode = true;
+    }
     if (typeof msgObj['1'] === 'string' && msgObj['1'].trim()) {
-      rawMessage = msgObj['1'].trim();
+      msgText = msgObj['1'].trim();
     }
   }
 
-  if (!rawMessage && errField) {
-    const errArr = normalizeObjectList<string>(errField);
-    if (errArr.length > 0 && typeof errArr[0] === 'string') {
-      rawMessage = errArr[0].trim();
+  let errMessage = '';
+  let hasErrFieldCode = false;
+  if (typeof errField === 'number') {
+    const parsedNum = parseNonZeroCode(errField);
+    if (parsedNum !== undefined) {
+      if (code === undefined) code = parsedNum;
+      hasErrFieldCode = true;
+    }
+  } else if (typeof errField === 'string') {
+    const trimmed = errField.trim();
+    if (trimmed) {
+      if (/^-?\d+$/.test(trimmed)) {
+        const parsedNum = parseNonZeroCode(trimmed);
+        if (parsedNum !== undefined) {
+          if (code === undefined) code = parsedNum;
+          hasErrFieldCode = true;
+        }
+      } else {
+        errMessage = trimmed;
+      }
+    }
+  } else if (errField && typeof errField === 'object') {
+    const errItems = normalizeObjectList<unknown>(errField);
+    let fallbackStr = '';
+    for (const item of errItems) {
+      if (typeof item === 'number' && Number.isFinite(item) && item !== 0) {
+        if (code === undefined) code = item;
+        hasErrFieldCode = true;
+      } else if (typeof item === 'string') {
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        if (/^-?\d+$/.test(trimmed)) {
+          const parsedNum = parseNonZeroCode(trimmed);
+          if (parsedNum !== undefined) {
+            if (code === undefined) code = parsedNum;
+            hasErrFieldCode = true;
+            if (!fallbackStr) fallbackStr = trimmed;
+          }
+        } else if (!errMessage) {
+          errMessage = trimmed;
+        }
+      }
+    }
+    if (!errMessage && fallbackStr) {
+      errMessage = fallbackStr;
     }
   }
 
-  if (!rawMessage && typeof payload.code === 'number' && payload.code !== 0) {
-    code = payload.code;
-    rawMessage = typeof payload.msg === 'string' && payload.msg.trim()
-      ? payload.msg.trim()
-      : `NGA 接口返回错误 (${payload.code})`;
+  if (code === undefined && errMessage) {
+    const prefixCodeM = errMessage.match(/^(\d+)\s*[:：]/);
+    if (prefixCodeM?.[1]) {
+      const parsedPrefix = parseNonZeroCode(prefixCodeM[1]);
+      if (parsedPrefix !== undefined) code = parsedPrefix;
+    }
+  }
+
+  const topCode = parseNonZeroCode(payload.code);
+  let rawMessage = '';
+
+  if (errMessage) {
+    rawMessage = msgText && !NGA_SUCCESS_MESSAGE_RE.test(msgText) ? msgText : errMessage;
+  } else if (hasErrFieldCode || hasExplicitMsgErrorCode) {
+    rawMessage = msgText || `NGA 接口返回错误 (${code})`;
+  } else if (topCode !== undefined) {
+    code = topCode;
+    rawMessage =
+      (typeof payload.msg === 'string' && payload.msg.trim()) ||
+      msgText ||
+      `NGA 接口返回错误 (${topCode})`;
+  } else if (msgObj && msgText) {
+    // No payload.error and no explicit non-200 error code.
+    // Check failure hints FIRST so echoed/invalid IDs can never suppress an error message.
+    if (NGA_FAILURE_HINT_RE.test(msgText)) {
+      rawMessage = msgText;
+    } else if (NGA_SUCCESS_MESSAGE_RE.test(msgText)) {
+      return null;
+    } else {
+      const hasValidPostResultIds =
+        parsePositiveIntId(msgObj['6']) !== undefined ||
+        parsePositiveIntId(msgObj['7']) !== undefined ||
+        parsePositiveIntId(dataField?.tid) !== undefined ||
+        parsePositiveIntId(dataField?.pid) !== undefined;
+      if (hasValidPostResultIds || hasDataBusinessPayload(dataField)) {
+        return null;
+      }
+      // Unrecognized __MESSAGE['1'] without success wording or business payload: treat as error
+      rawMessage = msgText;
+    }
   }
 
   if (!rawMessage) return null;
 
+  const decodedMessage = unescapeNgaHtml(rawMessage);
   const isAuthError =
-    code === 2048 ||
-    rawMessage.includes('登录') ||
-    rawMessage.includes('登入') ||
-    rawMessage.includes('2048') ||
-    rawMessage.includes('权限不足') ||
-    rawMessage.includes('未登录');
+    (code !== undefined && AUTH_ERROR_CODES.has(code)) ||
+    AUTH_ERROR_TEXT_RE.test(decodedMessage);
 
-  return new NgaApiError(unescapeNgaHtml(rawMessage), { code, isAuthError });
+  return new NgaApiError(decodedMessage, { code, isAuthError });
 }
 
 async function requestNga(
@@ -281,11 +657,15 @@ async function requestNga(
     form?: Record<string, string | number | undefined>;
     session?: NgaSession | null;
     userAgent?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    allowSuccessMessage?: boolean;
   } = {}
 ): Promise<Record<string, unknown>> {
   const method = options.method || 'GET';
   const qs = options.query ? encodeFormBody(options.query) : '';
   const url = `${NGA_BASE_URL}${path}${qs ? `?${qs}` : ''}`;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
   const doFetch = async (): Promise<{ text: string; status: number }> => {
     const cookie = buildCookieHeader(options.session ?? null, cachedGuestJs);
@@ -312,19 +692,23 @@ async function requestNga(
       fetchInit.body = encodeFormBody(options.form || {});
     }
 
-    const res = await fetch(url, fetchInit);
-    const buf = await res.arrayBuffer();
-    const text = decodeNgaBuffer(buf, res.headers.get('content-type'));
-    return { text, status: res.status };
+    const { buffer, headers: respHeaders, status } = await fetchBufferWithTimeout(
+      url,
+      fetchInit,
+      timeoutMs,
+      options.signal
+    );
+    const text = decodeNgaBuffer(buffer, respHeaders.get('content-type'));
+    return { text, status };
   };
 
   let { text, status } = await doFetch();
 
-  // Recover automatically if NGA responds with ERROR:15 guestJs verification HTML
-  if (!options.session && text.includes('guestJs=')) {
-    const match = text.match(/guestJs=([^;'"]+)/);
-    if (match?.[1]) {
-      cachedGuestJs = match[1];
+  // Recover automatically only on genuine short non-JSON ERROR:15 guestJs challenge pages
+  if (!hasValidSessionCredentials(options.session)) {
+    const guestToken = extractGuestJsChallengeToken(text);
+    if (guestToken) {
+      cachedGuestJs = guestToken;
       ({ text, status } = await doFetch());
     }
   }
@@ -332,18 +716,31 @@ async function requestNga(
   const trimmed = text.trim();
   if (!trimmed.startsWith('{') && !trimmed.startsWith('window.script_muti_get_var_store=')) {
     if (trimmed.includes('访客不能直接访问')) {
-      throw new NgaApiError('访客校验受限，请稍后重试或登录 NGA 账号', { isAuthError: true });
+      throw new NgaApiError('访客校验受限，请稍后重试或登录 NGA 账号', {
+        code: status >= 400 ? status : 15,
+        isAuthError: true,
+      });
     }
     if (status >= 400) {
-      throw new NgaApiError(`NGA 服务返回异常状态 (${status})`);
+      throw new NgaApiError(`NGA 服务返回异常状态 (${status})`, { code: status });
     }
     throw new NgaApiError('NGA 返回了非预期网页响应，可能需要登录或网络受限');
   }
 
   const parsed = parseNgaJson<Record<string, unknown>>(trimmed);
-  const apiErr = extractApiError(parsed);
+  const apiErr = extractApiError(parsed, { allowSuccessMessage: options.allowSuccessMessage });
   if (apiErr) {
     throw apiErr;
+  }
+  if (status >= 400) {
+    const hasBusinessData =
+      hasDataBusinessPayload(parsed.data) ||
+      (Array.isArray(parsed.result) && parsed.result.length > 0) ||
+      (Boolean(parsed.result && typeof parsed.result === 'object') &&
+        Object.keys(parsed.result as Record<string, unknown>).length > 0);
+    if (!hasBusinessData) {
+      throw new NgaApiError(`NGA 服务返回异常状态 (${status})`, { code: status });
+    }
   }
   return parsed;
 }
@@ -358,10 +755,31 @@ export function computeHasMorePages(
   if (receivedCount <= 0) return false;
   if (addedUniqueCount !== undefined && addedUniqueCount <= 0) return false;
   const safePerPage = Math.max(1, perPage || 35);
-  if (totalRows > currentPage * safePerPage) {
-    return true;
+  const safePage = Math.max(1, currentPage || 1);
+  // On page 2+, totalRows === receivedCount (<= safePerPage) is mathematically impossible as
+  // a cross-page total and indicates an endpoint that omitted __ROWS (e.g. favorites).
+  const isOmittedCrossPageTotal =
+    safePage >= 2 &&
+    totalRows > 0 &&
+    totalRows === receivedCount &&
+    receivedCount <= safePerPage;
+  if (totalRows > 0 && !isOmittedCrossPageTotal) {
+    if (totalRows > safePage * safePerPage) {
+      return true;
+    }
+    // Favorites and certain endpoints omit __ROWS so totalRows equals page-1 receivedCount;
+    // allow advancing when page 1 is nearly full (e.g. 34/35 with a deleted item).
+    if (
+      safePage === 1 &&
+      totalRows === receivedCount &&
+      receivedCount >= Math.max(1, safePerPage - 2)
+    ) {
+      return true;
+    }
+    return false;
   }
-  return receivedCount >= Math.max(10, Math.floor(safePerPage * 0.5));
+  // Unknown/omitted totalRows (<= 0, e.g. __ROWS omitted/-1, or omitted cross-page total)
+  return receivedCount >= Math.min(safePerPage, Math.max(10, Math.floor(safePerPage * 0.5)));
 }
 
 const PREVIEW_IMAGE_EXT_RE = /\.(jpe?g|png|gif|webp|bmp)(?:$|\?)/i;
@@ -525,13 +943,14 @@ export function parseBoardHotThreadsPayload(
       }
     }
 
+    const rawSubjectStr = stringifyContent(t.subject);
     threads.push({
       tid,
       fid: mirrorFid ?? Number(t.fid ?? fallbackFid),
       forumName: effectiveForumName || undefined,
       stid: font.stid,
-      subject: unescapeNgaHtml(String(t.subject || '无标题')),
-      author: authorName || String(t.authorid || '未知'),
+      subject: rawSubjectStr !== '' ? unescapeNgaHtml(rawSubjectStr) : '无标题',
+      author: authorName || (t.authorid ? String(t.authorid) : '未知用户'),
       authorid: Number(t.authorid || 0),
       postdate: Number(t.postdate || 0),
       lastpost: Number(t.lastpost || t.postdate || 0),
@@ -701,11 +1120,17 @@ export function rankBoardHotThreads(params: {
               ? item.subject
               : existing.subject || '无标题';
         const author =
-          existing.author && existing.author.trim() && existing.author !== '未知'
+          existing.author &&
+          existing.author.trim() &&
+          existing.author !== '未知' &&
+          existing.author !== '未知用户'
             ? existing.author
-            : item.author && item.author.trim()
+            : item.author &&
+                item.author.trim() &&
+                item.author !== '未知' &&
+                item.author !== '未知用户'
               ? item.author
-              : existing.author || '未知';
+              : existing.author || '未知用户';
         const authorid = existing.authorid || Number(item.authorid) || 0;
         const lastposter =
           incomingLastpost > (existing.lastpost || 0) && item.lastposter && item.lastposter.trim()
@@ -824,6 +1249,7 @@ interface BoardHotPoolCacheEntry {
 }
 
 const boardHotPoolCache = new Map<string, BoardHotPoolCacheEntry>();
+const inFlightHotRequests = new Map<string, Promise<BoardHotPoolCacheEntry>>();
 
 export function clearBoardHotCache(fid?: string | number): void {
   if (fid !== undefined) {
@@ -833,8 +1259,14 @@ export function clearBoardHotCache(fid?: string | number): void {
         boardHotPoolCache.delete(key);
       }
     }
+    for (const key of Array.from(inFlightHotRequests.keys())) {
+      if (key.startsWith(prefix)) {
+        inFlightHotRequests.delete(key);
+      }
+    }
   } else {
     boardHotPoolCache.clear();
+    inFlightHotRequests.clear();
   }
 }
 
@@ -879,23 +1311,35 @@ export function parseThreadListPayload(
   options?: { detectLeadingStickies?: boolean }
 ): NgaThreadListResult {
   const data = (payload.data || payload) as Record<string, unknown>;
-  const fObj = (data.__F || {}) as Record<string, unknown>;
-  const rawThreads = normalizeObjectList<Record<string, unknown>>(data.__T);
+  const fObj = (data.__F && typeof data.__F === 'object' ? data.__F : {}) as Record<string, unknown>;
+  const rawThreads = normalizeObjectList<unknown>(data.__T).filter(
+    (x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && !Array.isArray(x))
+  );
 
   const subForums: NgaSubForum[] = [];
   if (fObj.sub_forums && typeof fObj.sub_forums === 'object') {
     for (const [key, val] of Object.entries(fObj.sub_forums as Record<string, unknown>)) {
-      if (!Array.isArray(val) || val.length < 2) continue;
+      if (!val || typeof val !== 'object') continue;
+      const entry = val as Record<string | number, unknown>;
+      const rawName = entry[1] ?? entry['1'];
+      if (rawName === undefined || rawName === null) continue;
       const isStid = key.startsWith('t');
-      const idPart = isStid ? key.slice(1) : String(val[0] ?? key);
+      const rawId = entry[0] ?? entry['0'];
+      const idPart = isStid ? key.slice(1) : String(rawId ?? key);
+      const rawInfo = entry[2] ?? entry['2'];
+      const mirrorNum = toOptionalNumber(entry[3] ?? entry['3']);
+      const bitNum = toOptionalNumber(entry[4] ?? entry['4']);
       subForums.push({
         key,
         fid: isStid ? undefined : idPart,
         stid: isStid ? idPart : undefined,
-        name: unescapeNgaHtml(String(val[1] || '')),
-        info: val[2] ? unescapeNgaHtml(String(val[2])) : undefined,
-        mirrorId: typeof val[3] === 'number' ? val[3] : undefined,
-        defaultSelected: typeof val[4] === 'number' ? (val[4] & 4) !== 0 : true,
+        name: unescapeNgaHtml(stringifyContent(rawName)),
+        info:
+          rawInfo !== undefined && rawInfo !== null && stringifyContent(rawInfo) !== ''
+            ? unescapeNgaHtml(stringifyContent(rawInfo))
+            : undefined,
+        mirrorId: mirrorNum !== undefined && mirrorNum !== 0 ? mirrorNum : undefined,
+        defaultSelected: bitNum !== undefined ? (bitNum & 4) !== 0 : true,
       });
     }
   }
@@ -961,11 +1405,12 @@ export function parseThreadListPayload(
   const threads: NgaThreadItem[] = [];
   for (const t of rawThreads) {
     const tidNum = Number(t.tid || 0);
+    if (!Number.isFinite(tidNum) || tidNum <= 0) continue;
     const typeNum = Number(t.type || 0);
     const font = parseTitleFont(typeof t.topic_misc === 'string' ? t.topic_misc : null);
-    const rawAuthor = String(t.author || '');
+    const rawAuthor = stringifyContent(t.author);
     const { displayName: authorName } = getAnonyName(rawAuthor);
-    const rawLastPoster = String(t.lastposter || '');
+    const rawLastPoster = stringifyContent(t.lastposter);
     const { displayName: lastPosterName } = getAnonyName(rawLastPoster);
     const miscVar = t.topic_misc_var as Record<string, unknown> | undefined;
     const isCollection = (typeNum & (1 << 15)) !== 0;
@@ -987,18 +1432,16 @@ export function parseThreadListPayload(
     if (pObj && typeof pObj === 'object') {
       replySnippet = {
         pid: Number(pObj.pid || 0),
-        content: unescapeNgaHtml(String(pObj.content || '')),
+        content: unescapeNgaHtml(stringifyContent(pObj.content)),
         postdate: Number(pObj.postdate || 0),
       };
     }
 
-    if (tidNum > 0) {
-      const dedupeKey = `${tidNum}_${replySnippet?.pid || 0}`;
-      if (seenRowKeys.has(dedupeKey)) {
-        continue;
-      }
-      seenRowKeys.add(dedupeKey);
+    const dedupeKey = `${tidNum}_${replySnippet?.pid || 0}`;
+    if (seenRowKeys.has(dedupeKey)) {
+      continue;
     }
+    seenRowKeys.add(dedupeKey);
 
     const parentObj = t.parent as Record<string, unknown> | undefined;
     const rawForumName =
@@ -1009,13 +1452,14 @@ export function parseThreadListPayload(
     const effectiveForumName =
       isForumMirror && cleanedForumName === '版面镜像' ? undefined : cleanedForumName || undefined;
 
+    const rawSubjectStr = stringifyContent(t.subject);
     threads.push({
       tid: tidNum,
       fid: mirrorFid ?? Number(t.fid ?? fallbackFid),
       forumName: effectiveForumName,
       stid: font.stid,
-      subject: unescapeNgaHtml(String(t.subject || '无标题')),
-      author: authorName || String(t.authorid || '未知'),
+      subject: rawSubjectStr !== '' ? unescapeNgaHtml(rawSubjectStr) : '无标题',
+      author: authorName || (t.authorid ? String(t.authorid) : '未知用户'),
       authorid: Number(t.authorid || 0),
       postdate: Number(t.postdate || 0),
       lastpost: Number(t.lastpost || t.postdate || 0),
@@ -1038,8 +1482,13 @@ export function parseThreadListPayload(
     });
   }
 
-  const perPage = Number(data.__T__ROWS_PAGE || 35) || 35;
-  const totalRows = Number(data.__ROWS || threads.length) || threads.length;
+  const rawPerPage = toOptionalNumber(data.__T__ROWS_PAGE);
+  const perPage = rawPerPage !== undefined && rawPerPage > 0 ? rawPerPage : 35;
+  const rawTotalRows = toOptionalNumber(data.__ROWS);
+  // When __ROWS is omitted (e.g. favorites) or negative (__ROWS: -1), normalize to 0 so
+  // pagination falls back to heuristics rather than truncating at page 2.
+  const totalRows =
+    rawTotalRows === undefined || rawTotalRows < 0 ? 0 : rawTotalRows;
 
   const toppedTids = Array.from(toppedTidSet);
   const toppedTid = toppedTids[0];
@@ -1056,21 +1505,26 @@ export function parseThreadListPayload(
   };
 }
 
-export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaThreadDetailResult {
+export function parseThreadDetailPayload(
+  payload: Record<string, unknown>,
+  fallbackTid = 0
+): NgaThreadDetailResult {
   const data = (payload.data || payload) as Record<string, unknown>;
-  const globalObj = (data.__GLOBAL || {}) as Record<string, unknown>;
+  const globalObj = (data.__GLOBAL && typeof data.__GLOBAL === 'object' ? data.__GLOBAL : {}) as Record<string, unknown>;
   const attachBaseUrl = String(globalObj._ATTACH_BASE_VIEW || 'img.nga.cn/attachments');
-  const tObj = (data.__T || {}) as Record<string, unknown>;
-  const fObj = (data.__F || {}) as Record<string, unknown>;
-  const usersMap = (data.__U || {}) as Record<string, Record<string, unknown>>;
-  const rawPosts = normalizeObjectList<Record<string, unknown>>(data.__R);
+  const tObj = (data.__T && typeof data.__T === 'object' ? data.__T : {}) as Record<string, unknown>;
+  const fObj = (data.__F && typeof data.__F === 'object' ? data.__F : {}) as Record<string, unknown>;
+  const usersMap = (data.__U && typeof data.__U === 'object' ? data.__U : {}) as Record<string, Record<string, unknown>>;
+  const rawPosts = normalizeObjectList<unknown>(data.__R).filter(
+    (x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && !Array.isArray(x))
+  );
 
   const inferredNames = new Map<number, string>();
   if (tObj.authorid && tObj.author && !/^UID:?\d+$/.test(String(tObj.author))) {
     inferredNames.set(Number(tObj.authorid), String(tObj.author));
   }
   for (const r of rawPosts) {
-    const contentStr = String(r.content || '');
+    const contentStr = stringifyContent(r.content);
     for (const m of contentStr.matchAll(/\[uid=(-?\d+)\]([^\[]+?)\[\/uid\]/gi)) {
       const uid = Number(m[1]);
       const name = unescapeNgaHtml(m[2]).trim();
@@ -1096,7 +1550,7 @@ export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaT
 
     const { displayName, isAnonymous } = getAnonyName(rawName);
     return {
-      name: displayName,
+      name: displayName || '未知用户',
       isAnonymous: isAnonymous || uidNum < 0,
       avatar: resolveAvatarUrl(u?.avatar),
       group: u?.honor ? unescapeNgaHtml(String(u.honor)) : undefined,
@@ -1108,7 +1562,9 @@ export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaT
     const authorid = Number(r.authorid || 0);
     const user = resolveUser(authorid, typeof r.author === 'string' ? r.author : undefined);
 
-    const rawAttachs = normalizeObjectList<Record<string, unknown>>(r.attachs);
+    const rawAttachs = normalizeObjectList<unknown>(r.attachs).filter(
+      (x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && !Array.isArray(x))
+    );
     const attachs: NgaPostAttachment[] = rawAttachs
       .map((a) => {
         const attachurl = String(a.attachurl || '');
@@ -1122,24 +1578,29 @@ export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaT
       })
       .filter((a) => Boolean(a.attachurl));
 
-    const rawComments = normalizeObjectList<Record<string, unknown>>(r.comment);
+    const rawComments = normalizeObjectList<unknown>(r.comment).filter(
+      (x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && !Array.isArray(x))
+    );
     const comments: NgaPostComment[] = rawComments.map((c) => {
       const cUid = Number(c.authorid || 0);
       const cUser = resolveUser(cUid, typeof c.author === 'string' ? c.author : undefined);
       return {
         pid: Number(c.pid || 0),
-        tid: Number(c.tid || tObj.tid || 0),
+        tid: Number(c.tid || tObj.tid || fallbackTid || 0),
         author: cUser.name,
         authorid: cUid,
         avatar: cUser.avatar,
-        content: String(c.content || ''),
-        postdate: String(c.postdate || ''),
+        content: stringifyContent(c.content),
+        postdate: stringifyContent(c.postdate),
       };
     });
 
+    const postType = Number(r.type || 0) || 0;
+    const isHidden = (postType & 2) !== 0 || Boolean(r.hidden || r.is_hidden);
+
     return {
       pid: Number(r.pid || 0),
-      tid: Number(r.tid || tObj.tid || 0),
+      tid: Number(r.tid || tObj.tid || fallbackTid || 0),
       fid: Number(r.fid || tObj.fid || 0),
       lou: r.lou !== undefined ? Number(r.lou) : index,
       authorid,
@@ -1147,9 +1608,9 @@ export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaT
       authorGroup: user.group,
       avatar: user.avatar,
       reputation: user.reputation,
-      subject: unescapeNgaHtml(String(r.subject || '')),
-      content: String(r.content || ''),
-      postdate: String(r.postdate || ''),
+      subject: unescapeNgaHtml(stringifyContent(r.subject)),
+      content: stringifyContent(r.content),
+      postdate: stringifyContent(r.postdate),
       postTimestamp: Number(r.postdatetimestamp || 0),
       fromClient: typeof r.from_client === 'string' ? r.from_client : undefined,
       recommend: Number(r.recommend || 0),
@@ -1158,43 +1619,54 @@ export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaT
       attachs,
       comments,
       isAnonymous: user.isAnonymous,
+      isHidden,
     };
   };
 
   const posts: NgaPostItem[] = rawPosts.map((r, index) => mapRawPost(r, index));
 
   // Extract official NGA hot replies (`hotreply` / `hotpost`) embedded on the OP post
-  const rawHotReplies = normalizeObjectList<Record<string, unknown>>(
+  const rawHotReplies = normalizeObjectList<unknown>(
     rawPosts[0]?.hotreply ?? rawPosts[0]?.hotpost
+  ).filter(
+    (x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && !Array.isArray(x))
   );
   const seenHotPid = new Set<number>();
   const hotReplies: NgaPostItem[] = [];
   for (let i = 0; i < rawHotReplies.length; i++) {
     const hr = rawHotReplies[i];
-    if (!hr || typeof hr !== 'object') continue;
     const mapped = mapRawPost(hr, i + 1);
-    if (!mapped.content && mapped.attachs.length === 0) continue;
+    if (mapped.content === '' && mapped.attachs.length === 0) continue;
     if (mapped.pid > 0 && seenHotPid.has(mapped.pid)) continue;
     if (mapped.pid > 0) seenHotPid.add(mapped.pid);
     hotReplies.push(mapped);
   }
 
-  const currentPage = Number(data.__PAGE || 1) || 1;
-  const totalRows = Number(data.__ROWS || posts.length) || posts.length;
-  const perPage = Number(data.__R__ROWS_PAGE || 20) || 20;
-  const totalPages = Math.max(1, Math.ceil(totalRows / perPage));
-  const opAuthor = getAnonyName(String(tObj.author || '')).displayName;
+  const currentPage = Math.max(1, Number(data.__PAGE || 1) || 1);
+  const rawPerPage = toOptionalNumber(data.__R__ROWS_PAGE);
+  const perPage = rawPerPage !== undefined && rawPerPage > 0 ? rawPerPage : 20;
+  const rawRows = toOptionalNumber(data.__ROWS);
+  const isUnknownRows = rawRows === undefined || rawRows < 0;
+  const totalRows = isUnknownRows
+    ? (currentPage - 1) * perPage + posts.length + (posts.length >= perPage ? perPage : 0)
+    : Math.max(posts.length, rawRows);
+  const totalPages = isUnknownRows
+    ? Math.max(1, posts.length >= perPage ? currentPage + 1 : currentPage)
+    : Math.max(1, currentPage, Math.ceil(totalRows / perPage));
+  const opAuthor = getAnonyName(stringifyContent(tObj.author)).displayName;
+  const tType = Number(tObj.type || 0) || 0;
+  const rawSubject = stringifyContent(tObj.subject);
 
   return {
-    tid: Number(tObj.tid || posts[0]?.tid || 0),
+    tid: Number(tObj.tid || posts[0]?.tid || fallbackTid || 0),
     fid: Number(tObj.fid || fObj.fid || posts[0]?.fid || 0),
     forumName: unescapeNgaHtml(String(fObj.name || '论坛主题')),
-    subject: unescapeNgaHtml(String(tObj.subject || posts[0]?.subject || '无标题')),
-    author: opAuthor || String(tObj.authorid || ''),
+    subject: rawSubject !== '' ? unescapeNgaHtml(rawSubject) : posts[0]?.subject || '无标题',
+    author: opAuthor || (tObj.authorid ? String(tObj.authorid) : posts[0]?.author || '未知用户'),
     authorid: Number(tObj.authorid || posts[0]?.authorid || 0),
-    replies: Number(tObj.replies || Math.max(0, totalRows - 1)),
-    locked: Number(tObj.locked || 0) === 1,
-    digest: Number(tObj.digest || 0) === 1,
+    replies: toOptionalNumber(tObj.replies) ?? Math.max(0, totalRows - 1),
+    locked: Number(tObj.locked || 0) === 1 || (tType & (1 << 10)) !== 0,
+    digest: Number(tObj.digest || 0) === 1 || (tType & (1 << 4)) !== 0,
     currentPage,
     totalRows,
     perPage,
@@ -1206,23 +1678,24 @@ export function parseThreadDetailPayload(payload: Record<string, unknown>): NgaT
 }
 
 export function parseAppApiThreadDetailPayload(
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  fallbackTid = 0
 ): NgaThreadDetailResult {
-  const rawPosts = Array.isArray(payload.result)
-    ? (payload.result as Record<string, unknown>[])
-    : [];
+  const rawPosts = (Array.isArray(payload.result) ? payload.result : []).filter(
+    (x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && !Array.isArray(x))
+  );
   const attachBaseUrl = String(payload.attachPrefix || 'https://img.nga.cn/attachments/')
-    .replace(/^https?:\/\//, '')
+    .replace(/^https?:\/\//i, '')
     .replace(/\/+$/, '');
   const tAuthorId = Number(payload.tauthorid || 0);
-  const tAuthorStr = String(payload.tauthor || '');
+  const tAuthorStr = stringifyContent(payload.tauthor);
 
   const inferredNames = new Map<number, string>();
   if (tAuthorId && tAuthorStr && !/^UID:?\d+$/.test(tAuthorStr)) {
     inferredNames.set(tAuthorId, tAuthorStr);
   }
   for (const r of rawPosts) {
-    const contentStr = String(r.content || '');
+    const contentStr = stringifyContent(r.content);
     for (const m of contentStr.matchAll(/\[uid=(-?\d+)\]([^\[]+?)\[\/uid\]/gi)) {
       const uid = Number(m[1]);
       const name = unescapeNgaHtml(m[2]).trim();
@@ -1255,7 +1728,7 @@ export function parseAppApiThreadDetailPayload(
 
     return {
       uid: uidNum,
-      name: displayName,
+      name: displayName || '未知用户',
       isAnonymous: isAnonymous || uidNum < 0,
       avatar: resolveAvatarUrl(aObj?.avatar),
       group: groupText ? unescapeNgaHtml(groupText) : undefined,
@@ -1265,7 +1738,9 @@ export function parseAppApiThreadDetailPayload(
 
   const mapAppApiPost = (r: Record<string, unknown>, index: number): NgaPostItem => {
     const author = resolveAuthorObj(r.author, Number(r.authorid || 0));
-    const rawAttachs = normalizeObjectList<Record<string, unknown>>(r.attches ?? r.attachs);
+    const rawAttachs = normalizeObjectList<unknown>(r.attches ?? r.attachs).filter(
+      (x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && !Array.isArray(x))
+    );
     const attachs: NgaPostAttachment[] = rawAttachs
       .map((a) => {
         const attachurl = String(a.attachurl || '');
@@ -1279,23 +1754,28 @@ export function parseAppApiThreadDetailPayload(
       })
       .filter((a) => Boolean(a.attachurl));
 
-    const rawComments = normalizeObjectList<Record<string, unknown>>(r.comments ?? r.comment);
+    const rawComments = normalizeObjectList<unknown>(r.comments ?? r.comment).filter(
+      (x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && !Array.isArray(x))
+    );
     const comments: NgaPostComment[] = rawComments.map((c) => {
       const cAuthor = resolveAuthorObj(c.author, Number(c.authorid || 0));
       return {
         pid: Number(c.pid || 0),
-        tid: Number(c.tid || r.tid || 0),
+        tid: Number(c.tid || r.tid || fallbackTid || 0),
         author: cAuthor.name,
         authorid: cAuthor.uid,
         avatar: cAuthor.avatar,
-        content: String(c.content || ''),
-        postdate: String(c.postdate || ''),
+        content: stringifyContent(c.content),
+        postdate: stringifyContent(c.postdate),
       };
     });
 
+    const postType = Number(r.type || 0) || 0;
+    const isHidden = (postType & 2) !== 0 || Boolean(r.hidden || r.is_hidden);
+
     return {
       pid: Number(r.pid || 0),
-      tid: Number(r.tid || 0),
+      tid: Number(r.tid || fallbackTid || 0),
       fid: Number(r.fid || payload.fid || 0),
       lou: r.lou !== undefined ? Number(r.lou) : index,
       authorid: author.uid,
@@ -1303,9 +1783,9 @@ export function parseAppApiThreadDetailPayload(
       authorGroup: author.group,
       avatar: author.avatar,
       reputation: author.reputation,
-      subject: unescapeNgaHtml(String(r.subject || '')),
-      content: String(r.content || ''),
-      postdate: String(r.postdate || ''),
+      subject: unescapeNgaHtml(stringifyContent(r.subject)),
+      content: stringifyContent(r.content),
+      postdate: stringifyContent(r.postdate),
       postTimestamp: Number(r.postdatetimestamp || 0),
       fromClient: typeof r.from_client === 'string' ? r.from_client : undefined,
       recommend: Number(r.vote_good ?? r.recommend ?? 0),
@@ -1317,22 +1797,24 @@ export function parseAppApiThreadDetailPayload(
       attachs,
       comments,
       isAnonymous: author.isAnonymous,
+      isHidden,
     };
   };
 
   const posts: NgaPostItem[] = rawPosts.map((r, index) => mapAppApiPost(r, index));
 
   // Extract official NGA app_api hot replies (`payload.hot_post`)
-  const rawHotPosts = normalizeObjectList<Record<string, unknown>>(
+  const rawHotPosts = normalizeObjectList<unknown>(
     payload.hot_post ?? payload.hotpost ?? payload.hotreply ?? rawPosts[0]?.hot_post ?? rawPosts[0]?.hotreply
+  ).filter(
+    (x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && !Array.isArray(x))
   );
   const seenHotPid = new Set<number>();
   const hotReplies: NgaPostItem[] = [];
   for (let i = 0; i < rawHotPosts.length; i++) {
     const hr = rawHotPosts[i];
-    if (!hr || typeof hr !== 'object') continue;
     const mapped = mapAppApiPost(hr, i + 1);
-    if (!mapped.content && mapped.attachs.length === 0) continue;
+    if (mapped.content === '' && mapped.attachs.length === 0) continue;
     if (mapped.pid > 0 && seenHotPid.has(mapped.pid)) continue;
     if (mapped.pid > 0) seenHotPid.add(mapped.pid);
     hotReplies.push(mapped);
@@ -1340,23 +1822,52 @@ export function parseAppApiThreadDetailPayload(
 
   const currentPage = Math.max(1, Number(payload.currentPage || 1) || 1);
   const perPage = Math.max(1, Number(payload.perPage || 20) || 20);
-  const totalRows = Math.max(posts.length, Number(payload.vrows || posts.length) || posts.length);
+  const rawVrows = toOptionalNumber(payload.vrows);
+  const totalRows =
+    rawVrows !== undefined && rawVrows >= 0
+      ? Math.max(posts.length, rawVrows)
+      : Math.max(posts.length, currentPage * perPage);
+  const rawTotalPage = toOptionalNumber(payload.totalPage);
   const totalPages = Math.max(
     1,
-    Number(payload.totalPage || Math.ceil(totalRows / perPage)) || 1
+    rawTotalPage !== undefined && rawTotalPage > 0
+      ? rawTotalPage
+      : Math.ceil(totalRows / perPage)
   );
   const opAuthor = getAnonyName(tAuthorStr).displayName;
 
+  const topicObj =
+    payload.topic && typeof payload.topic === 'object'
+      ? (payload.topic as Record<string, unknown>)
+      : undefined;
+  const topicType =
+    Number(payload.ttype ?? payload.topic_type ?? payload.type ?? topicObj?.type ?? 0) || 0;
+  const opRaw = rawPosts[0] && Number(rawPosts[0].lou) === 0 ? rawPosts[0] : undefined;
+  const opType = opRaw ? Number(opRaw.type || 0) || 0 : 0;
+  const locked =
+    Number(payload.locked ?? payload.is_lock ?? payload.is_locked ?? topicObj?.locked ?? topicObj?.is_lock ?? 0) === 1 ||
+    payload.locked === true ||
+    payload.is_lock === true ||
+    payload.is_locked === true ||
+    (topicType & (1 << 10)) !== 0 ||
+    (opType & (1 << 10)) !== 0;
+  const digest =
+    Number(payload.digest ?? payload.is_digest ?? topicObj?.digest ?? topicObj?.is_digest ?? 0) === 1 ||
+    payload.digest === true ||
+    payload.is_digest === true ||
+    (topicType & (1 << 4)) !== 0;
+  const rawSubject = stringifyContent(payload.tsubject);
+
   return {
-    tid: Number(posts[0]?.tid || 0),
+    tid: Number(payload.tid || posts[0]?.tid || fallbackTid || 0),
     fid: Number(payload.fid || posts[0]?.fid || 0),
     forumName: unescapeNgaHtml(String(payload.forum_name || '论坛主题')),
-    subject: unescapeNgaHtml(String(payload.tsubject || posts[0]?.subject || '无标题')),
-    author: opAuthor || (tAuthorId ? String(tAuthorId) : posts[0]?.author || ''),
+    subject: rawSubject !== '' ? unescapeNgaHtml(rawSubject) : posts[0]?.subject || '无标题',
+    author: opAuthor || (tAuthorId ? String(tAuthorId) : posts[0]?.author || '未知用户'),
     authorid: tAuthorId || posts[0]?.authorid || 0,
     replies: Math.max(0, totalRows - 1),
-    locked: false,
-    digest: false,
+    locked,
+    digest,
     currentPage,
     totalRows,
     perPage,
@@ -1369,22 +1880,22 @@ export function parseAppApiThreadDetailPayload(
 
 function extractBalancedJsonObject(source: string, startIdx: number): string | null {
   let depth = 0;
-  let inString = false;
+  let quote: "'" | '"' | null = null;
   let escaped = false;
   for (let i = startIdx; i < source.length; i++) {
     const ch = source[i];
-    if (inString) {
+    if (quote !== null) {
       if (escaped) {
         escaped = false;
       } else if (ch === '\\') {
         escaped = true;
-      } else if (ch === '"') {
-        inString = false;
+      } else if (ch === quote) {
+        quote = null;
       }
       continue;
     }
-    if (ch === '"') {
-      inString = true;
+    if (ch === '"' || ch === "'") {
+      quote = ch;
     } else if (ch === '{') {
       depth += 1;
     } else if (ch === '}') {
@@ -1435,29 +1946,38 @@ export function buildMultipartUploadBody(
   },
   boundary = `----NgaBoundary${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`
 ): { body: Uint8Array; contentType: string; boundary: string } {
+  const safeBoundary = boundary.replace(/[\r\n"]/g, '');
   const chunks: Buffer[] = [];
   for (const [k, v] of Object.entries(fields)) {
+    const safeKey = k.replace(/[\r\n"\\]/g, '_');
     chunks.push(
       Buffer.from(
-        `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`,
+        `--${safeBoundary}\r\nContent-Disposition: form-data; name="${safeKey}"\r\n\r\n${v}\r\n`,
         'utf8'
       )
     );
   }
+  const safeFieldName = file.fieldName.replace(/[\r\n"\\]/g, '_');
   const safeFileName = file.fileName.replace(/["\r\n\\]/g, '_');
+  const cleanedMime = (file.mimeType || 'image/jpeg').replace(/[\r\n"]/g, '').trim();
+  const safeMimeType = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;\s*[a-z0-9_.-]+=[a-z0-9_.-]+)*$/i.test(
+    cleanedMime
+  )
+    ? cleanedMime
+    : 'application/octet-stream';
   chunks.push(
     Buffer.from(
-      `--${boundary}\r\nContent-Disposition: form-data; name="${file.fieldName}"; filename="${safeFileName}"\r\nContent-Type: ${file.mimeType || 'image/jpeg'}\r\n\r\n`,
+      `--${safeBoundary}\r\nContent-Disposition: form-data; name="${safeFieldName}"; filename="${safeFileName}"\r\nContent-Type: ${safeMimeType}\r\n\r\n`,
       'utf8'
     )
   );
   chunks.push(Buffer.from(file.bytes));
-  chunks.push(Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'));
+  chunks.push(Buffer.from(`\r\n--${safeBoundary}--\r\n`, 'utf8'));
   const combined = Buffer.concat(chunks);
   return {
     body: new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength),
-    contentType: `multipart/form-data; boundary=${boundary}`,
-    boundary,
+    contentType: `multipart/form-data; boundary=${safeBoundary}`,
+    boundary: safeBoundary,
   };
 }
 
@@ -1505,6 +2025,87 @@ export function parseUploadAttachmentResponse(rawText: string): NgaUploadedAttac
   throw new NgaApiError('上传图片响应解析失败，请稍后重试');
 }
 
+function extractBalancedParenCall(
+  source: string,
+  openParenIdx: number
+): { body: string; endIdx: number } | null {
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  for (let i = openParenIdx; i < source.length; i++) {
+    const ch = source[i];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        return { body: source.slice(openParenIdx + 1, i), endIdx: i + 1 };
+      }
+    }
+  }
+  return null;
+}
+
+function splitTopLevelJsArgs(argBody: string): string[] {
+  const args: string[] = [];
+  let depth = 0;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let start = 0;
+  for (let i = 0; i < argBody.length; i++) {
+    const ch = argBody[i];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '(' || ch === '[' || ch === '{') {
+      depth += 1;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth > 0) depth -= 1;
+    } else if (ch === ',' && depth === 0) {
+      args.push(argBody.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  args.push(argBody.slice(start).trim());
+  return args;
+}
+
+function unquoteJsLiteral(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith('"') && trimmed.endsWith('"')))
+  ) {
+    return trimmed.slice(1, -1).replace(/\\(['"\\])/g, '$1');
+  }
+  if (trimmed === 'null' || trimmed === 'undefined') {
+    return '';
+  }
+  return trimmed;
+}
+
 export function parseReadHtmlThreadDetail(
   html: string,
   fallbackTid = 0
@@ -1513,16 +2114,24 @@ export function parseReadHtmlThreadDetail(
 
   // 1. Pagination: var __PAGE = {0:'/read.php?tid=...',1:totalPages,2:currentPage,3:perPage}
   let totalPages = 1;
+  let totalPagesUnknown = false;
   let currentPage = 1;
   let perPage = 20;
   const pageMatch = html.match(/var\s+__PAGE\s*=\s*\{([^}]+)\}/);
   if (pageMatch) {
-    const m1 = pageMatch[1].match(/\b1\s*:\s*(\d+)/);
+    const m1 = pageMatch[1].match(/\b1\s*:\s*(-?\d+)/);
     const m2 = pageMatch[1].match(/\b2\s*:\s*(\d+)/);
     const m3 = pageMatch[1].match(/\b3\s*:\s*(\d+)/);
-    if (m1) totalPages = Math.max(1, Number(m1[1]) || 1);
     if (m2) currentPage = Math.max(1, Number(m2[1]) || 1);
     if (m3) perPage = Math.max(1, Number(m3[1]) || 20);
+    if (m1) {
+      const parsedTotal = Number(m1[1]);
+      if (parsedTotal < 0) {
+        totalPagesUnknown = true;
+      } else {
+        totalPages = Math.max(1, parsedTotal || 1);
+      }
+    }
   }
 
   // 2. Defaults: commonui.postArg.setDefault(fid, stid, tid, opAuthorId, ...)
@@ -1640,19 +2249,30 @@ export function parseReadHtmlThreadDetail(
     }
   }
 
-  // 7. Parse numeric commonui.postArg.proc( lou, $('...'), ..., pid, type, null, 'authorid', ts, 'rec,s1,s2', ..., 'fromClient', ... )
+  // 7. Parse each isolated commonui.postArg.proc(...) call within its balanced parentheses
+  //    so a malformed call can never cross floor boundaries.
   const posts: NgaPostItem[] = [];
-  const procRe =
-    /commonui\.postArg\.proc\(\s*(\d+)\s*,[\s\S]*?,\s*null\s*,\s*null\s*,\s*(\d+)\s*,\s*(-?\d+)\s*,\s*[^,]*,\s*['"]?(-?\d+)['"]?\s*,\s*(\d+)\s*,\s*['"]([^'"]*)['"]\s*,\s*['"]?\d*['"]?\s*,\s*['"][^'"]*['"]\s*,\s*['"][^'"]*['"]\s*,\s*['"]([^'"]*)['"]/g;
+  const procStartRe = /commonui\.postArg\.proc\s*\(/g;
   let pm: RegExpExecArray | null;
-  while ((pm = procRe.exec(html)) !== null) {
-    const lou = Number(pm[1]);
-    const pid = Number(pm[2]);
-    const authorid = Number(pm[4]);
-    const postTimestamp = Number(pm[5]) || 0;
-    const scoreParts = (pm[6] || '').split(',');
+  while ((pm = procStartRe.exec(html)) !== null) {
+    const openParenIdx = pm.index + pm[0].length - 1;
+    const call = extractBalancedParenCall(html, openParenIdx);
+    if (!call) continue;
+    procStartRe.lastIndex = call.endIdx;
+
+    const args = splitTopLevelJsArgs(call.body);
+    if (args.length < 16) continue;
+
+    const lou = toOptionalNumber(unquoteJsLiteral(args[0]));
+    const pid = toOptionalNumber(unquoteJsLiteral(args[10]));
+    const postType = toOptionalNumber(unquoteJsLiteral(args[11])) ?? 0;
+    const authorid = toOptionalNumber(unquoteJsLiteral(args[13]));
+    const postTimestamp = toOptionalNumber(unquoteJsLiteral(args[14])) ?? 0;
+    if (lou === undefined || pid === undefined || authorid === undefined) continue;
+
+    const scoreParts = unquoteJsLiteral(args[15] || '').split(',');
     const recommend = Number(scoreParts[0] || 0) || 0;
-    const fromClient = pm[7] || undefined;
+    const fromClient = args.length > 19 ? unquoteJsLiteral(args[19]) || undefined : undefined;
 
     const u = usersMap[String(authorid)];
     const uName = u && typeof u.username === 'string' ? u.username : '';
@@ -1666,12 +2286,12 @@ export function parseReadHtmlThreadDetail(
       fid,
       lou,
       authorid,
-      author: displayName,
+      author: displayName || '未知用户',
       authorGroup: u?.honor ? unescapeNgaHtml(String(u.honor)) : undefined,
       avatar: resolveAvatarUrl(u?.avatar),
       reputation: typeof u?.reputation === 'string' ? u.reputation : undefined,
       subject: lou === 0 ? subject : '',
-      content: contentByIdx.get(lou) || '',
+      content: contentByIdx.get(lou) ?? '',
       postdate: dateByIdx.get(lou) || '',
       postTimestamp,
       fromClient,
@@ -1680,11 +2300,18 @@ export function parseReadHtmlThreadDetail(
       attachs: attachsByIdx.get(lou) || [],
       comments: [],
       isAnonymous: isAnonymous || authorid < 0,
+      isHidden: (postType & 2) !== 0,
     });
   }
 
   if (posts.length === 0) {
     throw new NgaApiError('未能从网页内容中解析出楼层数据，可能需要登录或刷新重试');
+  }
+
+  if (totalPagesUnknown) {
+    totalPages = Math.max(1, posts.length >= perPage ? currentPage + 1 : currentPage);
+  } else {
+    totalPages = Math.max(1, totalPages, currentPage);
   }
 
   const opPost = posts.find((p) => p.lou === 0) || posts[0];
@@ -1701,7 +2328,7 @@ export function parseReadHtmlThreadDetail(
     fid,
     forumName,
     subject: subject || '无标题',
-    author: getAnonyName(opAuthorRaw).displayName,
+    author: getAnonyName(opAuthorRaw).displayName || '未知用户',
     authorid: opAuthorId || opPost.authorid,
     replies: Math.max(posts.length - 1, (totalPages - 1) * perPage),
     locked: false,
@@ -1721,7 +2348,7 @@ export function parsePmListPayload(payload: Record<string, unknown>): {
 } {
   const data = (payload.data || payload) as Record<string, unknown>;
   const listObj = (data['0'] || data) as Record<string, unknown>;
-  const hasNextPage = Boolean(listObj.nextPage);
+  const hasNextPage = parseNextPageFlag(listObj.nextPage);
   const rawItems = normalizeObjectList<Record<string, unknown>>(listObj);
   const threads: NgaPmThread[] = [];
 
@@ -1729,29 +2356,34 @@ export function parsePmListPayload(payload: Record<string, unknown>): {
     if (!item || typeof item !== 'object') continue;
     const mid = Number(item.mid || item.did || 0);
     if (!mid) continue;
-    const rawUsers = String(item.all_user || '');
+    const rawUsers = stringifyContent(item.all_user);
     const participants: string[] = [];
-    if (rawUsers) {
-      const parts = rawUsers.split('\t').filter(Boolean);
-      for (let i = 1; i < parts.length; i += 2) {
-        if (parts[i]) participants.push(unescapeNgaHtml(parts[i]));
+    const trimmedUsers = rawUsers.replace(/^\t+|\t+$/g, '');
+    if (trimmedUsers) {
+      const parts = trimmedUsers.split('\t');
+      for (let i = 0; i + 1 < parts.length; i += 2) {
+        const uname = (parts[i + 1] || '').trim();
+        if (uname) participants.push(unescapeNgaHtml(uname));
       }
     }
     const fromUid = Number(item.from || 0);
-    const fromUsername = getAnonyName(
-      unescapeNgaHtml(String(item.from_username || (fromUid ? `UID:${fromUid}` : '系统')))
-    ).displayName;
+    const fromUsername =
+      getAnonyName(
+        unescapeNgaHtml(String(item.from_username || (fromUid ? `UID:${fromUid}` : '系统')))
+      ).displayName || '未知用户';
     const lastFromUid = Number(item.last_from || fromUid || 0);
-    const lastFromUsername = getAnonyName(
-      unescapeNgaHtml(
-        String(item.last_from_username || item.from_username || (lastFromUid ? `UID:${lastFromUid}` : '系统'))
-      )
-    ).displayName;
+    const lastFromUsername =
+      getAnonyName(
+        unescapeNgaHtml(
+          String(item.last_from_username || item.from_username || (lastFromUid ? `UID:${lastFromUid}` : '系统'))
+        )
+      ).displayName || '未知用户';
     const bit = Number(item.bit || 0);
+    const rawSubject = stringifyContent(item.subject);
 
     threads.push({
       mid,
-      subject: unescapeNgaHtml(String(item.subject || '无标题私信')),
+      subject: rawSubject !== '' ? unescapeNgaHtml(rawSubject) : '无标题私信',
       fromUid,
       fromUsername,
       lastFromUid,
@@ -1774,7 +2406,7 @@ export function parsePmDetailPayload(
 ): NgaPmDetailResult {
   const data = (payload.data || payload) as Record<string, unknown>;
   const root = (data['0'] || data) as Record<string, unknown>;
-  const hasNextPage = Boolean(root.nextPage);
+  const hasNextPage = parseNextPageFlag(root.nextPage);
 
   // User info map may live at root.userInfo or data['1']
   const userInfoRaw = (root.userInfo || data['1'] || {}) as Record<string, Record<string, unknown>>;
@@ -1787,9 +2419,9 @@ export function parsePmDetailPayload(
       if (!u || typeof u !== 'object') continue;
       const uid = Number(u.uid ?? k);
       if (!Number.isFinite(uid) || uid === 0) continue;
-      const username = getAnonyName(
-        unescapeNgaHtml(String(u.username || `UID:${uid}`))
-      ).displayName;
+      const username =
+        getAnonyName(unescapeNgaHtml(String(u.username || `UID:${uid}`))).displayName ||
+        `UID:${uid}`;
       const avatar = resolveAvatarUrl(u.avatar);
       userMap.set(uid, { username, avatar });
       if (!participantUids.has(uid)) {
@@ -1799,15 +2431,16 @@ export function parsePmDetailPayload(
     }
   }
 
-  // Fallback participants from tab-delimited `allUsers` ("uid\tname\tuid\tname...")
+  // Fallback participants from tab-delimited `allUsers` ("\tuid\tname\tuid\tname\t")
   const rawAllUsers = typeof root.allUsers === 'string' ? root.allUsers : '';
-  if (rawAllUsers) {
-    const parts = rawAllUsers.split('\t');
+  const trimmedAllUsers = rawAllUsers.replace(/^\t+|\t+$/g, '').trim();
+  if (trimmedAllUsers) {
+    const parts = trimmedAllUsers.split('\t');
     for (let i = 0; i + 1 < parts.length; i += 2) {
       const uid = Number(parts[i].trim());
       const uname = unescapeNgaHtml((parts[i + 1] || '').trim());
       if (!Number.isFinite(uid) || uid === 0 || !uname) continue;
-      const display = getAnonyName(uname).displayName;
+      const display = getAnonyName(uname).displayName || uname;
       if (!userMap.has(uid)) {
         userMap.set(uid, { username: display });
       }
@@ -1832,10 +2465,10 @@ export function parsePmDetailPayload(
     if (row.content === undefined && row.from === undefined && row.id === undefined) continue;
     const fromUid = Number(row.from || 0);
     const u = userMap.get(fromUid);
-    const rowSubject = unescapeNgaHtml(String(row.subject || ''));
+    const rowSubject = unescapeNgaHtml(stringifyContent(row.subject));
     if (!subject && rowSubject) subject = rowSubject;
 
-    let content = String(row.content || '');
+    let content = stringifyContent(row.content);
     if (fromUid === 0) {
       // Fix NGA system PM broken BBCode link syntax: [url]/read.php?tid=123][b]
       content = content.replace(
@@ -1848,7 +2481,8 @@ export function parsePmDetailPayload(
       u?.username ||
       (fromUid === 0
         ? '系统通知'
-        : getAnonyName(unescapeNgaHtml(String(row.from_username || `UID:${fromUid}`))).displayName);
+        : getAnonyName(unescapeNgaHtml(String(row.from_username || `UID:${fromUid}`))).displayName ||
+          `UID:${fromUid}`);
 
     messages.push({
       id: Number(row.id || messages.length + 1),
@@ -1886,10 +2520,11 @@ export function parseNotificationsPayload(payload: Record<string, unknown>): Nga
         const timestamp = Number(item['9'] || item.time || 0);
         const authorId = Number(item['1'] || item.from_uid || 0);
         const rawAuthor = String(item['2'] || item.from_username || `UID:${authorId}`);
-        const authorName = getAnonyName(rawAuthor).displayName;
+        const authorName = getAnonyName(rawAuthor).displayName || '未知用户';
         const repliedId = Number(item['3'] || 0);
         const repliedName = String(item['4'] || '');
-        const threadSubject = unescapeNgaHtml(String(item['5'] || item.title || '主题回复'));
+        const rawSubject = stringifyContent(item['5'] ?? item.title);
+        const threadSubject = rawSubject !== '' ? unescapeNgaHtml(rawSubject) : '主题回复';
         const page = Number(item['10'] || 1) || 1;
 
         return {
@@ -1970,7 +2605,7 @@ export function parseCategoriesPayload(payload: Record<string, unknown>): BoardC
       forums: (Array.isArray(g.forums) ? g.forums : [])
         .filter((f: Record<string, unknown>) => f && (f.fid !== undefined || f.stid !== undefined))
         .map((f: Record<string, unknown>) => ({
-          fid: String(f.fid ?? ''),
+          fid: f.fid !== undefined && String(f.fid).trim() !== '' ? String(f.fid).trim() : '0',
           stid: f.stid ? String(f.stid) : undefined,
           name: unescapeNgaHtml(String(f.name || '')),
           info: f.info ? unescapeNgaHtml(String(f.info)) : undefined,
@@ -1993,11 +2628,12 @@ export function parseFavoriteBoardsPayload(payload: Record<string, unknown>): Bo
       continue;
     }
     const stid = item.stid ? String(item.stid) : undefined;
+    const rawFid = item.fid !== undefined ? String(item.fid).trim() : '';
     const fid =
-      item.fid !== undefined
-        ? String(item.fid)
+      rawFid !== ''
+        ? rawFid
         : stid
-          ? ''
+          ? '0'
           : String(item.id ?? '0');
     const entry: BoardEntry = {
       fid,
@@ -2043,6 +2679,67 @@ export function isNoSearchMatchMessage(msg: string): boolean {
   return /没找到符合条件|没有符合条件|无符合条件|无此页|没有找到相关/.test(msg || '');
 }
 
+function isBoardEntryCandidate(val: unknown): val is Record<string, unknown> {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const obj = val as Record<string, unknown>;
+  return (
+    (obj.fid !== undefined || obj.id !== undefined || obj.stid !== undefined) &&
+    obj.name !== undefined &&
+    obj.name !== null &&
+    String(obj.name).trim() !== ''
+  );
+}
+
+export function parseSearchBoardsPayload(payload: Record<string, unknown>): BoardEntry[] {
+  const data = payload.data ?? payload;
+  let raw: Record<string, unknown>[];
+
+  if (Array.isArray(data)) {
+    raw = normalizeObjectList<Record<string, unknown>>(data);
+  } else if (data && typeof data === 'object') {
+    const dataRec = data as Record<string, unknown>;
+    if (isBoardEntryCandidate(data as unknown)) {
+      raw = [dataRec];
+    } else if (dataRec['0'] !== undefined) {
+      // Distinguish flat numeric-keyed board dictionary ({ '0': { fid, name }, '1': ... })
+      // from nested container ({ '0': [ { fid, name }, ... ] } or { '0': { '0': { fid, name } } }).
+      raw = isBoardEntryCandidate(dataRec['0'])
+        ? normalizeObjectList<Record<string, unknown>>(dataRec)
+        : normalizeObjectList<Record<string, unknown>>(dataRec['0']);
+    } else if (dataRec.__F !== undefined) {
+      const fVal = dataRec.__F;
+      raw = isBoardEntryCandidate(fVal)
+        ? [fVal]
+        : normalizeObjectList<Record<string, unknown>>(fVal);
+    } else {
+      raw = normalizeObjectList<Record<string, unknown>>(dataRec);
+    }
+  } else {
+    raw = [];
+  }
+
+  return raw
+    .filter((x) => isBoardEntryCandidate(x))
+    .map((x) => {
+      const stidRaw = x.stid !== undefined && x.stid !== null ? String(x.stid).trim() : '';
+      const stid = stidRaw && stidRaw !== '0' ? stidRaw : undefined;
+      const rawFid = x.fid !== undefined && x.fid !== null ? String(x.fid).trim() : '';
+      const fid =
+        rawFid !== ''
+          ? rawFid
+          : x.id !== undefined && x.id !== null && String(x.id).trim() !== ''
+            ? String(x.id).trim()
+            : '0';
+      return {
+        fid,
+        stid,
+        name: unescapeNgaHtml(String(x.name)),
+        info: x.info ? unescapeNgaHtml(String(x.info)) : undefined,
+        icon: typeof x.icon === 'string' && x.icon.trim() ? x.icon.trim() : undefined,
+      };
+    });
+}
+
 export const ngaApi = {
   async fetchCategories(session?: NgaSession | null): Promise<BoardCategory[]> {
     const payload = await requestNga('/app_api.php', {
@@ -2057,18 +2754,10 @@ export const ngaApi = {
     try {
       const payload = await requestNga('/forum.php', {
         method: 'GET',
-        query: { key: keyword, page, __output: 11 },
+        query: { key: keyword, page, __output: 11, __inchst: 'UTF8' },
         session,
       });
-      const data = (payload.data || payload) as Record<string, unknown>;
-      const raw = normalizeObjectList<Record<string, unknown>>(data['0'] ?? data.__F ?? data);
-      return raw
-        .filter((x) => x && (x.fid !== undefined || x.id !== undefined) && x.name)
-        .map((x) => ({
-          fid: String(x.fid ?? x.id),
-          name: unescapeNgaHtml(String(x.name)),
-          info: x.info ? unescapeNgaHtml(String(x.info)) : undefined,
-        }));
+      return parseSearchBoardsPayload(payload);
     } catch (err) {
       if (err instanceof NgaApiError && isNoSearchMatchMessage(err.message)) {
         return [];
@@ -2177,218 +2866,251 @@ export const ngaApi = {
     days?: NgaHotDays;
     session?: NgaSession | null;
     forceRefresh?: boolean;
+    signal?: AbortSignal;
   }): Promise<NgaThreadListResult> {
     const days: NgaHotDays = params.days ?? 1;
     const fidStr = String(params.fid).trim();
     const fallbackFid = Number(params.fid || 0);
     const cacheKey = `${fidStr}::${params.session?.uid || 'anon'}`;
 
+    const buildRankedResult = (entry: BoardHotPoolCacheEntry): NgaThreadListResult => {
+      const ranked = rankBoardHotThreads({
+        pools: entry.pools,
+        days,
+        excludedTids: entry.excludedTids,
+      });
+      return {
+        forumName: entry.forumName,
+        fid: entry.fid,
+        totalRows: ranked.threads.length,
+        perPage: ranked.threads.length || 35,
+        threads: ranked.threads,
+        subForums: entry.subForums,
+        hotWindowMatch: ranked.windowMatch,
+      };
+    };
+
     if (params.forceRefresh) {
       boardHotPoolCache.delete(cacheKey);
+      inFlightHotRequests.delete(cacheKey);
     }
 
     const cachedEntry = boardHotPoolCache.get(cacheKey);
     if (cachedEntry && cachedEntry.expiresAt > Date.now()) {
-      const ranked = rankBoardHotThreads({
-        pools: cachedEntry.pools,
-        days,
-        excludedTids: cachedEntry.excludedTids,
-      });
-      return {
-        forumName: cachedEntry.forumName,
-        fid: cachedEntry.fid,
-        totalRows: ranked.threads.length,
-        perPage: ranked.threads.length || 35,
-        threads: ranked.threads,
-        subForums: cachedEntry.subForums,
-        hotWindowMatch: ranked.windowMatch,
+      return buildRankedResult(cachedEntry);
+    }
+
+    let poolPromise = inFlightHotRequests.get(cacheKey);
+    if (!poolPromise) {
+      poolPromise = (async (): Promise<BoardHotPoolCacheEntry> => {
+        const hotDaysList: NgaHotDays[] = [1, 3, 7];
+        const officialPromises = hotDaysList.map(async (d) => {
+          const payload = await requestNga('/app_api.php', {
+            method: 'POST',
+            query: { __lib: 'subject', __act: 'hot' },
+            form: {
+              __lib: 'subject',
+              __act: 'hot',
+              fid: params.fid,
+              days: d,
+            },
+            session: params.session,
+            userAgent: NGA_OFFICIAL_UA,
+          });
+          return parseBoardHotThreadsPayload(payload, fallbackFid);
+        });
+
+        const livePageSpecs: Array<{ page: number; orderBy: 'lastpostdesc' | 'postdatedesc' }> = [
+          { page: 1, orderBy: 'lastpostdesc' },
+          { page: 2, orderBy: 'lastpostdesc' },
+          { page: 1, orderBy: 'postdatedesc' },
+          { page: 2, orderBy: 'postdatedesc' },
+        ];
+        // Skip extra app_api subject/list thumbnail fan-out on live pages to avoid 4 redundant requests
+        const livePromises = livePageSpecs.map((spec) =>
+          ngaApi.fetchBoardThreads({
+            fid: params.fid,
+            page: spec.page,
+            orderBy: spec.orderBy,
+            session: params.session,
+            skipThumbFetch: true,
+          })
+        );
+
+        const settled = await Promise.allSettled([...officialPromises, ...livePromises]);
+        if (!settled.some((r) => r.status === 'fulfilled')) {
+          const firstRejected = settled.find(
+            (r): r is PromiseRejectedResult => r.status === 'rejected'
+          );
+          if (firstRejected?.reason) {
+            throw firstRejected.reason;
+          }
+          throw new NgaApiError('加载版面热帖失败');
+        }
+
+        const officialSettled = settled.slice(0, 3);
+        const liveSettled = settled.slice(3);
+
+        const pools: Array<{ threads: NgaThreadItem[]; isOfficialHot?: boolean }> = [];
+        const excludedTidSet = new Set<number>();
+        let subForums: NgaSubForum[] = [];
+
+        for (const r of officialSettled) {
+          if (r.status !== 'fulfilled') continue;
+          const res = r.value;
+          pools.push({ threads: res.threads, isOfficialHot: true });
+          if (typeof res.toppedTid === 'number' && Number.isFinite(res.toppedTid) && res.toppedTid > 0) {
+            excludedTidSet.add(res.toppedTid);
+          }
+          if (Array.isArray(res.toppedTids)) {
+            for (const id of res.toppedTids) {
+              if (typeof id === 'number' && Number.isFinite(id) && id > 0) {
+                excludedTidSet.add(id);
+              }
+            }
+          }
+          for (const t of res.threads) {
+            if (
+              (t.isTopped || t.isCollection || t.isForumMirror) &&
+              Number.isFinite(t.tid) &&
+              t.tid > 0
+            ) {
+              excludedTidSet.add(t.tid);
+            }
+          }
+        }
+
+        for (const r of liveSettled) {
+          if (r.status !== 'fulfilled') continue;
+          const res = r.value;
+          pools.push({ threads: res.threads, isOfficialHot: false });
+          if (subForums.length === 0 && res.subForums.length > 0) {
+            subForums = res.subForums;
+          }
+          if (typeof res.toppedTid === 'number' && Number.isFinite(res.toppedTid) && res.toppedTid > 0) {
+            excludedTidSet.add(res.toppedTid);
+          }
+          if (Array.isArray(res.toppedTids)) {
+            for (const id of res.toppedTids) {
+              if (typeof id === 'number' && Number.isFinite(id) && id > 0) {
+                excludedTidSet.add(id);
+              }
+            }
+          }
+          for (const sf of res.subForums) {
+            if (typeof sf.mirrorId === 'number' && Number.isFinite(sf.mirrorId) && sf.mirrorId > 0) {
+              excludedTidSet.add(sf.mirrorId);
+            }
+          }
+          for (const t of res.threads) {
+            if (
+              (t.isTopped || t.isCollection || t.isForumMirror) &&
+              Number.isFinite(t.tid) &&
+              t.tid > 0
+            ) {
+              excludedTidSet.add(t.tid);
+            }
+          }
+        }
+
+        let liveForumName = '';
+        for (const r of liveSettled) {
+          if (r.status === 'fulfilled') {
+            const name = r.value.forumName?.trim() || '';
+            if (name && name !== '版面主题') {
+              liveForumName = name;
+              break;
+            }
+          }
+        }
+        let officialForumName = '';
+        if (!liveForumName) {
+          for (const r of officialSettled) {
+            if (r.status === 'fulfilled') {
+              const name = r.value.forumName?.trim() || '';
+              if (name && name !== '版面热帖') {
+                officialForumName = name;
+                break;
+              }
+            }
+          }
+        }
+        const forumName = liveForumName || officialForumName || '版面热帖';
+
+        let resolvedFid = Number.isFinite(fallbackFid) && fallbackFid !== 0 ? fallbackFid : 0;
+        if (!resolvedFid) {
+          for (const r of [...liveSettled, ...officialSettled]) {
+            if (r.status === 'fulfilled' && Number.isFinite(r.value.fid) && r.value.fid !== 0) {
+              resolvedFid = r.value.fid;
+              break;
+            }
+          }
+        }
+
+        const excludedTids = Array.from(excludedTidSet);
+        const nowMs = Date.now();
+        for (const [k, v] of Array.from(boardHotPoolCache.entries())) {
+          if (v.expiresAt <= nowMs) {
+            boardHotPoolCache.delete(k);
+          }
+        }
+        boardHotPoolCache.delete(cacheKey);
+        while (boardHotPoolCache.size >= BOARD_HOT_POOL_CACHE_MAX_ENTRIES) {
+          const oldestKey = boardHotPoolCache.keys().next().value;
+          if (oldestKey === undefined) break;
+          boardHotPoolCache.delete(oldestKey);
+        }
+
+        const entry: BoardHotPoolCacheEntry = {
+          expiresAt: nowMs + BOARD_HOT_POOL_CACHE_TTL_MS,
+          fid: resolvedFid,
+          forumName,
+          subForums,
+          excludedTids,
+          pools,
+        };
+        const hasPage1LiveStickyCheck =
+          liveSettled[0]?.status === 'fulfilled' || liveSettled[2]?.status === 'fulfilled';
+        if (hasPage1LiveStickyCheck) {
+          boardHotPoolCache.set(cacheKey, entry);
+        }
+        return entry;
+      })();
+
+      inFlightHotRequests.set(cacheKey, poolPromise);
+      const tracked = poolPromise;
+      const cleanup = () => {
+        if (inFlightHotRequests.get(cacheKey) === tracked) {
+          inFlightHotRequests.delete(cacheKey);
+        }
       };
+      tracked.then(cleanup, cleanup);
     }
 
-    const hotDaysList: NgaHotDays[] = [1, 3, 7];
-    const officialPromises = hotDaysList.map(async (d) => {
-      const payload = await requestNga('/app_api.php', {
-        method: 'POST',
-        query: { __lib: 'subject', __act: 'hot' },
-        form: {
-          __lib: 'subject',
-          __act: 'hot',
-          fid: params.fid,
-          days: d,
-        },
-        session: params.session,
-        userAgent: NGA_OFFICIAL_UA,
-      });
-      return parseBoardHotThreadsPayload(payload, fallbackFid);
-    });
-
-    const livePageSpecs: Array<{ page: number; orderBy: 'lastpostdesc' | 'postdatedesc' }> = [
-      { page: 1, orderBy: 'lastpostdesc' },
-      { page: 2, orderBy: 'lastpostdesc' },
-      { page: 1, orderBy: 'postdatedesc' },
-      { page: 2, orderBy: 'postdatedesc' },
-    ];
-    const livePromises = livePageSpecs.map((spec) =>
-      ngaApi.fetchBoardThreads({
-        fid: params.fid,
-        page: spec.page,
-        orderBy: spec.orderBy,
-        session: params.session,
-      })
-    );
-
-    const settled = await Promise.allSettled([...officialPromises, ...livePromises]);
-    if (!settled.some((r) => r.status === 'fulfilled')) {
-      const firstRejected = settled.find(
-        (r): r is PromiseRejectedResult => r.status === 'rejected'
-      );
-      if (firstRejected?.reason) {
-        throw firstRejected.reason;
-      }
-      throw new NgaApiError('加载版面热帖失败');
+    if (params.signal?.aborted) {
+      throw new NgaApiError('请求已取消');
     }
 
-    const officialSettled = settled.slice(0, 3);
-    const liveSettled = settled.slice(3);
-
-    const pools: Array<{ threads: NgaThreadItem[]; isOfficialHot?: boolean }> = [];
-    const excludedTidSet = new Set<number>();
-    let subForums: NgaSubForum[] = [];
-
-    for (const r of officialSettled) {
-      if (r.status !== 'fulfilled') continue;
-      const res = r.value;
-      pools.push({ threads: res.threads, isOfficialHot: true });
-      if (typeof res.toppedTid === 'number' && Number.isFinite(res.toppedTid) && res.toppedTid > 0) {
-        excludedTidSet.add(res.toppedTid);
+    let entry: BoardHotPoolCacheEntry;
+    if (params.signal) {
+      const sig = params.signal;
+      let onAbort: (() => void) | undefined;
+      try {
+        entry = await Promise.race([
+          poolPromise,
+          new Promise<never>((_, reject) => {
+            onAbort = () => reject(new NgaApiError('请求已取消'));
+            sig.addEventListener('abort', onAbort, { once: true });
+          }),
+        ]);
+      } finally {
+        if (onAbort) sig.removeEventListener('abort', onAbort);
       }
-      if (Array.isArray(res.toppedTids)) {
-        for (const id of res.toppedTids) {
-          if (typeof id === 'number' && Number.isFinite(id) && id > 0) {
-            excludedTidSet.add(id);
-          }
-        }
-      }
-      for (const t of res.threads) {
-        if (
-          (t.isTopped || t.isCollection || t.isForumMirror) &&
-          Number.isFinite(t.tid) &&
-          t.tid > 0
-        ) {
-          excludedTidSet.add(t.tid);
-        }
-      }
+    } else {
+      entry = await poolPromise;
     }
 
-    for (const r of liveSettled) {
-      if (r.status !== 'fulfilled') continue;
-      const res = r.value;
-      pools.push({ threads: res.threads, isOfficialHot: false });
-      if (subForums.length === 0 && res.subForums.length > 0) {
-        subForums = res.subForums;
-      }
-      if (typeof res.toppedTid === 'number' && Number.isFinite(res.toppedTid) && res.toppedTid > 0) {
-        excludedTidSet.add(res.toppedTid);
-      }
-      if (Array.isArray(res.toppedTids)) {
-        for (const id of res.toppedTids) {
-          if (typeof id === 'number' && Number.isFinite(id) && id > 0) {
-            excludedTidSet.add(id);
-          }
-        }
-      }
-      for (const sf of res.subForums) {
-        if (typeof sf.mirrorId === 'number' && Number.isFinite(sf.mirrorId) && sf.mirrorId > 0) {
-          excludedTidSet.add(sf.mirrorId);
-        }
-      }
-      for (const t of res.threads) {
-        if (
-          (t.isTopped || t.isCollection || t.isForumMirror) &&
-          Number.isFinite(t.tid) &&
-          t.tid > 0
-        ) {
-          excludedTidSet.add(t.tid);
-        }
-      }
-    }
-
-    let liveForumName = '';
-    for (const r of liveSettled) {
-      if (r.status === 'fulfilled') {
-        const name = r.value.forumName?.trim() || '';
-        if (name && name !== '版面主题') {
-          liveForumName = name;
-          break;
-        }
-      }
-    }
-    let officialForumName = '';
-    if (!liveForumName) {
-      for (const r of officialSettled) {
-        if (r.status === 'fulfilled') {
-          const name = r.value.forumName?.trim() || '';
-          if (name && name !== '版面热帖') {
-            officialForumName = name;
-            break;
-          }
-        }
-      }
-    }
-    const forumName = liveForumName || officialForumName || '版面热帖';
-
-    let resolvedFid = Number.isFinite(fallbackFid) && fallbackFid !== 0 ? fallbackFid : 0;
-    if (!resolvedFid) {
-      for (const r of [...liveSettled, ...officialSettled]) {
-        if (r.status === 'fulfilled' && Number.isFinite(r.value.fid) && r.value.fid !== 0) {
-          resolvedFid = r.value.fid;
-          break;
-        }
-      }
-    }
-
-    const excludedTids = Array.from(excludedTidSet);
-    const nowMs = Date.now();
-    for (const [k, v] of Array.from(boardHotPoolCache.entries())) {
-      if (v.expiresAt <= nowMs) {
-        boardHotPoolCache.delete(k);
-      }
-    }
-    boardHotPoolCache.delete(cacheKey);
-    while (boardHotPoolCache.size >= BOARD_HOT_POOL_CACHE_MAX_ENTRIES) {
-      const oldestKey = boardHotPoolCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      boardHotPoolCache.delete(oldestKey);
-    }
-
-    const entry: BoardHotPoolCacheEntry = {
-      expiresAt: nowMs + BOARD_HOT_POOL_CACHE_TTL_MS,
-      fid: resolvedFid,
-      forumName,
-      subForums,
-      excludedTids,
-      pools,
-    };
-    const hasPage1LiveStickyCheck =
-      liveSettled[0]?.status === 'fulfilled' || liveSettled[2]?.status === 'fulfilled';
-    if (hasPage1LiveStickyCheck) {
-      boardHotPoolCache.set(cacheKey, entry);
-    }
-
-    const ranked = rankBoardHotThreads({
-      pools: entry.pools,
-      days,
-      excludedTids: entry.excludedTids,
-    });
-    return {
-      forumName: entry.forumName,
-      fid: entry.fid,
-      totalRows: ranked.threads.length,
-      perPage: ranked.threads.length || 35,
-      threads: ranked.threads,
-      subForums: entry.subForums,
-      hotWindowMatch: ranked.windowMatch,
-    };
+    return buildRankedResult(entry);
   },
 
   async fetchBoardThreads(params: {
@@ -2400,10 +3122,22 @@ export const ngaApi = {
     key?: string;
     content?: boolean;
     session?: NgaSession | null;
+    skipThumbFetch?: boolean;
+    signal?: AbortSignal;
   }): Promise<NgaThreadListResult> {
+    const cleanStid =
+      params.stid !== undefined &&
+      String(params.stid).trim() !== '' &&
+      String(params.stid).trim() !== '0'
+        ? String(params.stid).trim()
+        : undefined;
+    const rawFidStr = params.fid !== undefined ? String(params.fid).trim() : '';
+    const cleanFid =
+      rawFidStr !== '' && !(cleanStid && rawFidStr === '0') ? params.fid : undefined;
+
     const query: Record<string, string | number | undefined> = {
-      fid: params.fid !== undefined && params.fid !== '' ? params.fid : undefined,
-      stid: params.stid !== undefined && params.stid !== '' ? params.stid : undefined,
+      fid: cleanFid,
+      stid: cleanStid,
       page: params.page || 1,
       order_by: params.orderBy,
       recommend: params.recommend ? 1 : undefined,
@@ -2418,6 +3152,7 @@ export const ngaApi = {
       method: 'GET',
       query,
       session: params.session,
+      signal: params.signal,
     }).catch((err) => {
       if (params.key?.trim() && err instanceof NgaApiError && isNoSearchMatchMessage(err.message)) {
         return null;
@@ -2427,21 +3162,22 @@ export const ngaApi = {
 
     // Fetch official app_api subject/list in parallel to enrich threads with preview thumbnails
     const thumbReq =
-      !params.key?.trim()
+      !params.key?.trim() && !params.skipThumbFetch
         ? requestNga('/app_api.php', {
             method: 'POST',
             query: { __lib: 'subject', __act: 'list' },
             form: {
               __lib: 'subject',
               __act: 'list',
-              fid: params.fid !== undefined && params.fid !== '' ? params.fid : undefined,
-              stid: params.stid !== undefined && params.stid !== '' ? params.stid : undefined,
+              fid: cleanFid,
+              stid: cleanStid,
               page: params.page || 1,
               order_by: params.orderBy,
               recommend: params.recommend ? 1 : undefined,
             },
             session: params.session,
             userAgent: NGA_OFFICIAL_UA,
+            signal: params.signal,
           }).catch(() => null)
         : Promise.resolve(null);
 
@@ -2533,6 +3269,7 @@ export const ngaApi = {
     page?: number | 'e';
     authorid?: number;
     session?: NgaSession | null;
+    signal?: AbortSignal;
   }): Promise<NgaThreadDetailResult> {
     const fetchViaAppApi = async (): Promise<NgaThreadDetailResult> => {
       // NOTE: Do NOT send access_uid / access_token without official app HMAC sign,
@@ -2549,8 +3286,9 @@ export const ngaApi = {
         form,
         session: params.session,
         userAgent: NGA_OFFICIAL_UA,
+        signal: params.signal,
       });
-      return parseAppApiThreadDetailPayload(payload);
+      return parseAppApiThreadDetailPayload(payload, params.tid || 0);
     };
 
     const fetchViaReadPhp = async (): Promise<NgaThreadDetailResult> => {
@@ -2565,8 +3303,9 @@ export const ngaApi = {
         method: 'GET',
         query,
         session: params.session,
+        signal: params.signal,
       });
-      return parseThreadDetailPayload(payload);
+      return parseThreadDetailPayload(payload, params.tid || 0);
     };
 
     const fetchViaReadHtml = async (): Promise<NgaThreadDetailResult> => {
@@ -2578,30 +3317,50 @@ export const ngaApi = {
       };
       const qs = encodeFormBody(query);
       const url = `${NGA_BASE_URL}/read.php${qs ? `?${qs}` : ''}`;
-      const doHtmlFetch = async (): Promise<string> => {
+      const doHtmlFetch = async (): Promise<{ html: string; status: number }> => {
         const cookie = buildCookieHeader(params.session ?? null, cachedGuestJs);
         const headers: Record<string, string> = {
           'User-Agent': NGA_USER_AGENT,
           Referer: `${NGA_BASE_URL}/`,
         };
         if (cookie) headers.Cookie = cookie;
-        const res = await fetch(url, { method: 'GET', headers, credentials: 'omit' });
-        const buf = await res.arrayBuffer();
-        return decodeNgaBuffer(buf, res.headers.get('content-type'));
+        const { buffer, headers: respHeaders, status } = await fetchBufferWithTimeout(
+          url,
+          { method: 'GET', headers, credentials: 'omit' },
+          DEFAULT_REQUEST_TIMEOUT_MS,
+          params.signal
+        );
+        return { html: decodeNgaBuffer(buffer, respHeaders.get('content-type')), status };
       };
-      let html = await doHtmlFetch();
-      if (!params.session && html.includes('guestJs=')) {
-        const match = html.match(/guestJs=([^;'"]+)/);
-        if (match?.[1]) {
-          cachedGuestJs = match[1];
-          html = await doHtmlFetch();
+      let { html, status } = await doHtmlFetch();
+      if (!hasValidSessionCredentials(params.session)) {
+        const guestToken = extractGuestJsChallengeToken(html);
+        if (guestToken) {
+          cachedGuestJs = guestToken;
+          ({ html, status } = await doHtmlFetch());
         }
       }
-      if (html.includes('你必须先登录') || html.includes('请先登录')) {
-        throw new NgaApiError('需要登录 NGA 账号才能查看该版面帖子', {
-          code: 2048,
-          isAuthError: true,
-        });
+      const hasPostContainer =
+        /id=['"]postcontent\d+['"]/i.test(html) || /commonui\.postArg\.proc\s*\(/i.test(html);
+      if (!hasPostContainer) {
+        const hasErrorBoxOrTitle =
+          /<title>[^<]*(?:提示信息|错误|登录)[^<]*<\/title>/i.test(html) ||
+          /commonui\.errorAlert|__ERROR|class=['"][^'"]*(?:err|alert|prompt|message)[^'"]*['"]/i.test(
+            html
+          ) ||
+          html.length < 12_000;
+        if (
+          hasErrorBoxOrTitle &&
+          /你必须先登录|请先登录|你必须登录|登录已失效|未登录|访客不能直接访问/.test(html)
+        ) {
+          throw new NgaApiError('需要登录 NGA 账号才能查看该版面帖子', {
+            code: 2048,
+            isAuthError: true,
+          });
+        }
+        if (status >= 400) {
+          throw new NgaApiError(`NGA 服务返回异常状态 (${status})`, { code: status });
+        }
       }
       return parseReadHtmlThreadDetail(html, params.tid || 0);
     };
@@ -2616,6 +3375,11 @@ export const ngaApi = {
         return await fetchViaReadHtml();
       }
     };
+
+    // app_api.php does not understand symbolic page='e' (last page); use read.php directly
+    if (params.page === 'e') {
+      return await fetchReadWithHtmlFallback();
+    }
 
     if (params.pid) {
       try {
@@ -2632,7 +3396,7 @@ export const ngaApi = {
     try {
       return await fetchViaAppApi();
     } catch (err) {
-      if (!params.session && err instanceof NgaApiError && err.isAuthError) {
+      if (!hasValidSessionCredentials(params.session) && err instanceof NgaApiError && err.isAuthError) {
         throw err;
       }
       return await fetchReadWithHtmlFallback();
@@ -2684,16 +3448,19 @@ export const ngaApi = {
     session: NgaSession,
     tid: number,
     pid = 0,
-    page = 1
+    page = 1,
+    folder = '1'
   ): Promise<void> {
     const tidarray = pid > 0 ? `${tid}_${pid}` : String(tid);
     await requestNga('/nuke.php', {
       method: 'POST',
-      query: { __lib: 'topic_favor', __act: 'topic_favor', __output: 11 },
+      query: { __lib: 'topic_favor_v2', __act: 'del', __output: 11 },
       form: {
         action: 'del',
+        folder: folder || '1',
         raw: 3,
         tid,
+        pid,
         page,
         tidarray,
       },
@@ -2846,8 +3613,8 @@ export const ngaApi = {
       query: { __lib: 'message', __act: 'message', act: 'new', __output: 11, __inchst: 'UTF8' },
       form: {
         to: params.to.trim(),
-        subject: params.subject.trim(),
-        content: params.content.trim(),
+        subject: encodeAstralCharsAsEntities(params.subject.trim()),
+        content: encodeAstralCharsAsEntities(params.content.trim()),
         __inchst: 'UTF8',
       },
       session: params.session,
@@ -2869,8 +3636,8 @@ export const ngaApi = {
       query: { __lib: 'message', __act: 'message', act: 'reply', __output: 11, __inchst: 'UTF8' },
       form: {
         mid: params.mid,
-        subject: params.subject || '',
-        content: params.content.trim(),
+        subject: encodeAstralCharsAsEntities(params.subject || ''),
+        content: encodeAstralCharsAsEntities(params.content.trim()),
         __inchst: 'UTF8',
       },
       session: params.session,
@@ -2900,21 +3667,22 @@ export const ngaApi = {
     const u = Array.isArray(data)
       ? (data[0] as Record<string, unknown>)
       : ((data?.['0'] || data) as Record<string, unknown>);
-    if (!u || !u.uid) return null;
+    const uidNum = toOptionalNumber(u?.uid);
+    if (!u || !uidNum) return null;
     return {
-      uid: Number(u.uid),
-      username: getAnonyName(String(u.username || `UID:${u.uid}`)).displayName,
+      uid: uidNum,
+      username: getAnonyName(String(u.username || `UID:${uidNum}`)).displayName || `UID:${uidNum}`,
       group: u.group ? unescapeNgaHtml(String(u.group)) : undefined,
       avatar: resolveAvatarUrl(u.avatar),
-      rvrc: typeof u.rvrc === 'number' ? u.rvrc : undefined,
-      money: typeof u.money === 'number' ? u.money : undefined,
-      fame: typeof u.fame === 'number' ? u.fame : undefined,
-      posts: typeof u.posts === 'number' ? u.posts : undefined,
-      regdate: typeof u.regdate === 'number' ? u.regdate : undefined,
+      rvrc: toOptionalNumber(u.rvrc),
+      money: toOptionalNumber(u.money),
+      fame: toOptionalNumber(u.fame),
+      posts: toOptionalNumber(u.posts),
+      regdate: toOptionalNumber(u.regdate),
       ipLoc: u.ipLoc ? unescapeNgaHtml(String(u.ipLoc)) : undefined,
       sign: u.sign ? unescapeNgaHtml(String(u.sign)) : undefined,
       honor: u.honor ? unescapeNgaHtml(String(u.honor)) : undefined,
-      muteTime: Number(u.muteTime ?? u.mute_time ?? 0) || 0,
+      muteTime: toOptionalNumber(u.muteTime ?? u.mute_time) ?? 0,
     };
   },
 
@@ -3070,6 +3838,7 @@ export const ngaApi = {
     fid?: string | number;
     tid?: number;
     pid?: number;
+    signal?: AbortSignal;
   }): Promise<{ auth: string; attachUrl: string; fid: string }> {
     const payload = await requestNga('/post.php', {
       method: 'GET',
@@ -3081,18 +3850,25 @@ export const ngaApi = {
         lite: 'js',
       },
       session: params.session,
+      signal: params.signal,
     });
     const data = (payload.data || payload) as Record<string, unknown>;
     const auth = String(data.auth || '');
-    const rawAttachUrl = String(data.attach_url || 'https://img.nga.cn/attach.php');
-    const resolvedAttachUrl = rawAttachUrl.startsWith('/')
-      ? `${NGA_BASE_URL}${rawAttachUrl}`
-      : normalizeNgaImageHost(upgradeToHttps(rawAttachUrl));
+    const rawAttachUrl = String(data.attach_url || 'https://img.nga.cn/attach.php').trim();
+    let resolvedAttachUrl: string;
+    if (rawAttachUrl.startsWith('//')) {
+      resolvedAttachUrl = normalizeNgaImageHost(`https:${rawAttachUrl}`);
+    } else if (rawAttachUrl.startsWith('/')) {
+      resolvedAttachUrl = `${NGA_BASE_URL}${rawAttachUrl}`;
+    } else {
+      resolvedAttachUrl = normalizeNgaImageHost(upgradeToHttps(rawAttachUrl));
+    }
+    const safeAttachUrl = assertSafeNgaUploadUrl(resolvedAttachUrl);
     const fid = String(data.fid ?? params.fid ?? '');
     if (!auth) {
       throw new NgaApiError('未能获取图片上传凭证，请确认已登录并具有该版面发帖权限');
     }
-    return { auth, attachUrl: resolvedAttachUrl, fid };
+    return { auth, attachUrl: safeAttachUrl, fid };
   },
 
   async uploadAttachment(params: {
@@ -3105,20 +3881,43 @@ export const ngaApi = {
     mimeType?: string;
     base64Data?: string | null;
     autoSize?: boolean;
+    signal?: AbortSignal;
   }): Promise<NgaUploadedAttachment> {
+    // Strictly validate upload destination BEFORE sending credentials / Cookie
+    const safeAttachUrl = assertSafeNgaUploadUrl(params.attachUrl);
     const cookie = buildCookieHeader(params.session, cachedGuestJs);
     let fileBytes: Uint8Array;
     if (params.base64Data) {
+      const approxBytes = Math.ceil((params.base64Data.length * 3) / 4);
+      if (approxBytes > MAX_UPLOAD_BYTES + 1024) {
+        throw new NgaApiError('图片体积超过 15MB 上限，请压缩后再上传');
+      }
       const buf = Buffer.from(params.base64Data, 'base64');
       fileBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
     } else {
-      const localResp = await fetch(params.fileUri);
-      const ab = await localResp.arrayBuffer();
+      const { buffer: ab } = await fetchBufferWithTimeout(
+        params.fileUri,
+        {},
+        UPLOAD_REQUEST_TIMEOUT_MS,
+        params.signal,
+        (localResp) => {
+          if (!localResp.ok) {
+            throw new NgaApiError(`读取本地图片失败 (HTTP ${localResp.status})`);
+          }
+          const contentLen = Number(localResp.headers.get('content-length') || 0);
+          if (Number.isFinite(contentLen) && contentLen > MAX_UPLOAD_BYTES) {
+            throw new NgaApiError('图片体积超过 15MB 上限，请压缩后再上传');
+          }
+        }
+      );
       fileBytes = new Uint8Array(ab);
     }
 
     if (fileBytes.byteLength === 0) {
       throw new NgaApiError('未能读取到图片数据，请重新选择图片');
+    }
+    if (fileBytes.byteLength > MAX_UPLOAD_BYTES) {
+      throw new NgaApiError('图片体积超过 15MB 上限，请压缩后再上传');
     }
 
     const multipart = buildMultipartUploadBody(
@@ -3130,7 +3929,7 @@ export const ngaApi = {
         origin_domain: 'bbs.nga.cn',
         lite: 'js',
         __output: '8',
-        attachment_file1_url_utf8_name: encodeURIComponent(params.fileName),
+        attachment_file1_url_utf8_name: encodeURIComponent(stripLoneSurrogates(params.fileName)),
         attachment_file1_dscp: '',
         attachment_file1_img: '1',
         attachment_file1_auto_size: params.autoSize === false ? '' : '1',
@@ -3151,14 +3950,28 @@ export const ngaApi = {
     };
     if (cookie) headers.Cookie = cookie;
 
-    const res = await fetch(params.attachUrl, {
-      method: 'POST',
-      headers,
-      body: multipart.body as unknown as BodyInit,
-      credentials: 'omit',
-    });
-    const buffer = await res.arrayBuffer();
-    const rawText = decodeNgaBuffer(buffer, res.headers.get('content-type'));
+    const { buffer, headers: respHeaders, ok, status } = await fetchBufferWithTimeout(
+      safeAttachUrl,
+      {
+        method: 'POST',
+        headers,
+        body: multipart.body as unknown as BodyInit,
+        credentials: 'omit',
+      },
+      UPLOAD_REQUEST_TIMEOUT_MS,
+      params.signal
+    );
+    const rawText = decodeNgaBuffer(buffer, respHeaders.get('content-type'));
+    if (!ok) {
+      try {
+        const parsed = parseNgaJson<Record<string, unknown>>(rawText);
+        const apiErr = extractApiError(parsed);
+        if (apiErr) throw apiErr;
+      } catch (e) {
+        if (e instanceof NgaApiError) throw e;
+      }
+      throw new NgaApiError(`图片上传失败 (HTTP ${status})`, { code: status });
+    }
     return parseUploadAttachmentResponse(rawText);
   },
 
@@ -3172,6 +3985,7 @@ export const ngaApi = {
     content: string;
     attachments?: string;
     attachmentsCheck?: string;
+    signal?: AbortSignal;
   }): Promise<{ message: string; tid?: number; pid?: number }> {
     const payload = await requestNga('/post.php', {
       method: 'POST',
@@ -3185,23 +3999,66 @@ export const ngaApi = {
         fid: params.fid,
         tid: params.tid,
         pid: params.pid,
-        post_subject: params.subject || '',
-        post_content: params.content,
+        post_subject: encodeAstralCharsAsEntities(params.subject || ''),
+        post_content: encodeAstralCharsAsEntities(params.content),
         attachments: params.attachments || undefined,
         attachments_check: params.attachmentsCheck || undefined,
         __inchst: 'UTF8',
       },
       session: params.session,
+      signal: params.signal,
     });
 
-    const data = (payload.data || {}) as Record<string, unknown>;
-    const msg = data.__MESSAGE as Record<string, unknown> | undefined;
-    const textMsg =
-      (msg && typeof msg['1'] === 'string' && msg['1']) || '操作已提交';
+    const data = (
+      payload.data && typeof payload.data === 'object' ? payload.data : {}
+    ) as Record<string, unknown>;
+    const msg =
+      data.__MESSAGE && typeof data.__MESSAGE === 'object'
+        ? (data.__MESSAGE as Record<string, unknown>)
+        : undefined;
+    const rawMsgText =
+      (msg && typeof msg['1'] === 'string' && msg['1'].trim()) ||
+      (typeof data['0'] === 'string' && data['0'].trim()) ||
+      (typeof payload.msg === 'string' && payload.msg.trim()) ||
+      '';
+
+    if (rawMsgText && NGA_FAILURE_HINT_RE.test(rawMsgText)) {
+      throw new NgaApiError(unescapeNgaHtml(rawMsgText));
+    }
+
+    const redirectInfo = extractPostSuccessRedirect(data, msg);
+    const tidNum =
+      parsePositiveIntId(data.tid) ??
+      parsePositiveIntId(msg?.['6']) ??
+      redirectInfo?.tid;
+    const pidNum =
+      parsePositiveIntId(data.pid) ??
+      parsePositiveIntId(msg?.['7']) ??
+      redirectInfo?.pid;
+
+    const hasSuccessMessage = Boolean(rawMsgText && NGA_SUCCESS_MESSAGE_RE.test(rawMsgText));
+    const hasNewTid =
+      tidNum !== undefined && (params.tid === undefined || tidNum !== params.tid);
+    const hasNewPid =
+      pidNum !== undefined && (params.pid === undefined || pidNum !== params.pid);
+    const hasValidNewId =
+      params.action === 'new'
+        ? tidNum !== undefined || pidNum !== undefined
+        : hasNewPid || hasNewTid;
+    const hasSuccessRedirect = Boolean(redirectInfo);
+
+    if (!hasSuccessMessage && !hasValidNewId && !hasSuccessRedirect) {
+      throw new NgaApiError(
+        rawMsgText
+          ? unescapeNgaHtml(rawMsgText)
+          : '未收到 NGA 发帖成功回执，请检查是否发送成功'
+      );
+    }
+
     return {
-      message: unescapeNgaHtml(textMsg),
-      tid: data.tid ? Number(data.tid) : undefined,
-      pid: data.pid ? Number(data.pid) : undefined,
+      message: unescapeNgaHtml(rawMsgText || '发表成功'),
+      tid: tidNum,
+      pid: pidNum,
     };
   },
 };

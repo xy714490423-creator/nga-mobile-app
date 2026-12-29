@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
 import { useRouter } from 'expo-router';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View, type ImageStyle, type StyleProp } from 'react-native';
 
 import { getCardShadow, getTextOutlineStyle } from '../constants/ngaTheme';
@@ -38,7 +38,21 @@ function ThreadPreviewThumb({
     return base;
   }, [url]);
   const [idx, setIdx] = useState(0);
-  const current = candidates[idx];
+  const [trackedUrl, setTrackedUrl] = useState(url);
+
+  if (trackedUrl !== url) {
+    setTrackedUrl(url);
+    if (idx !== 0) {
+      setIdx(0);
+    }
+  }
+
+  useEffect(() => {
+    setIdx(0);
+  }, [url]);
+
+  const effectiveIdx = trackedUrl === url ? idx : 0;
+  const current = candidates[effectiveIdx];
   if (!current) return null;
   return (
     <ExpoImage
@@ -48,9 +62,7 @@ function ThreadPreviewThumb({
       cachePolicy="memory-disk"
       transition={100}
       onError={() => {
-        if (idx + 1 < candidates.length) {
-          setIdx((n) => n + 1);
-        }
+        setIdx((n) => (n + 1 < candidates.length ? n + 1 : candidates.length));
       }}
     />
   );
@@ -66,7 +78,7 @@ interface ThreadRowProps {
   removeLabel?: string;
 }
 
-export function ThreadRow({
+export const ThreadRow = React.memo(function ThreadRow({
   item,
   timeMode = 'lastpost',
   forumName,
@@ -380,7 +392,7 @@ export function ThreadRow({
       </View>
     </Pressable>
   );
-}
+});
 
 const styles = StyleSheet.create({
   row: {

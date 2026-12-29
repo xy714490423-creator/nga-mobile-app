@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Image as RNImage,
   Linking,
@@ -14,17 +14,26 @@ import {
 
 import { getTextOutlineStyle } from '../constants/ngaTheme';
 import { useApp } from '../context/AppContext';
-import { parseBbCode, parseNgaInternalLink, type BbNode } from '../services/bbcodeParser';
-import { resolveImageCandidates } from '../services/ngaJson';
+import {
+  bbCodeToPlainPreview,
+  parseBbCode,
+  parseNgaInternalLink,
+  type BbNode,
+} from '../services/bbcodeParser';
+import { isSafeHttpUrl, resolveImageCandidates } from '../services/ngaJson';
 
 interface BBCodeRendererProps {
   content: string;
+  parsedNodes?: BbNode[];
   attachBaseUrl?: string;
   onImagePress?: (url: string) => void;
   onThreadPress?: (tid: number, pid?: number) => void;
   onBoardPress?: (fid: string, stid?: string, label?: string) => void;
   compact?: boolean;
 }
+
+const MIN_BB_FONT_SIZE = 10;
+const MAX_BB_FONT_SIZE = 32;
 
 const BLOCK_NODE_TYPES = new Set<BbNode['type']>([
   'hr',
@@ -39,6 +48,78 @@ const BLOCK_NODE_TYPES = new Set<BbNode['type']>([
   'align',
 ]);
 
+function normalizeSafeExternalHttpUrl(rawHref: string): string | null {
+  const trimmed = (rawHref || '').trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+
+  let candidate: string;
+  if (/^https?:\/\//i.test(trimmed)) {
+    candidate = trimmed.replace(
+      /^(https?):\/\//i,
+      (_, proto: string) => `${proto.toLowerCase()}://`
+    );
+  } else if (trimmed.startsWith('//')) {
+    if (trimmed.startsWith('///')) return null;
+    candidate = `https:${trimmed}`;
+  } else if (trimmed.startsWith('/')) {
+    candidate = `https://bbs.nga.cn${trimmed}`;
+  } else {
+    // Reject explicit non-http(s) URI schemes (intent:, file:, tel:, javascript:, httpcustom:, etc.)
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      return null;
+    }
+    candidate = `https://${trimmed}`;
+  }
+
+  if (!/^https?:\/\//i.test(candidate) || !isSafeHttpUrl(candidate)) {
+    return null;
+  }
+  return candidate;
+}
+
+function openSafeExternalUrl(rawUrl: string): void {
+  const trimmed = (rawUrl || '').trim();
+  if (!/^https?:\/\//i.test(trimmed)) return;
+  const normalized = trimmed.replace(
+    /^(https?):\/\//i,
+    (_, proto: string) => `${proto.toLowerCase()}://`
+  );
+  if (!isSafeHttpUrl(normalized)) return;
+  Linking.openURL(normalized).catch(() => undefined);
+}
+
+class BbCodeErrorBoundary extends React.Component<
+  { fallbackText: string; textColor: string; children: React.ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidUpdate(prevProps: { fallbackText: string }) {
+    if (this.state.hasError && prevProps.fallbackText !== this.props.fallbackText) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      const safeText =
+        bbCodeToPlainPreview(this.props.fallbackText, 1200) || this.props.fallbackText;
+      return (
+        <View style={styles.root}>
+          <Text selectable style={{ color: this.props.textColor, fontSize: 14, lineHeight: 21 }}>
+            {safeText}
+          </Text>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function SmileInline({
   url,
   label,
@@ -49,6 +130,11 @@ function SmileInline({
   textColor: string;
 }) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [url]);
+
   if (failed) {
     return <Text style={{ color: textColor, fontSize: 13 }}>[{label}]</Text>;
   }
@@ -68,12 +154,14 @@ function CollapseBlock({
   onImagePress,
   onThreadPress,
   onBoardPress,
+  compact,
 }: {
   title: string;
   childrenNodes: BbNode[];
   onImagePress?: (url: string) => void;
   onThreadPress?: (tid: number, pid?: number) => void;
   onBoardPress?: (fid: string, stid?: string, label?: string) => void;
+  compact?: boolean;
 }) {
   const { palette } = useApp();
   const [expanded, setExpanded] = useState(false);
@@ -105,6 +193,7 @@ function CollapseBlock({
             onImagePress={onImagePress}
             onThreadPress={onThreadPress}
             onBoardPress={onBoardPress}
+            compact={compact}
           />
         </View>
       ) : null}
@@ -126,7 +215,22 @@ export function PostImageBlock({
   const [failed, setFailed] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
 
+  useEffect(() => {
+    setCandidateIdx(0);
+    setRatio(1.5);
+    setFailed(false);
+  }, [url]);
+
   const activeSource = candidates[candidateIdx] || { uri: url };
+  const safeOriginalUrl = useMemo(() => {
+    const target = (activeSource.uri || url || '').trim();
+    if (!/^https?:\/\//i.test(target)) return null;
+    const normalized = target.replace(
+      /^(https?):\/\//i,
+      (_, proto: string) => `${proto.toLowerCase()}://`
+    );
+    return isSafeHttpUrl(normalized) ? normalized : null;
+  }, [activeSource.uri, url]);
 
   if (failed || !activeSource.uri) {
     return (
@@ -156,16 +260,18 @@ export function PostImageBlock({
             图片加载失败，点此重试
           </Text>
         </Pressable>
-        <Pressable onPress={() => Linking.openURL(activeSource.uri || url).catch(() => undefined)} hitSlop={8}>
-          <Text
-            style={[
-              { color: palette.link, fontSize: 12, fontWeight: '600' },
-              getTextOutlineStyle(palette, 'subtle'),
-            ]}
-          >
-            原图
-          </Text>
-        </Pressable>
+        {safeOriginalUrl ? (
+          <Pressable onPress={() => openSafeExternalUrl(safeOriginalUrl)} hitSlop={8}>
+            <Text
+              style={[
+                { color: palette.link, fontSize: 12, fontWeight: '600' },
+                getTextOutlineStyle(palette, 'subtle'),
+              ]}
+            >
+              原图
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
     );
   }
@@ -231,11 +337,8 @@ function handleHrefPress(
     onBoardPress(internal.fid || '0', internal.stid, label);
     return;
   }
-  const normalized = href.startsWith('http')
-    ? href
-    : href.startsWith('/')
-      ? `https://bbs.nga.cn${href}`
-      : `https://${href}`;
+  const normalized = normalizeSafeExternalHttpUrl(href);
+  if (!normalized) return;
   Linking.openURL(normalized).catch(() => undefined);
 }
 
@@ -311,11 +414,22 @@ function renderInlineNode(
       );
     case 'size': {
       const baseSize = inheritedStyle.fontSize || 15;
-      const fontSize = Math.round(baseSize * node.scale);
+      const fontSize = Math.max(
+        MIN_BB_FONT_SIZE,
+        Math.min(MAX_BB_FONT_SIZE, Math.round(baseSize * node.scale))
+      );
+      const lineHeight = Math.round(fontSize * 1.48);
       return (
-        <Text key={key} style={[inheritedStyle, { fontSize, lineHeight: Math.round(fontSize * 1.48) }]}>
+        <Text key={key} style={[inheritedStyle, { fontSize, lineHeight }]}>
           {node.children.map((c, idx) =>
-            renderInlineNode(c, `${key}_${idx}`, { ...inheritedStyle, fontSize }, palette, onThreadPress, onBoardPress)
+            renderInlineNode(
+              c,
+              `${key}_${idx}`,
+              { ...inheritedStyle, fontSize, lineHeight },
+              palette,
+              onThreadPress,
+              onBoardPress
+            )
           )}
         </Text>
       );
@@ -443,7 +557,39 @@ function BbNodeList({
 
     flushInline(`pre_${idx}`);
 
-    // Unwrap inline wrapper containing block nodes (e.g. [b][quote]...[/quote][/b])
+    // Preserve outer link clickability for [url] wrapping block nodes (e.g. [url=...][img]...[/img][/url])
+    if (node.type === 'url') {
+      const linkLabel = extractPlainLabel(node.children);
+      const onUrlPress = () =>
+        handleHrefPress(node.href, onThreadPress, onBoardPress, linkLabel);
+      elements.push(
+        <Pressable
+          key={`urlwrap_${idx}`}
+          onPress={onUrlPress}
+          style={({ pressed }) => [styles.urlBlockWrap, { opacity: pressed ? 0.84 : 1 }]}
+        >
+          <BbNodeList
+            nodes={node.children}
+            onImagePress={onUrlPress}
+            onThreadPress={onThreadPress}
+            onBoardPress={onBoardPress}
+            compact={compact}
+          />
+          <View style={styles.urlBlockHint}>
+            <Ionicons name="link-outline" size={12} color={palette.link} />
+            <Text
+              style={[styles.urlBlockHintText, { color: palette.link }]}
+              numberOfLines={1}
+            >
+              {linkLabel || node.href}
+            </Text>
+          </View>
+        </Pressable>
+      );
+      return;
+    }
+
+    // Unwrap other inline wrappers containing block nodes (e.g. [b][quote]...[/quote][/b])
     if (!BLOCK_NODE_TYPES.has(node.type) && 'children' in node) {
       elements.push(
         <BbNodeList
@@ -464,24 +610,50 @@ function BbNodeList({
           <View key={`hr_${idx}`} style={[styles.hr, { backgroundColor: palette.border }]} />
         );
         break;
-      case 'heading':
+      case 'heading': {
+        const headingHasBlock = node.children.some(hasNestedBlock);
         elements.push(
           <View key={`h_${idx}`} style={[styles.headingBox, { borderBottomColor: palette.accent }]}>
-            <Text style={[styles.headingText, { color: palette.text, fontSize: Math.round(16 * fontScale * 10) / 10, lineHeight: Math.round(23 * fontScale * 10) / 10 }]}>
-              {node.children.map((c, ci) =>
-                renderInlineNode(
-                  c,
-                  `h_${idx}_${ci}`,
-                  { ...baseTextStyle, fontSize: Math.round(16 * fontScale * 10) / 10, fontWeight: '700' },
-                  palette,
-                  onThreadPress,
-                  onBoardPress
-                )
-              )}
-            </Text>
+            {headingHasBlock ? (
+              <BbNodeList
+                nodes={node.children}
+                onImagePress={onImagePress}
+                onThreadPress={onThreadPress}
+                onBoardPress={onBoardPress}
+                compact={compact}
+              />
+            ) : (
+              <Text
+                selectable
+                style={[
+                  styles.headingText,
+                  {
+                    color: palette.text,
+                    fontSize: Math.round(16 * fontScale * 10) / 10,
+                    lineHeight: Math.round(23 * fontScale * 10) / 10,
+                  },
+                ]}
+              >
+                {node.children.map((c, ci) =>
+                  renderInlineNode(
+                    c,
+                    `h_${idx}_${ci}`,
+                    {
+                      ...baseTextStyle,
+                      fontSize: Math.round(16 * fontScale * 10) / 10,
+                      fontWeight: '700',
+                    },
+                    palette,
+                    onThreadPress,
+                    onBoardPress
+                  )
+                )}
+              </Text>
+            )}
           </View>
         );
         break;
+      }
       case 'replyHeader':
         elements.push(
           <Pressable
@@ -530,6 +702,7 @@ function BbNodeList({
             onImagePress={onImagePress}
             onThreadPress={onThreadPress}
             onBoardPress={onBoardPress}
+            compact={compact}
           />
         );
         break;
@@ -696,24 +869,32 @@ function BbNodeList({
 
 export function BBCodeRenderer({
   content,
+  parsedNodes,
   attachBaseUrl,
   onImagePress,
   onThreadPress,
   onBoardPress,
   compact,
 }: BBCodeRendererProps) {
-  const nodes = useMemo(
-    () => parseBbCode(content, attachBaseUrl),
-    [content, attachBaseUrl]
-  );
+  const { palette } = useApp();
+  const nodes = useMemo(() => {
+    if (parsedNodes) return parsedNodes;
+    try {
+      return parseBbCode(content, attachBaseUrl);
+    } catch {
+      return [{ type: 'text', text: content } as BbNode];
+    }
+  }, [parsedNodes, content, attachBaseUrl]);
   return (
-    <BbNodeList
-      nodes={nodes}
-      onImagePress={onImagePress}
-      onThreadPress={onThreadPress}
-      onBoardPress={onBoardPress}
-      compact={compact}
-    />
+    <BbCodeErrorBoundary fallbackText={content} textColor={palette.text}>
+      <BbNodeList
+        nodes={nodes}
+        onImagePress={onImagePress}
+        onThreadPress={onThreadPress}
+        onBoardPress={onBoardPress}
+        compact={compact}
+      />
+    </BbCodeErrorBoundary>
   );
 }
 
@@ -845,5 +1026,18 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7,
     paddingVertical: 7,
     justifyContent: 'center',
+  },
+  urlBlockWrap: {
+    gap: 4,
+  },
+  urlBlockHint: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  urlBlockHintText: {
+    fontSize: 11.5,
+    textDecorationLine: 'underline',
+    flexShrink: 1,
   },
 });

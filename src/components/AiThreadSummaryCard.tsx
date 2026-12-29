@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
@@ -44,7 +44,11 @@ export function AiThreadSummaryCard({
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
   const [tab, setTab] = useState<SummaryTab>('summary');
 
-  if (!visible) return null;
+  useEffect(() => {
+    setTab('summary');
+  }, [data]);
+
+  if (!visible || (!loading && !error && !data)) return null;
 
   const latencySec =
     data?.latencyMs && data.latencyMs > 0 ? ` · ${(data.latencyMs / 1000).toFixed(1)}s` : '';
@@ -195,10 +199,22 @@ export function AiThreadSummaryCard({
                         {b.floors.map((fl) => (
                           <Pressable
                             key={`fl_${idx}_${fl}`}
-                            onPress={() => onJumpFloor?.(fl)}
-                            style={[styles.floorChip, { backgroundColor: palette.accentSoft }]}
+                            disabled={!onJumpFloor}
+                            onPress={onJumpFloor ? () => onJumpFloor(fl) : undefined}
+                            style={[
+                              styles.floorChip,
+                              {
+                                backgroundColor: onJumpFloor ? palette.accentSoft : palette.surfaceAlt,
+                                opacity: onJumpFloor ? 1 : 0.75,
+                              },
+                            ]}
                           >
-                            <Text style={[styles.floorChipText, { color: palette.accent }]}>
+                            <Text
+                              style={[
+                                styles.floorChipText,
+                                { color: onJumpFloor ? palette.accent : palette.textMuted },
+                              ]}
+                            >
                               {fl === 0 ? '主楼' : `#${fl}`}
                             </Text>
                           </Pressable>
@@ -219,6 +235,10 @@ export function AiThreadSummaryCard({
                 data.stances.map((st, idx) => {
                   const barColor =
                     idx === 0 ? palette.accent : idx === 1 ? palette.gold : palette.textMuted;
+                  const safePercent = Number.isFinite(st.percent)
+                    ? Math.max(0, Math.min(100, st.percent))
+                    : 0;
+                  const barWidthPct = safePercent === 0 ? 0 : Math.max(4, safePercent);
                   return (
                     <View key={`st_${idx}`} style={styles.stanceItem}>
                       <View style={styles.stanceTop}>
@@ -228,13 +248,13 @@ export function AiThreadSummaryCard({
                         >
                           {st.label}
                         </Text>
-                        <Text style={[styles.stancePct, { color: barColor }]}>{st.percent}%</Text>
+                        <Text style={[styles.stancePct, { color: barColor }]}>{safePercent}%</Text>
                       </View>
                       <View style={[styles.barTrack, { backgroundColor: palette.surfaceAlt }]}>
                         <View
                           style={[
                             styles.barFill,
-                            { width: `${Math.max(4, Math.min(100, st.percent))}%`, backgroundColor: barColor },
+                            { width: `${barWidthPct}%`, backgroundColor: barColor },
                           ]}
                         />
                       </View>

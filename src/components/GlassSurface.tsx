@@ -1,5 +1,5 @@
 import React from 'react';
-import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Platform, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { getCardShadow } from '@/constants/ngaTheme';
 import { useApp } from '@/context/AppContext';
@@ -36,12 +36,17 @@ export function GlassSurface({
     variant === 'card' ? palette.border : palette.isDark ? palette.glassBorder : palette.glassRim;
 
   const shadowLevel = variant === 'dock' || variant === 'floating' ? 'glass' : 'sm';
+  const rawShadow = getCardShadow(palette, shadowLevel);
+  const outerShadow =
+    Platform.OS === 'android' && variant === 'floating'
+      ? { ...rawShadow, elevation: 0 }
+      : rawShadow;
 
   return (
     <View
       style={[
         styles.outer,
-        getCardShadow(palette, shadowLevel),
+        outerShadow,
         {
           borderRadius,
           backgroundColor: bg,

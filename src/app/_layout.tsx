@@ -18,6 +18,7 @@ import {
 } from '@/services/deepLinkState';
 import type { NgaShareTarget } from '@/services/ngaJson';
 import {
+  clearPendingIncomingShareNative,
   consumeIncomingShareNative,
   getClipboardTextNative,
   getLastSelfCopiedText,
@@ -43,6 +44,28 @@ function RootNavigator() {
   const insets = useSafeAreaInsets();
   const [clipPrompt, setClipPrompt] = useState<ClipboardBannerPrompt | null>(null);
   const dismissedClipboardSetRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  const prevAppStateRef = useRef(AppState.currentState);
+  const clipCheckingRef = useRef(false);
+  const lastClipboardCheckAtRef = useRef(0);
+  const lastInspectedClipRef = useRef('');
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const rememberDismissedClip = useCallback((...keys: string[]) => {
+    const set = dismissedClipboardSetRef.current;
+    if (set.size > 100) {
+      set.clear();
+    }
+    for (const k of keys) {
+      if (k) set.add(k);
+    }
+  }, []);
 
   const openInternalRoute = useCallback(
     (route: string) => {
@@ -56,30 +79,48 @@ function RootNavigator() {
     (payload: string) => {
       const resolved = resolveIncomingNgaTarget(payload);
       if (resolved) {
-        dismissedClipboardSetRef.current.add(payload.trim());
-        dismissedClipboardSetRef.current.add(resolved.route);
+        rememberDismissedClip(payload.trim(), resolved.route);
         setClipPrompt(null);
         openInternalRoute(resolved.route);
       }
     },
-    [openInternalRoute]
+    [openInternalRoute, rememberDismissedClip]
   );
 
-  const inspectClipboardForShareLink = useCallback(async () => {
-    const clip = (await getClipboardTextNative()).trim();
-    if (!clip || clip.length < 10) return;
-    if (clip === getLastSelfCopiedText()) return;
-    if (dismissedClipboardSetRef.current.has(clip)) return;
+  const inspectClipboardForShareLink = useCallback(async (force = false) => {
+    if (!mountedRef.current || clipCheckingRef.current) return;
+    const now = Date.now();
+    if (!force && now - lastClipboardCheckAtRef.current < 4000) return;
 
-    const resolved = resolveIncomingNgaTarget(clip);
-    if (!resolved) return;
-    if (dismissedClipboardSetRef.current.has(resolved.route)) return;
+    clipCheckingRef.current = true;
+    lastClipboardCheckAtRef.current = now;
+    try {
+      const clip = (await getClipboardTextNative()).trim();
+      if (!mountedRef.current) return;
+      if (!clip || clip.length < 10) return;
+      if (clip === getLastSelfCopiedText()) return;
+      if (clip === lastInspectedClipRef.current) return;
+      lastInspectedClipRef.current = clip;
 
-    setClipPrompt({
-      rawKey: clip,
-      label: formatNgaBannerLabel(resolved.target),
-      route: resolved.route,
-    });
+      if (dismissedClipboardSetRef.current.has(clip)) return;
+
+      const resolved = resolveIncomingNgaTarget(clip);
+      if (!resolved) return;
+      if (dismissedClipboardSetRef.current.has(resolved.route)) return;
+
+      setClipPrompt((prev) => {
+        if (prev && (prev.rawKey === clip || prev.route === resolved.route)) {
+          return prev;
+        }
+        return {
+          rawKey: clip,
+          label: formatNgaBannerLabel(resolved.target),
+          route: resolved.route,
+        };
+      });
+    } finally {
+      clipCheckingRef.current = false;
+    }
   }, []);
 
   useEffect(() => {
@@ -99,25 +140,33 @@ function RootNavigator() {
           handleIncomingShareText(initial);
           return;
         }
-        return inspectClipboardForShareLink();
+        return inspectClipboardForShareLink(true);
       })
       .catch(() => undefined);
 
     const unsubShare = subscribeIncomingShare((payload) => {
-      if (mounted && payload) {
-        handleIncomingShareText(payload);
-      }
+      if (!mounted || !payload) return;
+      handleIncomingShareText(payload);
+      clearPendingIncomingShareNative().catch(() => undefined);
     });
 
     const appStateSub = AppState.addEventListener('change', (nextState) => {
+      const prevState = prevAppStateRef.current;
+      prevAppStateRef.current = nextState;
       if (nextState === 'active' && mounted) {
+        const cameFromBackground = prevState === 'background';
         consumeIncomingShareNative()
           .then((pending) => {
+            if (!mounted) return;
             if (pending) {
               handleIncomingShareText(pending);
               return;
             }
-            return inspectClipboardForShareLink();
+            // Only read clipboard when genuinely returning from another app in background,
+            // avoiding repeated OS clipboard privacy toasts on inactive->active transitions.
+            if (cameFromBackground) {
+              return inspectClipboardForShareLink(false);
+            }
           })
           .catch(() => undefined);
       }
@@ -175,8 +224,7 @@ function RootNavigator() {
             </Text>
             <Pressable
               onPress={() => {
-                dismissedClipboardSetRef.current.add(clipPrompt.rawKey);
-                dismissedClipboardSetRef.current.add(clipPrompt.route);
+                rememberDismissedClip(clipPrompt.rawKey, clipPrompt.route);
                 const targetRoute = clipPrompt.route;
                 setClipPrompt(null);
                 openInternalRoute(targetRoute);
@@ -189,8 +237,7 @@ function RootNavigator() {
             </Pressable>
             <Pressable
               onPress={() => {
-                dismissedClipboardSetRef.current.add(clipPrompt.rawKey);
-                dismissedClipboardSetRef.current.add(clipPrompt.route);
+                rememberDismissedClip(clipPrompt.rawKey, clipPrompt.route);
                 setClipPrompt(null);
               }}
               hitSlop={10}

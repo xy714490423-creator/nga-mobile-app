@@ -1,8 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
-import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useRef, useState } from 'react';
+import { Stack, useLocalSearchParams, usePreventRemove, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -14,6 +14,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AiPolishBar } from '@/components/AiPolishBar';
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
@@ -25,6 +26,8 @@ import { bbCodeToPlainPreview } from '@/services/bbcodeParser';
 import { ngaApi, type NgaUploadedAttachment } from '@/services/ngaApi';
 import { ngaAlert } from '@/services/ngaDialog';
 
+const MAX_ATTACHMENTS = 10;
+
 const QUICK_TAGS = [
   { label: '加粗', snippet: '[b][/b]' },
   { label: '删除线', snippet: '[del][/del]' },
@@ -33,6 +36,17 @@ const QUICK_TAGS = [
   { label: '链接', snippet: '[url=https://][/url]' },
   { label: '图片URL', snippet: '[img][/img]' },
 ];
+
+type UploadedAttachmentItem = NgaUploadedAttachment & { localUri: string; id: string };
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeRelAttachUrl(url: string): string {
+  const cleaned = url.trim().replace(/^(?:\.\/|\/)+/, '');
+  return `./${cleaned}`;
+}
 
 export default function ComposeScreen() {
   const params = useLocalSearchParams<{
@@ -46,6 +60,7 @@ export default function ComposeScreen() {
     quoteContent?: string;
   }>();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { session, palette, notifyPostCreated } = useApp();
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
 
@@ -59,17 +74,102 @@ export default function ComposeScreen() {
   const [includeQuote, setIncludeQuote] = useState(Boolean(params.quoteContent && params.pid));
   const [showSmiles, setShowSmiles] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [uploadedAttachments, setUploadedAttachments] = useState<
-    Array<NgaUploadedAttachment & { localUri: string; id: string }>
-  >([]);
-  const attachAuthRef = useRef<{ auth: string; attachUrl: string; fid: string } | null>(null);
+  const [uploadedAttachments, setUploadedAttachments] = useState<UploadedAttachmentItem[]>([]);
 
-  const appendText = (snippet: string) => {
-    setContent((prev) => (prev ? `${prev}${snippet}` : snippet));
-  };
+  const attachAuthRef = useRef<{ auth: string; attachUrl: string; fid: string } | null>(null);
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+  const uploadingRef = useRef(false);
+  const submittedSuccessRef = useRef(false);
+  const discardDialogOpenRef = useRef(false);
+  const selectionRef = useRef<{ start: number; end: number } | null>(null);
+  const uploadedAttachmentsRef = useRef<UploadedAttachmentItem[]>(uploadedAttachments);
+  uploadedAttachmentsRef.current = uploadedAttachments;
+
+  const hasUnsavedDraft =
+    !submitted &&
+    (content.trim().length > 0 ||
+      (isNewThread && subject.trim().length > 0) ||
+      uploadedAttachments.length > 0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Warn user before leaving with an unsaved draft (header back / gesture / hardware back)
+  const disablePrevention = usePreventRemove(
+    !submitted && (submitting || uploading || hasUnsavedDraft),
+    ({ repeat }) => {
+      if (submittedSuccessRef.current || submittingRef.current || uploadingRef.current) return;
+      if (discardDialogOpenRef.current) return;
+      discardDialogOpenRef.current = true;
+      ngaAlert(
+        '放弃当前草稿？',
+        '你输入的内容或已上传图片尚未发布，离开页面将丢失当前编辑内容。',
+        [
+          {
+            text: '继续编辑',
+            style: 'cancel',
+            onPress: () => {
+              discardDialogOpenRef.current = false;
+            },
+          },
+          {
+            text: '放弃并返回',
+            style: 'destructive',
+            onPress: () => {
+              discardDialogOpenRef.current = false;
+              submittedSuccessRef.current = true;
+              setSubmitted(true);
+              disablePrevention();
+              repeat();
+            },
+          },
+        ],
+        {
+          onDismiss: () => {
+            discardDialogOpenRef.current = false;
+          },
+        }
+      );
+    }
+  );
+
+  const insertAtCursor = useCallback((snippet: string) => {
+    setContent((prev) => {
+      const sel = selectionRef.current;
+      if (!sel) {
+        const next = prev ? `${prev}${snippet}` : snippet;
+        const pos = next.length;
+        selectionRef.current = { start: pos, end: pos };
+        return next;
+      }
+      const start = Math.max(0, Math.min(prev.length, sel.start));
+      const end = Math.max(start, Math.min(prev.length, sel.end));
+      const closeIdx = snippet.indexOf('][/');
+      if (end > start && closeIdx > 0) {
+        const selectedText = prev.slice(start, end);
+        const wrapped =
+          snippet.slice(0, closeIdx + 1) + selectedText + snippet.slice(closeIdx + 1);
+        const next = prev.slice(0, start) + wrapped + prev.slice(end);
+        const nextCursor = start + wrapped.length;
+        selectionRef.current = { start: nextCursor, end: nextCursor };
+        return next;
+      }
+      const next = prev.slice(0, start) + snippet + prev.slice(end);
+      const nextCursor = start + snippet.length;
+      selectionRef.current = { start: nextCursor, end: nextCursor };
+      return next;
+    });
+  }, []);
 
   const handlePickAndUploadImages = async () => {
+    if (uploadingRef.current || submittingRef.current || submittedSuccessRef.current) return;
     if (!session) {
       ngaAlert('尚未登录', '上传图片需要先登录 NGA 账号。', [
         { text: '取消', style: 'cancel' },
@@ -78,24 +178,47 @@ export default function ComposeScreen() {
       return;
     }
 
+    const remainingBeforePick = MAX_ATTACHMENTS - uploadedAttachmentsRef.current.length;
+    if (remainingBeforePick <= 0) {
+      ngaAlert('已达图片上限', `单次最多上传 ${MAX_ATTACHMENTS} 张图片。`);
+      return;
+    }
+
+    uploadingRef.current = true;
+    let succeededInBatch = 0;
+
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!mountedRef.current) return;
       if (!perm.granted) {
         ngaAlert('需要相册权限', '请在系统设置中允许访问相册以选择并上传图片。');
+        return;
+      }
+
+      const remainingAfterPerm = MAX_ATTACHMENTS - uploadedAttachmentsRef.current.length;
+      if (remainingAfterPerm <= 0) {
+        ngaAlert('已达图片上限', `单次最多上传 ${MAX_ATTACHMENTS} 张图片。`);
         return;
       }
 
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
         allowsMultipleSelection: true,
-        selectionLimit: Math.max(1, 10 - uploadedAttachments.length),
+        selectionLimit: remainingAfterPerm,
         quality: 0.85,
         base64: true,
       });
 
-      if (result.canceled || !result.assets || result.assets.length === 0) {
+      if (!mountedRef.current || result.canceled || !result.assets || result.assets.length === 0) {
         return;
       }
+
+      const currentRemaining = MAX_ATTACHMENTS - uploadedAttachmentsRef.current.length;
+      if (currentRemaining <= 0) {
+        ngaAlert('已达图片上限', `单次最多上传 ${MAX_ATTACHMENTS} 张图片。`);
+        return;
+      }
+      const assetsToUpload = result.assets.slice(0, currentRemaining);
 
       setUploading(true);
 
@@ -109,13 +232,15 @@ export default function ComposeScreen() {
           pid: params.pid ? Number(params.pid) : undefined,
         });
       }
+      if (!mountedRef.current) return;
 
       const { auth, attachUrl, fid } = attachAuthRef.current;
-      const insertedTags: string[] = [];
-      const newlyUploaded: Array<NgaUploadedAttachment & { localUri: string; id: string }> = [];
 
-      for (let i = 0; i < result.assets.length; i++) {
-        const asset = result.assets[i];
+      for (let i = 0; i < assetsToUpload.length; i++) {
+        if (!mountedRef.current) return;
+        if (uploadedAttachmentsRef.current.length >= MAX_ATTACHMENTS) break;
+
+        const asset = assetsToUpload[i];
         const fallbackExt = asset.mimeType?.includes('png')
           ? 'png'
           : asset.mimeType?.includes('webp')
@@ -124,6 +249,7 @@ export default function ComposeScreen() {
               ? 'gif'
               : 'jpg';
         const fileName = asset.fileName || `nga_upload_${Date.now()}_${i}.${fallbackExt}`;
+
         const uploaded = await ngaApi.uploadAttachment({
           session,
           auth,
@@ -136,41 +262,82 @@ export default function ComposeScreen() {
           autoSize: true,
         });
 
-        newlyUploaded.push({
+        if (!mountedRef.current) return;
+
+        // Commit each image immediately so a later failure never discards already-uploaded attachments
+        const item: UploadedAttachmentItem = {
           ...uploaded,
           localUri: asset.uri,
           id: `${Date.now()}_${i}_${uploaded.url}`,
-        });
-        const relUrl = uploaded.url.startsWith('./')
-          ? uploaded.url
-          : `./${uploaded.url.replace(/^\/+/, '')}`;
-        insertedTags.push(`[img]${relUrl}[/img]`);
-      }
+        };
+        const nextList = [...uploadedAttachmentsRef.current, item];
+        uploadedAttachmentsRef.current = nextList;
+        setUploadedAttachments(nextList);
 
-      if (newlyUploaded.length > 0) {
-        setUploadedAttachments((prev) => [...prev, ...newlyUploaded]);
-        const block = insertedTags.join('\n');
-        setContent((prev) => (prev.trim() ? `${prev}\n${block}\n` : `${block}\n`));
+        const relUrl = normalizeRelAttachUrl(uploaded.url);
+        const tag = `[img]${relUrl}[/img]`;
+        setContent((prev) => {
+          const sel = selectionRef.current;
+          if (sel) {
+            const start = Math.max(0, Math.min(prev.length, sel.start));
+            const end = Math.max(start, Math.min(prev.length, sel.end));
+            const prefix = start > 0 && prev[start - 1] !== '\n' ? '\n' : '';
+            const inserted = `${prefix}${tag}\n`;
+            const next = prev.slice(0, start) + inserted + prev.slice(end);
+            const nextCursor = start + inserted.length;
+            selectionRef.current = { start: nextCursor, end: nextCursor };
+            return next;
+          }
+          const next = prev.trim() ? `${prev}\n${tag}\n` : `${tag}\n`;
+          const endPos = next.length;
+          selectionRef.current = { start: endPos, end: endPos };
+          return next;
+        });
+
+        succeededInBatch += 1;
       }
     } catch (err) {
       attachAuthRef.current = null;
-      ngaAlert(
-        '图片上传失败',
-        err instanceof Error ? err.message : '上传图片时出现问题，请稍后重试'
-      );
+      if (mountedRef.current) {
+        const errMsg = err instanceof Error ? err.message : '上传图片时出现问题，请稍后重试';
+        const detailMsg =
+          succeededInBatch > 0
+            ? `前 ${succeededInBatch} 张已成功添加，后续上传失败：${errMsg}`
+            : errMsg;
+        ngaAlert('图片上传失败', detailMsg);
+      }
     } finally {
-      setUploading(false);
+      uploadingRef.current = false;
+      if (mountedRef.current) {
+        setUploading(false);
+      }
     }
   };
 
-  const handleRemoveAttachment = (att: NgaUploadedAttachment & { localUri: string; id: string }) => {
-    setUploadedAttachments((prev) => prev.filter((item) => item.id !== att.id));
-    const relUrl = att.url.startsWith('./') ? att.url : `./${att.url.replace(/^\/+/, '')}`;
-    const tag = `[img]${relUrl}[/img]`;
-    setContent((prev) => prev.replace(tag, '').replace(/\n{3,}/g, '\n\n'));
+  const handleRemoveAttachment = (att: UploadedAttachmentItem) => {
+    if (submittingRef.current || submittedSuccessRef.current) return;
+    setUploadedAttachments((prev) => {
+      const next = prev.filter((item) => item.id !== att.id);
+      uploadedAttachmentsRef.current = next;
+      return next;
+    });
+    const barePath = att.url.trim().replace(/^(?:\.\/|\/)+/, '');
+    if (!barePath) return;
+    const tagRe = new RegExp(
+      `\\[img\\]\\s*(?:\\.\\/|\\/)?${escapeRegExp(barePath)}\\s*\\[\\/img\\]`,
+      'gi'
+    );
+    setContent((prev) =>
+      prev
+        .replace(tagRe, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .replace(/^\n+/, '')
+    );
   };
 
   const handleSubmit = async () => {
+    if (submittingRef.current || submittedSuccessRef.current) return;
+
     if (!session) {
       ngaAlert('尚未登录', '请先登录 NGA 账号再发帖或回帖。', [
         { text: '去登录', onPress: () => router.replace('/login') },
@@ -178,7 +345,7 @@ export default function ComposeScreen() {
       return;
     }
 
-    if (uploading) {
+    if (uploadingRef.current || uploading) {
       ngaAlert('请稍候', '图片正在上传中，上传完成后再发布哦。');
       return;
     }
@@ -188,15 +355,16 @@ export default function ComposeScreen() {
       return;
     }
 
-    if (!content.trim() && uploadedAttachments.length === 0) {
+    const currentAttachments = uploadedAttachmentsRef.current;
+    if (!content.trim() && currentAttachments.length === 0) {
       ngaAlert('缺少内容', '请输入回复正文或添加图片。');
       return;
     }
 
     let finalContent = content.trim();
-    if (!finalContent && uploadedAttachments.length > 0) {
-      finalContent = uploadedAttachments
-        .map((a) => `[img]./${a.url.replace(/^\.\//, '')}[/img]`)
+    if (!finalContent && currentAttachments.length > 0) {
+      finalContent = currentAttachments
+        .map((a) => `[img]${normalizeRelAttachUrl(a.url)}[/img]`)
         .join('\n');
     }
 
@@ -207,14 +375,15 @@ export default function ComposeScreen() {
     }
 
     const attachmentsStr =
-      uploadedAttachments.length > 0
-        ? `${uploadedAttachments.map((a) => a.attachments).join('\t')}\t`
+      currentAttachments.length > 0
+        ? `${currentAttachments.map((a) => a.attachments).join('\t')}\t`
         : undefined;
     const attachmentsCheckStr =
-      uploadedAttachments.length > 0
-        ? `${uploadedAttachments.map((a) => a.attachmentsCheck).join('\t')}\t`
+      currentAttachments.length > 0
+        ? `${currentAttachments.map((a) => a.attachmentsCheck).join('\t')}\t`
         : undefined;
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       await ngaApi.submitPost({
@@ -236,18 +405,33 @@ export default function ComposeScreen() {
         fid: params.fid,
       });
 
-      router.back();
+      submittedSuccessRef.current = true;
+      disablePrevention();
+      if (mountedRef.current) {
+        setSubmitted(true);
+        router.back();
+      }
     } catch (err) {
-      ngaAlert('发送失败', err instanceof Error ? err.message : '发帖请求失败，请稍后重试');
+      if (mountedRef.current) {
+        ngaAlert('发送失败', err instanceof Error ? err.message : '发帖请求失败，请稍后重试');
+      }
     } finally {
-      setSubmitting(false);
+      if (!submittedSuccessRef.current) {
+        submittingRef.current = false;
+        if (mountedRef.current) {
+          setSubmitting(false);
+        }
+      }
     }
   };
+
+  const atAttachmentLimit = uploadedAttachments.length >= MAX_ATTACHMENTS;
 
   return (
     <KeyboardAvoidingView
       style={[styles.container, { backgroundColor: 'transparent' }]}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 88 : 80}
     >
       <CatgirlBackdrop />
       <Stack.Screen
@@ -259,11 +443,14 @@ export default function ComposeScreen() {
               : '回复主题',
           headerRight: () => (
             <Pressable
-              disabled={submitting || uploading}
+              disabled={submitting || uploading || submitted}
               onPress={handleSubmit}
               style={[
                 styles.sendBtn,
-                { backgroundColor: palette.accent, opacity: submitting || uploading ? 0.6 : 1 },
+                {
+                  backgroundColor: palette.accent,
+                  opacity: submitting || uploading || submitted ? 0.6 : 1,
+                },
               ]}
             >
               {submitting ? (
@@ -276,7 +463,13 @@ export default function ComposeScreen() {
         }}
       />
 
-      <ScrollView contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
+      <ScrollView
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: Math.max(24, insets.bottom + 16) },
+        ]}
+        keyboardShouldPersistTaps="handled"
+      >
         {isNewThread ? (
           <TextInput
             value={subject}
@@ -319,6 +512,9 @@ export default function ComposeScreen() {
         <TextInput
           value={content}
           onChangeText={setContent}
+          onSelectionChange={(e) => {
+            selectionRef.current = e.nativeEvent.selection;
+          }}
           placeholder="输入正文内容（支持 NGA BBCode、AC娘表情与上传图片）…"
           placeholderTextColor={palette.textMuted}
           multiline
@@ -336,7 +532,11 @@ export default function ComposeScreen() {
 
         <AiPolishBar
           draft={content}
-          onApplyDraft={setContent}
+          onApplyDraft={(next) => {
+            setContent(next);
+            const endPos = next.length;
+            selectionRef.current = { start: endPos, end: endPos };
+          }}
           threadTitle={params.subject}
           quotePreview={params.quoteContent ? bbCodeToPlainPreview(params.quoteContent, 160) : undefined}
         />
@@ -354,15 +554,16 @@ export default function ComposeScreen() {
                 已添加图片（点击缩略图可再插标签）
               </Text>
               <Text style={[styles.attachStripCount, subtleOutline, { color: palette.accent }]}>
-                {uploadedAttachments.length} / 10
+                {uploadedAttachments.length} / {MAX_ATTACHMENTS}
               </Text>
             </View>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.attachRow}>
               {uploadedAttachments.map((att) => (
                 <View key={att.id} style={styles.attachThumbWrap}>
                   <Pressable
+                    disabled={submitting || submitted}
                     onPress={() =>
-                      appendText(`\n[img]./${att.url.replace(/^\.\//, '')}[/img]\n`)
+                      insertAtCursor(`\n[img]${normalizeRelAttachUrl(att.url)}[/img]\n`)
                     }
                   >
                     <ExpoImage
@@ -372,23 +573,31 @@ export default function ComposeScreen() {
                     />
                   </Pressable>
                   <Pressable
+                    disabled={submitting || submitted}
                     onPress={() => handleRemoveAttachment(att)}
                     hitSlop={6}
-                    style={[styles.attachRemoveBtn, { backgroundColor: palette.danger }]}
+                    style={[
+                      styles.attachRemoveBtn,
+                      {
+                        backgroundColor: palette.danger,
+                        opacity: submitting || submitted ? 0.5 : 1,
+                      },
+                    ]}
                   >
                     <Ionicons name="close" size={12} color="#FFFFFF" />
                   </Pressable>
                 </View>
               ))}
-              {uploadedAttachments.length < 10 ? (
+              {!atAttachmentLimit ? (
                 <Pressable
-                  disabled={uploading}
+                  disabled={uploading || submitting || submitted || atAttachmentLimit}
                   onPress={handlePickAndUploadImages}
                   style={[
                     styles.attachAddSlot,
                     {
                       borderColor: palette.accent,
                       backgroundColor: palette.surfaceAlt,
+                      opacity: submitting || submitted ? 0.55 : 1,
                     },
                   ]}
                 >
@@ -406,28 +615,40 @@ export default function ComposeScreen() {
         {/* Formatting, Image Upload & Smile Toggle Toolbar */}
         <View style={styles.toolbar}>
           <Pressable
-            disabled={uploading}
+            disabled={uploading || submitting || submitted || atAttachmentLimit}
             onPress={handlePickAndUploadImages}
             style={[
               styles.toolChip,
               {
-                backgroundColor: uploading ? palette.surfaceAlt : palette.accent,
-                borderColor: palette.accent,
+                backgroundColor:
+                  uploading || atAttachmentLimit ? palette.surfaceAlt : palette.accent,
+                borderColor: atAttachmentLimit ? palette.glassBorder : palette.accent,
+                opacity: atAttachmentLimit || submitting || submitted ? 0.55 : 1,
               },
             ]}
           >
             {uploading ? (
               <ActivityIndicator size="small" color={palette.accent} />
             ) : (
-              <Ionicons name="image-outline" size={16} color={palette.accentText} />
+              <Ionicons
+                name="image-outline"
+                size={16}
+                color={atAttachmentLimit ? palette.textMuted : palette.accentText}
+              />
             )}
             <Text
               style={[
                 styles.toolChipText,
-                { color: uploading ? palette.accent : palette.accentText },
+                {
+                  color: uploading
+                    ? palette.accent
+                    : atAttachmentLimit
+                      ? palette.textMuted
+                      : palette.accentText,
+                },
               ]}
             >
-              {uploading ? '上传中…' : '上传图片'}
+              {uploading ? '上传中…' : atAttachmentLimit ? `已满${MAX_ATTACHMENTS}张` : '上传图片'}
             </Text>
           </Pressable>
 
@@ -461,7 +682,7 @@ export default function ComposeScreen() {
             {QUICK_TAGS.map((t) => (
               <Pressable
                 key={t.label}
-                onPress={() => appendText(t.snippet)}
+                onPress={() => insertAtCursor(t.snippet)}
                 style={[
                   styles.toolChip,
                   { backgroundColor: palette.glassStrongBg, borderColor: palette.glassBorder },
@@ -486,7 +707,7 @@ export default function ComposeScreen() {
             {QUICK_SMILE_KEYS.map((s) => (
               <Pressable
                 key={s.tag}
-                onPress={() => appendText(s.tag)}
+                onPress={() => insertAtCursor(s.tag)}
                 style={[styles.smileCell, { backgroundColor: palette.surfaceAlt }]}
               >
                 <ExpoImage source={{ uri: s.url }} style={styles.smileIcon} contentFit="contain" />

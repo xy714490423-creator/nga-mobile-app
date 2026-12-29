@@ -26,6 +26,7 @@ export interface AiBillingRoute {
   protocol: AiProtocol;
   hint: string;
   keyLabel?: string;
+  models?: string[];
 }
 
 export interface AiProviderDefinition {
@@ -50,6 +51,7 @@ export interface AiSavedProfile {
   name: string;
   providerId: AiProviderId;
   routeId?: string;
+  keySlotId?: string;
   model: string;
   customUrl?: string;
   builtIn?: boolean;
@@ -77,14 +79,15 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
     name: '自定义（兼容 OpenAI · 端口/网址）',
     shortName: '自定义API',
     protocol: 'openai',
-    defaultBaseUrl: 'http://192.168.1.20:11434/v1',
+    defaultBaseUrl: '',
     keyLabel: '自定义 API 密钥（本地可留空）',
     keyOptional: true,
     editableUrlByDefault: true,
     supportsVision: true,
     models: ['gpt-4o-mini', 'qwen2.5:14b', 'deepseek-r1:8b', 'llama-3.3-70b'],
     modelPlaceholder: '输入任意模型 ID，或点右侧「选择 / 拉取」',
-    modelHint: '支持任意 OpenAI 兼容地址或局域网端口（如 http://IP:端口/v1），末尾带不带 /v1 均自动兼容。',
+    modelHint:
+      '支持任意 OpenAI 兼容 HTTPS 地址（末尾带不带 /v1 均自动兼容）；连接本机/电脑本地服务请用 adb reverse 配合 http://127.0.0.1:端口/v1，局域网远程服务请配置 https:// 反向代理。',
   },
   {
     id: 'volcengine',
@@ -270,6 +273,7 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
         protocol: 'anthropic',
         hint: '走 api.kimi.com/coding/（自动切换 Claude 协议）；需 Kimi Code 专属 Key，仅建议交互用途。',
         keyLabel: 'Kimi Code 专属密钥',
+        models: ['kimi-for-coding', 'kimi-k2-thinking', 'kimi-k2'],
       },
     ],
   },
@@ -357,7 +361,8 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
     editableUrlByDefault: true,
     supportsVision: true,
     models: ['qwen2.5:7b', 'gemma3:12b', 'deepseek-r1:8b'],
-    modelHint: '手机连电脑局域网 Ollama 时，请把 127.0.0.1 改为电脑局域网 IP（如 http://192.168.x.x:11434/v1）。',
+    modelHint:
+      '手机连电脑本地 Ollama 时，推荐通过 USB 使用 adb reverse tcp:11434 tcp:11434 并保持 http://127.0.0.1:11434/v1；若需走局域网远程访问，请为 Ollama 配置 https:// 反向代理。',
   },
 ];
 
@@ -403,8 +408,87 @@ export function getActiveRoute(
   return provider.routes.find((r) => r.id === targetId) || provider.routes[0];
 }
 
+export function getRouteModels(
+  provider: AiProviderDefinition,
+  route?: AiBillingRoute | null
+): string[] {
+  if (route?.models && route.models.length > 0) {
+    return route.models;
+  }
+  return provider.models;
+}
+
 export function makeSlotKey(providerId: AiProviderId, routeId?: string | null): string {
   return routeId ? `${providerId}::${routeId}` : providerId;
+}
+
+export function createProfileSlotKey(
+  providerId: AiProviderId,
+  routeId?: string | null,
+  profileId?: string
+): string {
+  const base = makeSlotKey(providerId, routeId);
+  const suffix = (profileId || `p_${Date.now()}`).trim();
+  return `${base}::profile::${suffix}`;
+}
+
+export function resolveProfileSlotKey(
+  profile: Pick<AiSavedProfile, 'id' | 'providerId' | 'routeId' | 'keySlotId'>
+): string {
+  if (typeof profile.keySlotId === 'string' && profile.keySlotId.trim()) {
+    return profile.keySlotId.trim();
+  }
+  return makeSlotKey(profile.providerId, profile.routeId);
+}
+
+const PURE_TEXT_MODEL_PATTERNS: RegExp[] = [
+  /(?:^|[-_/.:])(?:embedding|rerank|whisper|tts|moderation|aqa)(?:$|[-_/.:\d])/i,
+  /(?:^|[-_/.:])deepseek-(?:v\d|r\d|chat|reasoner|coder|prover)/i,
+  /(?:^|[-_/.:])(?:qwen-)?qwq(?:$|[-_/.:\d])/i,
+  /(?:^|[-_/.:])o1-(?:mini|preview)(?:$|[-_/.:])/i,
+  /(?:^|[-_/.:])gpt-3\.5/i,
+  /(?:^|[-_/.:])claude-(?:2|instant)/i,
+  /(?:^|[-_/.:])(?:glm-z1|codegeex)(?:$|[-_/.:])/i,
+  /(?:^|[-_/.:])gemma[-_.]?3[:_-]1b(?:$|[-_/.:])/i,
+];
+
+const VISION_MODEL_PATTERNS: RegExp[] = [
+  /(?:^|[-_/.:])(?:vl|vision|qvq|llava|bakllava|moondream|minicpm-v|pixtral|internvl|cogvlm|paligemma|molmo|omni)(?:$|[-_/.:\d])/i,
+  /(?:^|[-_/.:])(?:qwen[\d.]*-?vl|glm-?\d+(?:\.\d+)?v|kimi-vl|deepseek-vl|yi-vl|step-\d+v|hunyuan-vision)/i,
+  /(?:^|[-_/.:])gemini(?:$|[-_/.:\d])/i,
+  /(?:^|[-_/.:])claude-(?:3|4|sonnet-4|opus-4|haiku-4)/i,
+  /(?:^|[-_/.:])(?:gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4-turbo|gpt-5|chatgpt-4o)/i,
+  /(?:^|\/)o[34](?:$|[-_.])/i,
+  /(?:^|\/)o1(?:$|-(?!mini|preview))/i,
+  /(?:^|[-_/.:])doubao-seed-(?:1[-.]6|2)/i,
+  /(?:^|[-_/.:])gemma[-_.]?3(?:$|[:_-](?:4b|12b|27b|it|latest))/i,
+  /(?:^|[-_/.:])llama[-_.]?4(?:$|[-_/.:])/i,
+];
+
+/**
+ * Model-level vision capability guard so pure-text models (e.g. qwen-plus,
+ * glm-4-flash, doubao-1-5-pro-32k, DeepSeek-V3, deepseek-r1, qwen-qwq) on
+ * multimodal-capable providers are never sent base64 image payloads automatically.
+ */
+export function isModelVisionCapable(
+  providerId: AiProviderId | string | undefined,
+  model: string | undefined
+): boolean {
+  const provider = getProviderById(providerId);
+  if (!provider.supportsVision) return false;
+
+  const cleanModel = (model || '').trim();
+  if (!cleanModel) return false;
+
+  for (const denyRe of PURE_TEXT_MODEL_PATTERNS) {
+    if (denyRe.test(cleanModel)) return false;
+  }
+
+  for (const allowRe of VISION_MODEL_PATTERNS) {
+    if (allowRe.test(cleanModel)) return true;
+  }
+
+  return false;
 }
 
 export function getProtocolLabel(protocol: AiProtocol): string {

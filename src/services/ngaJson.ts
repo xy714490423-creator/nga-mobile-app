@@ -6,50 +6,186 @@ const ANONY_T1 = '甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉�
 const ANONY_T2 =
   '王李张刘陈杨黄吴赵周徐孙马朱胡林郭何高罗郑梁谢宋唐许邓冯韩曹曾彭萧蔡潘田董袁于余叶蒋杜苏魏程吕丁沈任姚卢傅钟姜崔谭廖范汪陆金石戴贾韦夏邱方侯邹熊孟秦白江阎薛尹段雷黎史龙陶贺顾毛郝龚邵万钱严赖覃洪武莫孔汤向常温康施文牛樊葛邢安齐易乔伍庞颜倪庄聂章鲁岳翟殷詹申欧耿关兰焦俞左柳甘祝包宁尚符舒阮柯纪梅童凌毕单季裴霍涂成苗谷盛曲翁冉骆蓝路游辛靳管柴蒙鲍华喻祁蒲房滕屈饶解牟艾尤阳时穆农司卓古吉缪简车项连芦麦褚娄窦戚岑景党宫费卜冷晏席卫米柏宗瞿桂全佟应臧闵苟邬边卞姬师和仇栾隋商刁沙荣巫寇桑郎甄丛仲虞敖巩明佘池查麻苑迟邝';
 
+const GB_BODY_HINT_RE =
+  /(?:["']?encode["']?\s*:\s*["'](?:gbk|gb2312|gb18030)["']|charset\s*=\s*["']?(?:gbk|gb2312|gb18030)\b)/i;
+
+function countReplacementChars(s: string): number {
+  let count = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) === 0xfffd) count += 1;
+  }
+  return count;
+}
+
+function hasInvalidUtf8Bytes(bytes: Uint8Array): boolean {
+  let i = 0;
+  const len = bytes.length;
+  while (i < len) {
+    const b0 = bytes[i];
+    if (b0 <= 0x7f) {
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 >= len || (bytes[i + 1] & 0xc0) !== 0x80) return true;
+      i += 2;
+    } else if (b0 === 0xe0) {
+      if (
+        i + 2 >= len ||
+        bytes[i + 1] < 0xa0 ||
+        bytes[i + 1] > 0xbf ||
+        (bytes[i + 2] & 0xc0) !== 0x80
+      ) {
+        return true;
+      }
+      i += 3;
+    } else if ((b0 >= 0xe1 && b0 <= 0xec) || (b0 >= 0xee && b0 <= 0xef)) {
+      if (i + 2 >= len || (bytes[i + 1] & 0xc0) !== 0x80 || (bytes[i + 2] & 0xc0) !== 0x80) {
+        return true;
+      }
+      i += 3;
+    } else if (b0 === 0xed) {
+      if (
+        i + 2 >= len ||
+        bytes[i + 1] < 0x80 ||
+        bytes[i + 1] > 0x9f ||
+        (bytes[i + 2] & 0xc0) !== 0x80
+      ) {
+        return true;
+      }
+      i += 3;
+    } else if (b0 === 0xf0) {
+      if (
+        i + 3 >= len ||
+        bytes[i + 1] < 0x90 ||
+        bytes[i + 1] > 0xbf ||
+        (bytes[i + 2] & 0xc0) !== 0x80 ||
+        (bytes[i + 3] & 0xc0) !== 0x80
+      ) {
+        return true;
+      }
+      i += 4;
+    } else if (b0 >= 0xf1 && b0 <= 0xf3) {
+      if (
+        i + 3 >= len ||
+        (bytes[i + 1] & 0xc0) !== 0x80 ||
+        (bytes[i + 2] & 0xc0) !== 0x80 ||
+        (bytes[i + 3] & 0xc0) !== 0x80
+      ) {
+        return true;
+      }
+      i += 4;
+    } else if (b0 === 0xf4) {
+      if (
+        i + 3 >= len ||
+        bytes[i + 1] < 0x80 ||
+        bytes[i + 1] > 0x8f ||
+        (bytes[i + 2] & 0xc0) !== 0x80 ||
+        (bytes[i + 3] & 0xc0) !== 0x80
+      ) {
+        return true;
+      }
+      i += 4;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function decodeNgaBuffer(buffer: ArrayBuffer, contentType?: string | null): string {
   const bytes = Buffer.from(buffer);
   const ct = (contentType || '').toLowerCase();
+  if (/\bcharset\s*=\s*["']?utf-?8\b/.test(ct) || ct.includes('utf-8') || ct.includes('utf8')) {
+    return bytes.toString('utf8');
+  }
   if (ct.includes('gbk') || ct.includes('gb2312') || ct.includes('gb18030')) {
     return decodeGb18030(bytes);
   }
   const utf8 = bytes.toString('utf8');
-  if (utf8.includes('"encode":"gbk"') || utf8.includes('charset=GBK') || utf8.includes('charset=GB18030')) {
-    return decodeGb18030(bytes);
+  const utf8Bad = countReplacementChars(utf8);
+  if (utf8Bad > 0 && hasInvalidUtf8Bytes(bytes)) {
+    const gb = decodeGb18030(bytes);
+    if (GB_BODY_HINT_RE.test(utf8) || countReplacementChars(gb) < utf8Bad) {
+      return gb;
+    }
   }
   return utf8;
 }
 
+const VALID_JSON_ESCAPE_CHARS = new Set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']);
+const UNQUOTED_KEY_RE = /([a-zA-Z_$][a-zA-Z0-9_$]*|-?\d+)(\s*:)/y;
+
 export function sanitizeNgaJsonText(raw: string): string {
   let text = raw.replace(/^\uFEFF/, '').trim();
-  const storePrefix = 'window.script_muti_get_var_store=';
-  if (text.startsWith(storePrefix)) {
-    text = text.slice(storePrefix.length).trim();
-    if (text.endsWith(';')) {
-      text = text.slice(0, -1).trim();
-    }
+  const prefixMatch = text.match(/^window\.script_muti_get_var_store\s*=\s*/);
+  if (prefixMatch) {
+    text = text.slice(prefixMatch[0].length).trim();
   }
+  text = text.replace(/;+\s*$/, '').trim();
 
   // State-machine walk:
-  // 1. Inside strings: escape raw tab/CR/LF control characters that break JSON.parse
-  // 2. Outside strings: quote unquoted numeric keys like {0: ...} or , 1: ...
+  // 1. Inside single/double-quoted strings: normalize quotes, fix \', \xNN, invalid \u,
+  //    escape raw tab/CR/LF control characters that break JSON.parse
+  // 2. Outside strings: drop trailing commas before } or ], quote unquoted keys
   let out = '';
-  let inString = false;
-  let escaped = false;
+  let quoteChar: '"' | "'" | null = null;
   let i = 0;
 
   while (i < text.length) {
     const ch = text[i];
 
-    if (inString) {
-      if (escaped) {
-        out += ch;
-        escaped = false;
-      } else if (ch === '\\') {
-        out += ch;
-        escaped = true;
-      } else if (ch === '"') {
-        out += ch;
-        inString = false;
+    if (quoteChar !== null) {
+      if (ch === '\\') {
+        if (i + 1 >= text.length) {
+          out += '\\\\';
+          i += 1;
+          continue;
+        }
+        const next = text[i + 1];
+        if (next === "'") {
+          out += "'";
+          i += 2;
+        } else if (next === 'x' || next === 'X') {
+          const hex2 = text.slice(i + 2, i + 4);
+          if (/^[0-9a-fA-F]{2}$/.test(hex2)) {
+            out += `\\u00${hex2}`;
+            i += 4;
+          } else {
+            out += '\\\\x';
+            i += 2;
+          }
+        } else if (next === 'u') {
+          const hex4 = text.slice(i + 2, i + 6);
+          if (/^[0-9a-fA-F]{4}$/.test(hex4)) {
+            out += `\\u${hex4}`;
+            i += 6;
+          } else {
+            out += '\\\\u';
+            i += 2;
+          }
+        } else if (VALID_JSON_ESCAPE_CHARS.has(next)) {
+          out += `\\${next}`;
+          i += 2;
+        } else if (next === '\r') {
+          out += '\\n';
+          i += text[i + 2] === '\n' ? 3 : 2;
+        } else if (next === '\n') {
+          out += '\\n';
+          i += 2;
+        } else if (next.charCodeAt(0) < 0x20) {
+          out += ' ';
+          i += 2;
+        } else {
+          out += `\\\\${next}`;
+          i += 2;
+        }
+        continue;
+      }
+
+      if (ch === quoteChar) {
+        out += '"';
+        quoteChar = null;
+      } else if (ch === '"' && quoteChar === "'") {
+        out += '\\"';
       } else if (ch === '\t') {
         out += '\\t';
       } else if (ch === '\r') {
@@ -65,28 +201,37 @@ export function sanitizeNgaJsonText(raw: string): string {
       continue;
     }
 
-    if (ch === '"') {
-      inString = true;
-      out += ch;
+    if (ch === '"' || ch === "'") {
+      quoteChar = ch;
+      out += '"';
       i += 1;
       continue;
     }
 
-    // Check for unquoted numeric/identifier object key immediately following { or , or whitespace after {/,
+    // Drop trailing commas before } or ]
+    if (ch === ',') {
+      let look = i + 1;
+      while (look < text.length && /\s/.test(text[look])) {
+        look += 1;
+      }
+      if (look < text.length && (text[look] === '}' || text[look] === ']')) {
+        i += 1;
+        continue;
+      }
+    }
+
+    // Check for unquoted numeric/identifier object key immediately following { or ,
     if (ch === '{' || ch === ',') {
       out += ch;
       i += 1;
-      // Preserve whitespace
       let ws = '';
       while (i < text.length && /\s/.test(text[i])) {
         ws += text[i];
         i += 1;
       }
       out += ws;
-      // Check if followed by digits or identifier + optional whitespace + ':' (O(1) sticky regex)
-      const keyRe = /([a-zA-Z_$][a-zA-Z0-9_$]*|-?\d+)(\s*:)/y;
-      keyRe.lastIndex = i;
-      const keyMatch = keyRe.exec(text);
+      UNQUOTED_KEY_RE.lastIndex = i;
+      const keyMatch = UNQUOTED_KEY_RE.exec(text);
       if (keyMatch) {
         out += `"${keyMatch[1]}"${keyMatch[2]}`;
         i += keyMatch[0].length;
@@ -154,14 +299,14 @@ export function unescapeNgaHtml(input: string): string {
       .replace(/&#(\d+);/g, (_, num) => {
         const code = Number(num);
         if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return _;
-        // Strip zero-width space / BOM noise commonly pasted from game news portals
-        if (code === 8203 || code === 65279) return '';
+        // Filter lone UTF-16 surrogate code points and zero-width/BOM noise
+        if ((code >= 0xd800 && code <= 0xdfff) || code === 8203 || code === 65279) return '';
         return String.fromCodePoint(code);
       })
       .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
         const code = parseInt(hex, 16);
         if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return _;
-        if (code === 0x200b || code === 0xfeff) return '';
+        if ((code >= 0xd800 && code <= 0xdfff) || code === 0x200b || code === 0xfeff) return '';
         return String.fromCodePoint(code);
       });
     if (next === text) break;
@@ -171,20 +316,24 @@ export function unescapeNgaHtml(input: string): string {
 }
 
 export function getAnonyName(rawName: string): { displayName: string; isAnonymous: boolean } {
-  if (!rawName || !rawName.startsWith('#anony_')) {
-    return { displayName: rawName || '未知用户', isAnonymous: false };
+  const trimmed = typeof rawName === 'string' ? rawName.trim() : '';
+  if (!trimmed) {
+    return { displayName: '', isAnonymous: false };
   }
-  if (rawName.length < 19) {
+  if (!trimmed.startsWith('#anony_')) {
+    return { displayName: trimmed, isAnonymous: false };
+  }
+  if (trimmed.length < 19) {
     return { displayName: '匿名用户', isAnonymous: true };
   }
   let i = 6;
   let s = '';
   for (let j = 0; j < 6; j++) {
     if (j === 0 || j === 3) {
-      const idx = parseInt('0x0' + rawName.slice(i + 1, i + 2), 16);
+      const idx = parseInt('0x0' + trimmed.slice(i + 1, i + 2), 16);
       s += ANONY_T1.charAt(Number.isNaN(idx) ? 0 : idx % ANONY_T1.length);
     } else {
-      const idx = parseInt('0x' + rawName.slice(i, i + 2), 16);
+      const idx = parseInt('0x' + trimmed.slice(i, i + 2), 16);
       s += ANONY_T2.charAt(Number.isNaN(idx) ? 0 : idx % ANONY_T2.length);
     }
     i += 2;
@@ -223,12 +372,41 @@ export function resolveBoardIconCandidates(
   return out;
 }
 
+export function isSafeHttpUrl(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function matchesDomainBoundary(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
+function hasPathTraversal(rawPath: string): boolean {
+  let check = rawPath;
+  try {
+    check = decodeURIComponent(rawPath);
+  } catch {
+    check = rawPath;
+  }
+  return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(check) || check.includes('\\');
+}
+
 export function upgradeToHttps(url: string): string {
   if (!url) return '';
   const trimmed = url.trim();
   if (trimmed.startsWith('//')) return 'https:' + trimmed;
-  if (trimmed.startsWith('http://')) {
-    return 'https://' + trimmed.slice('http://'.length);
+  if (/^http:\/\//i.test(trimmed)) {
+    return 'https://' + trimmed.slice(7);
+  }
+  if (/^https:\/\//i.test(trimmed)) {
+    return 'https://' + trimmed.slice(8);
   }
   return trimmed;
 }
@@ -236,9 +414,17 @@ export function upgradeToHttps(url: string): string {
 export function resolveAvatarUrl(rawAvatar: unknown): string | undefined {
   if (typeof rawAvatar !== 'string' || !rawAvatar.trim()) return undefined;
   // NGA multi-avatar syntax: url|.a|...
-  const first = rawAvatar.split('|')[0]?.trim();
+  const first = unescapeNgaHtml(rawAvatar.split('|')[0] || '').trim();
   if (!first || first.startsWith('.')) return undefined;
-  return normalizeNgaImageHost(upgradeToHttps(first));
+  if (first.startsWith('/')) {
+    const resolved = resolveImageUrl(first);
+    return resolved || undefined;
+  }
+  if (!/^https?:\/\//i.test(first) && !first.startsWith('//')) {
+    return undefined;
+  }
+  const upgraded = normalizeNgaImageHost(upgradeToHttps(first));
+  return isSafeHttpUrl(upgraded) ? upgraded : undefined;
 }
 
 const LEGACY_NGA_IMG_HOSTS = new Set([
@@ -257,34 +443,65 @@ export function normalizeNgaImageHost(url: string): string {
 }
 
 export function isNgaImageHost(url: string): boolean {
-  const m = url.match(/^https?:\/\/([^/]+)/i);
-  if (!m) return false;
-  const host = m[1].toLowerCase();
-  return (
-    host === 'img.nga.cn' ||
-    host.endsWith('.nga.cn') ||
-    host.endsWith('.ngabbs.com') ||
-    host.endsWith('.178.com') ||
-    LEGACY_NGA_IMG_HOSTS.has(host)
-  );
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (!host) return false;
+    return (
+      matchesDomainBoundary(host, 'nga.cn') ||
+      matchesDomainBoundary(host, 'ngabbs.com') ||
+      matchesDomainBoundary(host, '178.com') ||
+      LEGACY_NGA_IMG_HOSTS.has(host)
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function resolveImageUrl(rawUrl: string, attachBase = 'img.nga.cn/attachments'): string {
-  const cleaned = unescapeNgaHtml(rawUrl).trim();
-  if (!cleaned) return '';
-  const normalizedBase = normalizeNgaImageHost(
-    `https://${attachBase.replace(/^https?:\/\//, '').replace(/\/+$/, '')}`
+  const cleaned = unescapeNgaHtml(typeof rawUrl === 'string' ? rawUrl : '').trim();
+  if (!cleaned || /[\u0000-\u001f\u007f]/.test(cleaned)) return '';
+
+  const strippedBase = (attachBase || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '');
+  const candidateBase = normalizeNgaImageHost(
+    `https://${strippedBase || 'img.nga.cn/attachments'}`
   );
+  const normalizedBase = isSafeHttpUrl(candidateBase)
+    ? candidateBase
+    : 'https://img.nga.cn/attachments';
+
   if (cleaned.startsWith('./')) {
-    return `${normalizedBase}/${cleaned.slice(2)}`;
+    const rel = cleaned.slice(2);
+    if (!rel || hasPathTraversal(rel)) return '';
+    const resolved = `${normalizedBase}/${rel.replace(/^\/+/, '')}`;
+    return isSafeHttpUrl(resolved) ? resolved : '';
   }
   if (/^mon_\d{6}\//i.test(cleaned)) {
-    return `${normalizedBase}/${cleaned}`;
+    if (hasPathTraversal(cleaned)) return '';
+    const resolved = `${normalizedBase}/${cleaned}`;
+    return isSafeHttpUrl(resolved) ? resolved : '';
   }
-  if (cleaned.startsWith('/attachments/')) {
-    return `https://img.nga.cn${cleaned}`;
+  if (cleaned.startsWith('//')) {
+    const upgraded = normalizeNgaImageHost(upgradeToHttps(cleaned));
+    return isSafeHttpUrl(upgraded) ? upgraded : '';
   }
-  return normalizeNgaImageHost(upgradeToHttps(cleaned));
+  if (cleaned.startsWith('/')) {
+    if (hasPathTraversal(cleaned)) return '';
+    const host = cleaned.startsWith('/ngabbs/') ? 'https://img4.nga.cn' : 'https://img.nga.cn';
+    const resolved = `${host}${cleaned}`;
+    return isSafeHttpUrl(resolved) ? resolved : '';
+  }
+  if (!/^https?:\/\//i.test(cleaned)) {
+    return '';
+  }
+  const upgraded = normalizeNgaImageHost(upgradeToHttps(cleaned));
+  return isSafeHttpUrl(upgraded) ? upgraded : '';
 }
 
 export function resolveImageCandidates(
@@ -463,16 +680,37 @@ export function parseCookieString(raw: string): {
   };
 }
 
+function sanitizeCookieTokenValue(raw: string): string {
+  return raw.replace(/[\u0000-\u001f\u007f-\uffff;]/g, '').trim();
+}
+
+function sanitizeExtraCookie(raw: string): string {
+  return raw
+    .replace(/[\u0000-\u001f\u007f-\uffff]/g, '')
+    .split(';')
+    .map((seg) => seg.trim())
+    .filter((seg) => seg.includes('='))
+    .join('; ');
+}
+
 export function buildCookieHeader(session: NgaSession | null, guestJs?: string): string {
+  const uid = session?.uid ? sanitizeCookieTokenValue(String(session.uid)) : '';
+  const cid = session?.cid ? sanitizeCookieTokenValue(String(session.cid)) : '';
   const parts: string[] = [];
-  if (session?.uid && session?.cid) {
-    parts.push(`ngaPassportUid=${session.uid}`);
-    parts.push(`ngaPassportCid=${session.cid}`);
-    if (session.extraCookie) {
-      parts.push(session.extraCookie);
+  if (uid && cid) {
+    parts.push(`ngaPassportUid=${uid}`);
+    parts.push(`ngaPassportCid=${cid}`);
+    if (session?.extraCookie) {
+      const cleanExtra = sanitizeExtraCookie(String(session.extraCookie));
+      if (cleanExtra) {
+        parts.push(cleanExtra);
+      }
     }
   } else if (guestJs) {
-    parts.push(`guestJs=${guestJs}`);
+    const cleanGuest = sanitizeCookieTokenValue(String(guestJs));
+    if (cleanGuest) {
+      parts.push(`guestJs=${cleanGuest}`);
+    }
   }
   return parts.join('; ');
 }
@@ -579,10 +817,13 @@ export function evaluateVerticalPull(opts: {
 
 export type NgaShareTarget =
   | { kind: 'thread'; tid: number; page?: number; pid?: number; authorid?: number }
-  | { kind: 'board'; fid: number };
+  | { kind: 'board'; fid: number; stid?: number };
 
 export function buildNgaRouteFromShare(target: NgaShareTarget): string {
   if (target.kind === 'board') {
+    if (target.stid && target.stid > 0) {
+      return `/board/${target.fid}?stid=${target.stid}`;
+    }
     return `/board/${target.fid}`;
   }
   const q: string[] = [];
@@ -592,82 +833,144 @@ export function buildNgaRouteFromShare(target: NgaShareTarget): string {
   return q.length > 0 ? `/thread/${target.tid}?${q.join('&')}` : `/thread/${target.tid}`;
 }
 
+function isAllowedNgaWebHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  if (!host) return false;
+  return (
+    matchesDomainBoundary(host, 'nga.cn') ||
+    matchesDomainBoundary(host, 'ngabbs.com') ||
+    matchesDomainBoundary(host, 'nga.178.com') ||
+    matchesDomainBoundary(host, 'ngacn.cc')
+  );
+}
+
+function parseSingleNgaShareUrl(url: string): NgaShareTarget | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+
+  const proto = parsed.protocol.toLowerCase();
+  const parsePositiveInt = (val: string | null, minDigits = 1, maxDigits = 14): number | undefined => {
+    if (!val) return undefined;
+    const trimmed = val.trim();
+    if (!new RegExp(`^\\d{${minDigits},${maxDigits}}$`).test(trimmed)) return undefined;
+    const num = Number(trimmed);
+    return Number.isFinite(num) && num > 0 ? num : undefined;
+  };
+  const parseSignedInt = (val: string | null): number | undefined => {
+    if (!val) return undefined;
+    const trimmed = val.trim();
+    if (!/^-?\d{1,10}$/.test(trimmed)) return undefined;
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : undefined;
+  };
+
+  if (proto === 'ngamobileapp:') {
+    const normalizedPath = `${parsed.hostname ? `/${parsed.hostname}` : ''}${parsed.pathname}`.replace(
+      /\/{2,}/g,
+      '/'
+    );
+    const selfThread = normalizedPath.match(/^\/thread\/(\d{4,14})(?:\/|$)/i);
+    if (selfThread?.[1]) {
+      const tid = Number(selfThread[1]);
+      if (tid > 0) {
+        const pageVal = parsePositiveInt(parsed.searchParams.get('page'));
+        return {
+          kind: 'thread',
+          tid,
+          page: pageVal ? Math.max(1, pageVal) : undefined,
+          pid: parsePositiveInt(parsed.searchParams.get('pid')),
+          authorid: parsePositiveInt(parsed.searchParams.get('authorid')),
+        };
+      }
+    }
+    const selfBoard = normalizedPath.match(/^\/board\/(-?\d{1,10})(?:\/|$)/i);
+    if (selfBoard?.[1]) {
+      const fid = Number(selfBoard[1]);
+      const stid = parsePositiveInt(parsed.searchParams.get('stid'));
+      if (stid) {
+        return { kind: 'board', fid: Number.isFinite(fid) ? fid : 0, stid };
+      }
+      if (Number.isFinite(fid) && fid !== 0) {
+        return { kind: 'board', fid };
+      }
+    }
+    return null;
+  }
+
+  const isNgaScheme = proto === 'nga:' || proto === 'ngabbs:';
+  const isHttpWeb = proto === 'http:' || proto === 'https:';
+  if (!isNgaScheme && (!isHttpWeb || !isAllowedNgaWebHost(parsed.hostname))) {
+    return null;
+  }
+
+  const normalizedSchemePath = isNgaScheme
+    ? `${parsed.hostname ? `/${parsed.hostname}` : ''}${parsed.pathname}`.replace(/\/{2,}/g, '/')
+    : parsed.pathname;
+
+  const tidFromQuery = parsePositiveInt(parsed.searchParams.get('tid'), 4, 14);
+  const tidFromPath = isNgaScheme
+    ? (() => {
+        const m = normalizedSchemePath.match(/(?:\/thread\/|\/tid=)(\d{4,14})(?:\/|$)/i);
+        return m?.[1] ? Number(m[1]) : undefined;
+      })()
+    : undefined;
+  const tid = tidFromQuery ?? tidFromPath;
+  if (tid && tid > 0) {
+    const pageVal = parsePositiveInt(parsed.searchParams.get('page'));
+    return {
+      kind: 'thread',
+      tid,
+      page: pageVal ? Math.max(1, pageVal) : undefined,
+      pid: parsePositiveInt(parsed.searchParams.get('pid')),
+      authorid: parsePositiveInt(parsed.searchParams.get('authorid')),
+    };
+  }
+
+  const fidFromQuery = parseSignedInt(parsed.searchParams.get('fid'));
+  const fidFromPath = isNgaScheme
+    ? (() => {
+        const m = normalizedSchemePath.match(/(?:\/(?:board|forum)\/|\/fid=)(-?\d{1,10})(?:\/|$)/i);
+        return m?.[1] ? Number(m[1]) : undefined;
+      })()
+    : undefined;
+  const fid = fidFromQuery ?? fidFromPath;
+  const stid = parsePositiveInt(parsed.searchParams.get('stid'));
+
+  if (stid) {
+    return { kind: 'board', fid: fid !== undefined && Number.isFinite(fid) ? fid : 0, stid };
+  }
+  if (fid !== undefined && Number.isFinite(fid) && fid !== 0) {
+    return { kind: 'board', fid };
+  }
+
+  return null;
+}
+
 /**
  * Parse NGA thread & board links across official web domains (nga.178.com, ngabbs.com, bbs.nga.cn, g.nga.cn),
  * wakeup URI schemes (nga://, ngabbs://, ngamobileapp://), and mixed WeChat/QQ share copy-text.
  */
 export function parseNgaShareLink(rawInput?: string): NgaShareTarget | null {
   if (!rawInput) return null;
-  let url = rawInput.trim();
-  if (!url) return null;
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
 
-  if (/\s/.test(url) || (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && url.includes('://'))) {
-    const embedded = url.match(
-      /(?:ngamobileapp|ngabbs|nga|https?):\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'*+,;=%]+/i
-    );
-    if (embedded?.[0]) {
-      url = embedded[0].replace(/[,.!?;:)]+$/, '');
-    }
+  if (!/\s/.test(trimmed)) {
+    const direct = parseSingleNgaShareUrl(trimmed);
+    if (direct) return direct;
   }
 
-  const selfThread = url.match(/^ngamobileapp:\/\/thread\/(\d{4,14})/i);
-  if (selfThread?.[1]) {
-    const tid = Number(selfThread[1]);
-    if (tid > 0) {
-      const pageM = url.match(/[?&]page=(\d+)/i);
-      const pidM = url.match(/[?&]pid=(\d+)/i);
-      return {
-        kind: 'thread',
-        tid,
-        page: pageM?.[1] ? Math.max(1, Number(pageM[1]) || 1) : undefined,
-        pid: pidM?.[1] ? Number(pidM[1]) || undefined : undefined,
-      };
-    }
-  }
-
-  const selfBoard = url.match(/^ngamobileapp:\/\/board\/(-?\d{1,10})/i);
-  if (selfBoard?.[1]) {
-    const fid = Number(selfBoard[1]);
-    if (Number.isFinite(fid) && fid !== 0) {
-      return { kind: 'board', fid };
-    }
-  }
-
-  const isNgaScheme = /^(?:nga|ngabbs):\/\//i.test(url);
-  const isNgaWebHost =
-    /(?:^|\/\/)[^/]*(?:nga\.178\.com|ngabbs\.com|bbs\.nga\.cn|g\.nga\.cn|nga\.cn)/i.test(url);
-
-  if (!isNgaScheme && !isNgaWebHost) {
-    return null;
-  }
-
-  const tidMatch =
-    url.match(/[?&]tid=(\d{4,14})/i) ||
-    (isNgaScheme ? url.match(/(?:\/thread\/|tid=)(\d{4,14})/i) : null);
-  if (tidMatch?.[1]) {
-    const tid = Number(tidMatch[1]);
-    if (tid > 0) {
-      const pageM = url.match(/[?&]page=(\d+)/i);
-      const pidM = url.match(/[?&]pid=(\d+)/i);
-      const authorM = url.match(/[?&]authorid=(\d+)/i);
-      return {
-        kind: 'thread',
-        tid,
-        page: pageM?.[1] ? Math.max(1, Number(pageM[1]) || 1) : undefined,
-        pid: pidM?.[1] ? Number(pidM[1]) || undefined : undefined,
-        authorid: authorM?.[1] ? Number(authorM[1]) || undefined : undefined,
-      };
-    }
-  }
-
-  const fidMatch =
-    url.match(/[?&]fid=(-?\d{1,10})/i) ||
-    (isNgaScheme ? url.match(/(?:\/board\/|\/forum\/|fid=)(-?\d{1,10})/i) : null);
-  if (fidMatch?.[1]) {
-    const fid = Number(fidMatch[1]);
-    if (Number.isFinite(fid) && fid !== 0) {
-      return { kind: 'board', fid };
-    }
+  const embeddedRe =
+    /(?:ngamobileapp|ngabbs|nga|https?):\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'*+,;=%]+/gi;
+  let match: RegExpExecArray | null;
+  while ((match = embeddedRe.exec(trimmed)) !== null) {
+    const candidate = match[0].replace(/[,.!?;:)]+$/, '');
+    const parsed = parseSingleNgaShareUrl(candidate);
+    if (parsed) return parsed;
   }
 
   return null;

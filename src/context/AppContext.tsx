@@ -19,6 +19,7 @@ import {
   type NgaPalette,
 } from '../constants/ngaTheme';
 import {
+  clearWebViewCookiesNative,
   restoreSystemBrightness,
   setAppBrightness as setNativeAppBrightness,
 } from '../../modules/nga-native-tools';
@@ -104,6 +105,13 @@ interface AppContextValue {
   markNotificationsRead: (ts?: number) => Promise<void>;
 }
 
+const SLIDER_PERSIST_DEBOUNCE_MS = 200;
+const FOREGROUND_SYNC_THROTTLE_MS = 15_000;
+
+function settledValue<T>(res: PromiseSettledResult<T>, fallback: T): T {
+  return res.status === 'fulfilled' ? res.value : fallback;
+}
+
 const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
@@ -124,38 +132,121 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [fontScale, setFontScaleState] = useState<number>(DEFAULT_FONT_SCALE);
   const [appBrightness, setAppBrightnessState] = useState<number | null>(null);
   const [prevPageLanding, setPrevPageLandingState] = useState<PrevPageLanding>('bottom');
-  const appBrightnessRef = useRef<number | null>(null);
-  appBrightnessRef.current = appBrightness;
   const [notiReadTs, setNotiReadTs] = useState<number>(0);
   const [unreadNotiCount, setUnreadNotiCount] = useState<number>(0);
-  const notiReadTsRef = useRef<number>(0);
-  notiReadTsRef.current = notiReadTs;
   const [autoCheckIn, setAutoCheckInState] = useState<boolean>(true);
   const [checkInStat, setCheckInStat] = useState<NgaCheckInStat | null>(null);
   const [lastCheckInRewardText, setLastCheckInRewardText] = useState<string | null>(null);
   const [postMutationSignal, setPostMutationSignal] = useState<PostMutationSignal | null>(null);
+
+  // Monotonic session epoch guards every async account operation against cross-account pollution
+  const sessionEpochRef = useRef<number>(0);
+  const loginAttemptSeqRef = useRef<number>(0);
+  const sessionRef = useRef<NgaSession | null>(null);
+  sessionRef.current = session;
+
+  const autoCheckInRef = useRef<boolean>(true);
+  autoCheckInRef.current = autoCheckIn;
+  const checkInStatRef = useRef<NgaCheckInStat | null>(null);
+  checkInStatRef.current = checkInStat;
+  const notiReadTsRef = useRef<number>(0);
+  notiReadTsRef.current = notiReadTs;
+  const appBrightnessRef = useRef<number | null>(null);
+  appBrightnessRef.current = appBrightness;
+
+  const accountBoardsRef = useRef<BoardEntry[] | null>(null);
+  accountBoardsRef.current = accountBoards;
+  const pinnedBoardsRef = useRef<BoardEntry[]>(DEFAULT_PINNED_BOARDS);
+  pinnedBoardsRef.current = pinnedBoards;
+  const boardOrderRef = useRef<string[]>([]);
+  boardOrderRef.current = boardOrder;
+
   const lastAutoCheckInKeyRef = useRef<string>('');
-  const autoCheckInRunningRef = useRef<boolean>(false);
+  const autoCheckInRunningEpochRef = useRef<number | null>(null);
+  const lastForegroundSyncAtRef = useRef<number>(0);
+
+  // Debounced & serialized persistence for high-frequency sliders (cardOpacity / appBrightness)
+  const cardOpacityTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingCardOpacityRef = useRef<number | null>(null);
+  const cardOpacityPersistChainRef = useRef<Promise<void>>(Promise.resolve());
+  const cardOpacityResolversRef = useRef<Array<() => void>>([]);
+
+  const brightnessSeqRef = useRef<number>(0);
+  const brightnessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingBrightnessRef = useRef<{ seq: number; value: number | null } | null>(null);
+  const nativeBrightnessChainRef = useRef<Promise<void>>(Promise.resolve());
+  const brightnessPersistChainRef = useRef<Promise<void>>(Promise.resolve());
+  const brightnessResolversRef = useRef<Array<() => void>>([]);
+
+  // Flush any pending slider debounced writes cleanly on unmount
+  useEffect(() => {
+    return () => {
+      if (cardOpacityTimerRef.current) {
+        clearTimeout(cardOpacityTimerRef.current);
+        cardOpacityTimerRef.current = null;
+      }
+      if (pendingCardOpacityRef.current !== null) {
+        const val = pendingCardOpacityRef.current;
+        pendingCardOpacityRef.current = null;
+        const resolvers = cardOpacityResolversRef.current.splice(0);
+        cardOpacityPersistChainRef.current = cardOpacityPersistChainRef.current
+          .then(() => ngaStorage.saveCardOpacity(val))
+          .catch(() => undefined)
+          .finally(() => {
+            resolvers.forEach((resolve) => resolve());
+          });
+      }
+
+      if (brightnessTimerRef.current) {
+        clearTimeout(brightnessTimerRef.current);
+        brightnessTimerRef.current = null;
+      }
+      if (pendingBrightnessRef.current !== null) {
+        const pending = pendingBrightnessRef.current;
+        pendingBrightnessRef.current = null;
+        const resolvers = brightnessResolversRef.current.splice(0);
+        brightnessPersistChainRef.current = brightnessPersistChainRef.current
+          .then(async () => {
+            if (pending.seq !== brightnessSeqRef.current) return;
+            await ngaStorage.saveAppBrightness(pending.value);
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            resolvers.forEach((resolve) => resolve());
+          });
+      }
+    };
+  }, []);
 
   const notifyPostCreated = useCallback((signal: Omit<PostMutationSignal, 'ts'>) => {
     setPostMutationSignal({ ...signal, ts: Date.now() });
   }, []);
 
   const runAutoCheckInIfNeeded = useCallback(
-    async (activeSession: NgaSession | null, enabled: boolean) => {
-      if (!activeSession?.uid || !enabled || autoCheckInRunningRef.current) return;
+    async (activeSession: NgaSession | null, enabled: boolean, expectedEpoch?: number) => {
+      const epoch = expectedEpoch ?? sessionEpochRef.current;
+      if (!activeSession?.uid || !enabled) return;
+      if (epoch !== sessionEpochRef.current) return;
+      if (autoCheckInRunningEpochRef.current === epoch) return;
+
       // v2 suffix ensures users upgrading from <=1.4.0 automatically claim today's check-in missions once
       const todayKey = `v2:${activeSession.uid}:${getBjtDayKey()}`;
       if (lastAutoCheckInKeyRef.current === todayKey) return;
 
-      autoCheckInRunningRef.current = true;
+      autoCheckInRunningEpochRef.current = epoch;
       try {
         const stat = await ngaApi.fetchCheckInStat(activeSession);
+        if (epoch !== sessionEpochRef.current) return;
+        checkInStatRef.current = stat;
         setCheckInStat(stat);
+
         if (stat.checkedInToday) {
-          // Already checked in today -> still sync check-in mission rewards once for today
           const claimed = await ngaApi.claimCheckInMissions(activeSession, stat).catch(() => null);
-          if (claimed?.stat) setCheckInStat(claimed.stat);
+          if (epoch !== sessionEpochRef.current) return;
+          if (claimed?.stat) {
+            checkInStatRef.current = claimed.stat;
+            setCheckInStat(claimed.stat);
+          }
           if (claimed?.rewards?.summaryText) {
             setLastCheckInRewardText(claimed.rewards.summaryText);
           }
@@ -163,16 +254,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           await ngaStorage.saveLastAutoCheckIn(todayKey);
           return;
         }
+
         const res = await ngaApi.performCheckIn(activeSession);
+        if (epoch !== sessionEpochRef.current) return;
         if (res.stat) {
+          checkInStatRef.current = res.stat;
           setCheckInStat(res.stat);
         } else {
-          setCheckInStat({
+          const fallbackStat: NgaCheckInStat = {
             ...stat,
             checkedInToday: true,
             sum: res.alreadyCheckedIn ? stat.sum : stat.sum + 1,
             continued: res.alreadyCheckedIn ? stat.continued : stat.continued + 1,
-          });
+          };
+          checkInStatRef.current = fallbackStat;
+          setCheckInStat(fallbackStat);
         }
         if (res.rewards?.summaryText) {
           setLastCheckInRewardText(res.rewards.summaryText);
@@ -182,113 +278,227 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       } catch {
         // Silent failure on background auto check-in; user can still manually tap
       } finally {
-        autoCheckInRunningRef.current = false;
+        if (autoCheckInRunningEpochRef.current === epoch) {
+          autoCheckInRunningEpochRef.current = null;
+        }
       }
     },
     []
   );
 
+  // Cold-start hydration: Promise.allSettled + try/finally guarantees splash screen NEVER hangs
   useEffect(() => {
     let active = true;
-    (async () => {
-      const [s, h, b, vb, bo, t, n, ac, lastAc, bgPref, opacityVal, fontScaleVal, brightnessVal, prevLandingVal] = await Promise.all([
-        ngaStorage.loadSession(),
-        ngaStorage.loadHistory(),
-        ngaStorage.loadPinnedBoards(),
-        ngaStorage.loadVisitedBoards(),
-        ngaStorage.loadBoardOrder(),
-        ngaStorage.loadThemePref(),
-        ngaStorage.loadNotiReadTs(),
-        ngaStorage.loadAutoCheckIn(),
-        ngaStorage.loadLastAutoCheckIn(),
-        ngaStorage.loadBackgroundPref(),
-        ngaStorage.loadCardOpacity(),
-        ngaStorage.loadFontScale(),
-        ngaStorage.loadAppBrightness(),
-        ngaStorage.loadPrevPageLanding(),
-      ]);
-      if (!active) return;
-      setSession(s);
-      setHistory(h);
-      setPinnedBoards(b);
-      setVisitedBoards(vb);
-      setBoardOrder(bo);
-      setThemePrefState(t);
-      setNotiReadTs(n);
-      setAutoCheckInState(ac);
-      lastAutoCheckInKeyRef.current = lastAc;
-      setBackgroundPrefState(bgPref);
-      setCardOpacityState(opacityVal);
-      setFontScaleState(fontScaleVal);
-      setAppBrightnessState(brightnessVal);
-      setPrevPageLandingState(prevLandingVal);
-      if (brightnessVal !== null) {
-        setNativeAppBrightness(brightnessVal).catch(() => undefined);
-      } else {
-        restoreSystemBrightness().catch(() => undefined);
-      }
-      setIsHydrated(true);
+    const hydrateEpoch = sessionEpochRef.current;
 
-      if (s?.uid) {
-        try {
-          const [p, favBoards] = await Promise.all([
-            ngaApi.fetchUserProfile(s.uid, s).catch(() => null),
-            ngaApi.fetchFavoriteBoards(s).catch(() => null),
-          ]);
-          if (active && p) setProfile(p);
-          if (active && favBoards) setAccountBoards(favBoards);
-        } catch {
-          // ignore transient network errors on cold start
-        }
-        if (active) {
-          if (ac) {
-            runAutoCheckInIfNeeded(s, true).catch(() => undefined);
-          } else {
-            ngaApi.fetchCheckInStat(s).then((st) => active && setCheckInStat(st)).catch(() => undefined);
-          }
-          ngaApi
-            .fetchNotifications(s)
-            .then((res) => {
-              if (!active) return;
-              const all = [...res.replies, ...res.pms, ...res.approbations];
-              setUnreadNotiCount(all.filter((item) => item.timestamp > n).length);
+    (async () => {
+      let hydratedSession: NgaSession | null = null;
+      let hydratedNotiReadTs = 0;
+      let hydratedAutoCheckIn = true;
+
+      try {
+        const results = await Promise.allSettled([
+          ngaStorage.loadSession(),
+          ngaStorage.loadHistory(),
+          ngaStorage.loadPinnedBoards(),
+          ngaStorage.loadVisitedBoards(),
+          ngaStorage.loadBoardOrder(),
+          ngaStorage.loadThemePref(),
+          ngaStorage.loadNotiReadTs(),
+          ngaStorage.loadAutoCheckIn(),
+          ngaStorage.loadLastAutoCheckIn(),
+          ngaStorage.loadBackgroundPref(),
+          ngaStorage.loadCardOpacity(),
+          ngaStorage.loadFontScale(),
+          ngaStorage.loadAppBrightness(),
+          ngaStorage.loadPrevPageLanding(),
+        ]);
+        if (!active) return;
+
+        const s = settledValue(results[0], null);
+        const h = settledValue(results[1], []);
+        const b = settledValue(results[2], DEFAULT_PINNED_BOARDS);
+        const vb = settledValue(results[3], []);
+        const bo = settledValue(results[4], []);
+        const t = settledValue(results[5], 'auto' as ThemePreference);
+        const n = settledValue(results[6], 0);
+        const ac = settledValue(results[7], true);
+        const lastAc = settledValue(results[8], '');
+        const bgPref = settledValue(results[9], DEFAULT_BACKGROUND_PREF);
+        const opacityVal = settledValue(results[10], DEFAULT_CARD_OPACITY);
+        const fontScaleVal = settledValue(results[11], DEFAULT_FONT_SCALE);
+        const brightnessVal = settledValue(results[12], null);
+        const prevLandingVal = settledValue(results[13], 'bottom' as PrevPageLanding);
+
+        setHistory(h);
+        pinnedBoardsRef.current = b;
+        setPinnedBoards(b);
+        setVisitedBoards(vb);
+        boardOrderRef.current = bo;
+        setBoardOrder(bo);
+        setThemePrefState(t);
+        autoCheckInRef.current = ac;
+        setAutoCheckInState(ac);
+        setBackgroundPrefState(bgPref);
+        setCardOpacityState(opacityVal);
+        setFontScaleState(fontScaleVal);
+        setPrevPageLandingState(prevLandingVal);
+
+        // Apply hydrated brightness only if user hasn't already changed brightness
+        if (brightnessSeqRef.current === 0) {
+          appBrightnessRef.current = brightnessVal;
+          setAppBrightnessState(brightnessVal);
+          const initSeq = brightnessSeqRef.current;
+          nativeBrightnessChainRef.current = nativeBrightnessChainRef.current
+            .then(async () => {
+              if (initSeq !== brightnessSeqRef.current) return;
+              if (brightnessVal !== null) {
+                await setNativeAppBrightness(brightnessVal);
+              } else {
+                await restoreSystemBrightness();
+              }
             })
             .catch(() => undefined);
         }
+
+        // Only apply hydrated session if no login/logout happened while storage was loading
+        if (hydrateEpoch === sessionEpochRef.current) {
+          sessionRef.current = s;
+          setSession(s);
+          notiReadTsRef.current = n;
+          setNotiReadTs(n);
+          lastAutoCheckInKeyRef.current = lastAc;
+          hydratedSession = s;
+          hydratedNotiReadTs = n;
+          hydratedAutoCheckIn = ac;
+        }
+      } catch {
+        // Fallback safely to defaults; finally guarantees isHydrated becomes true
+      } finally {
+        if (active) {
+          setIsHydrated(true);
+        }
       }
+
+      if (!active || !hydratedSession?.uid || hydrateEpoch !== sessionEpochRef.current) {
+        return;
+      }
+
+      const bgEpoch = sessionEpochRef.current;
+      try {
+        const [p, favBoards] = await Promise.all([
+          ngaApi.fetchUserProfile(hydratedSession.uid, hydratedSession).catch(() => null),
+          ngaApi.fetchFavoriteBoards(hydratedSession).catch(() => null),
+        ]);
+        if (!active || bgEpoch !== sessionEpochRef.current) return;
+        if (p) setProfile(p);
+        if (favBoards) {
+          accountBoardsRef.current = favBoards;
+          setAccountBoards(favBoards);
+        }
+      } catch {
+        // ignore transient network errors on cold start
+      }
+
+      if (!active || bgEpoch !== sessionEpochRef.current) return;
+
+      if (hydratedAutoCheckIn) {
+        runAutoCheckInIfNeeded(hydratedSession, true, bgEpoch).catch(() => undefined);
+      } else {
+        ngaApi
+          .fetchCheckInStat(hydratedSession)
+          .then((st) => {
+            if (!active || bgEpoch !== sessionEpochRef.current) return;
+            checkInStatRef.current = st;
+            setCheckInStat(st);
+          })
+          .catch(() => undefined);
+      }
+
+      ngaApi
+        .fetchNotifications(hydratedSession)
+        .then((res) => {
+          if (!active || bgEpoch !== sessionEpochRef.current) return;
+          const all = [...res.replies, ...res.pms, ...res.approbations];
+          const threshold = Math.max(hydratedNotiReadTs, notiReadTsRef.current);
+          const count = all.filter((item) => item.timestamp > threshold).length;
+          setUnreadNotiCount((prev) => (prev === count ? prev : count));
+        })
+        .catch(() => undefined);
     })();
+
     return () => {
       active = false;
     };
-  }, []);
+  }, [runAutoCheckInIfNeeded]);
 
   const refreshFavoriteBoards = useCallback(async () => {
-    if (!session) return;
-    const favBoards = await ngaApi.fetchFavoriteBoards(session);
+    const activeSession = sessionRef.current;
+    if (!activeSession) return;
+    const epoch = sessionEpochRef.current;
+    const favBoards = await ngaApi.fetchFavoriteBoards(activeSession);
+    if (epoch !== sessionEpochRef.current) return;
+    accountBoardsRef.current = favBoards;
     setAccountBoards(favBoards);
-  }, [session]);
+  }, []);
 
   const refreshProfile = useCallback(async () => {
-    if (!session?.uid) return;
+    const activeSession = sessionRef.current;
+    if (!activeSession?.uid) return;
+    const epoch = sessionEpochRef.current;
     try {
-      const p = await ngaApi.fetchUserProfile(session.uid, session);
-      if (p) {
-        setProfile(p);
+      const p = await ngaApi.fetchUserProfile(activeSession.uid, activeSession);
+      if (epoch !== sessionEpochRef.current || !p) return;
+      setProfile(p);
+      const latestSession = sessionRef.current;
+      if (!latestSession || epoch !== sessionEpochRef.current) return;
+      if (latestSession.username !== p.username || latestSession.avatar !== p.avatar) {
         const updatedSession: NgaSession = {
-          ...session,
+          ...latestSession,
           username: p.username,
           avatar: p.avatar,
         };
+        sessionRef.current = updatedSession;
         setSession(updatedSession);
         await ngaStorage.saveSession(updatedSession);
       }
     } catch {
-      // ignore
+      // ignore transient network errors
     }
-  }, [session]);
+  }, []);
+
+  const syncUnreadCountFromItems = useCallback((timestamps: number[]) => {
+    const readTs = notiReadTsRef.current;
+    const count = timestamps.filter((t) => t > readTs).length;
+    setUnreadNotiCount((prev) => (prev === count ? prev : count));
+  }, []);
+
+  const refreshUnreadCount = useCallback(
+    async (sessionOverride?: NgaSession | null, readTsOverride?: number): Promise<number> => {
+      const activeSession = sessionOverride !== undefined ? sessionOverride : sessionRef.current;
+      const epoch = sessionEpochRef.current;
+      if (!activeSession?.uid) {
+        setUnreadNotiCount((prev) => (prev === 0 ? prev : 0));
+        return 0;
+      }
+      try {
+        const res = await ngaApi.fetchNotifications(activeSession);
+        if (epoch !== sessionEpochRef.current) return 0;
+        const all = [...res.replies, ...res.pms, ...res.approbations];
+        const threshold = readTsOverride !== undefined ? readTsOverride : notiReadTsRef.current;
+        const count = all.filter((item) => item.timestamp > threshold).length;
+        setUnreadNotiCount((prev) => (prev === count ? prev : count));
+        return count;
+      } catch {
+        return 0;
+      }
+    },
+    []
+  );
 
   const loginWithCredentials = useCallback(
     async (uid: string, cid: string, extraCookie?: string) => {
+      const attemptSeq = ++loginAttemptSeqRef.current;
       const cleanUid = uid.trim();
       const cleanCid = cid.trim();
       const nextSession: NgaSession = {
@@ -300,100 +510,136 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       // Verify session can read user favorites (confirms valid auth cookie)
       await ngaApi.fetchFavoriteThreads(nextSession, '1', 1);
+      if (attemptSeq !== loginAttemptSeqRef.current) return null;
 
       const [fetchedProfile, favBoards] = await Promise.all([
         ngaApi.fetchUserProfile(cleanUid, nextSession).catch(() => null),
         ngaApi.fetchFavoriteBoards(nextSession).catch(() => null),
       ]);
+      if (attemptSeq !== loginAttemptSeqRef.current) return null;
 
       const finalSession: NgaSession = {
         ...nextSession,
         username: fetchedProfile?.username,
         avatar: fetchedProfile?.avatar,
       };
+
+      // Advance session epoch and synchronously wipe all previous account-scoped state
+      const nextEpoch = ++sessionEpochRef.current;
+      sessionRef.current = finalSession;
       setSession(finalSession);
       setProfile(fetchedProfile);
-      if (favBoards) setAccountBoards(favBoards);
-      await ngaStorage.saveSession(finalSession);
-      if (autoCheckIn) {
-        runAutoCheckInIfNeeded(finalSession, true).catch(() => undefined);
+
+      const nextAccountBoards = favBoards ?? null;
+      accountBoardsRef.current = nextAccountBoards;
+      setAccountBoards(nextAccountBoards);
+
+      checkInStatRef.current = null;
+      setCheckInStat(null);
+      setLastCheckInRewardText(null);
+      notiReadTsRef.current = 0;
+      setNotiReadTs(0);
+      setUnreadNotiCount(0);
+      lastAutoCheckInKeyRef.current = '';
+      autoCheckInRunningEpochRef.current = null;
+      lastForegroundSyncAtRef.current = 0;
+
+      await Promise.allSettled([
+        ngaStorage.saveSession(finalSession),
+        ngaStorage.saveNotiReadTs(0),
+      ]);
+
+      if (nextEpoch !== sessionEpochRef.current) return fetchedProfile;
+
+      if (autoCheckInRef.current) {
+        runAutoCheckInIfNeeded(finalSession, true, nextEpoch).catch(() => undefined);
+      } else {
+        ngaApi
+          .fetchCheckInStat(finalSession)
+          .then((st) => {
+            if (nextEpoch !== sessionEpochRef.current) return;
+            checkInStatRef.current = st;
+            setCheckInStat(st);
+          })
+          .catch(() => undefined);
       }
+      refreshUnreadCount(finalSession, 0).catch(() => undefined);
+
       return fetchedProfile;
     },
-    [autoCheckIn, runAutoCheckInIfNeeded]
-  );
-
-  const syncUnreadCountFromItems = useCallback((timestamps: number[]) => {
-    const readTs = notiReadTsRef.current;
-    const count = timestamps.filter((t) => t > readTs).length;
-    setUnreadNotiCount(count);
-  }, []);
-
-  const refreshUnreadCount = useCallback(
-    async (sessionOverride?: NgaSession | null, readTsOverride?: number): Promise<number> => {
-      const activeSession = sessionOverride !== undefined ? sessionOverride : session;
-      if (!activeSession?.uid) {
-        setUnreadNotiCount(0);
-        return 0;
-      }
-      try {
-        const res = await ngaApi.fetchNotifications(activeSession);
-        const all = [...res.replies, ...res.pms, ...res.approbations];
-        const threshold = readTsOverride !== undefined ? readTsOverride : notiReadTsRef.current;
-        const count = all.filter((item) => item.timestamp > threshold).length;
-        setUnreadNotiCount(count);
-        return count;
-      } catch {
-        return 0;
-      }
-    },
-    [session]
+    [refreshUnreadCount, runAutoCheckInIfNeeded]
   );
 
   const logout = useCallback(async () => {
+    // Cancel any in-flight login and invalidate all in-flight account fetches
+    ++loginAttemptSeqRef.current;
+    ++sessionEpochRef.current;
+
+    sessionRef.current = null;
     setSession(null);
     setProfile(null);
+    accountBoardsRef.current = null;
     setAccountBoards(null);
+    checkInStatRef.current = null;
     setCheckInStat(null);
     setLastCheckInRewardText(null);
+    notiReadTsRef.current = 0;
+    setNotiReadTs(0);
     setUnreadNotiCount(0);
-    await ngaStorage.saveSession(null);
+    lastAutoCheckInKeyRef.current = '';
+    autoCheckInRunningEpochRef.current = null;
+    lastForegroundSyncAtRef.current = 0;
+
+    await Promise.allSettled([
+      ngaStorage.saveSession(null),
+      ngaStorage.saveNotiReadTs(0),
+      ngaStorage.saveLastAutoCheckIn(''),
+      typeof clearWebViewCookiesNative === 'function'
+        ? clearWebViewCookiesNative()
+        : Promise.resolve(false),
+    ]);
   }, []);
 
   const setAutoCheckIn = useCallback(
     async (enabled: boolean) => {
+      autoCheckInRef.current = enabled;
       setAutoCheckInState(enabled);
       await ngaStorage.saveAutoCheckIn(enabled);
-      if (enabled && session) {
-        runAutoCheckInIfNeeded(session, true).catch(() => undefined);
+      const activeSession = sessionRef.current;
+      if (enabled && activeSession) {
+        runAutoCheckInIfNeeded(activeSession, true, sessionEpochRef.current).catch(() => undefined);
       }
     },
-    [session, runAutoCheckInIfNeeded]
+    [runAutoCheckInIfNeeded]
   );
 
   const refreshCheckInStat = useCallback(async (): Promise<NgaCheckInStat | null> => {
-    if (!session) {
+    const activeSession = sessionRef.current;
+    const epoch = sessionEpochRef.current;
+    if (!activeSession) {
+      checkInStatRef.current = null;
       setCheckInStat(null);
       return null;
     }
-    const stat = await ngaApi.fetchCheckInStat(session);
+    const stat = await ngaApi.fetchCheckInStat(activeSession);
+    if (epoch !== sessionEpochRef.current) return null;
+    checkInStatRef.current = stat;
     setCheckInStat(stat);
-    if (stat.checkedInToday) {
-      const todayKey = `${session.uid}:${getBjtDayKey()}`;
-      lastAutoCheckInKeyRef.current = todayKey;
-      await ngaStorage.saveLastAutoCheckIn(todayKey);
-    }
     return stat;
-  }, [session]);
+  }, []);
 
   const performCheckInNow = useCallback(async () => {
-    if (!session) return null;
-    const res = await ngaApi.performCheckIn(session);
+    const activeSession = sessionRef.current;
+    const epoch = sessionEpochRef.current;
+    if (!activeSession) return null;
+    const res = await ngaApi.performCheckIn(activeSession);
+    if (epoch !== sessionEpochRef.current) return null;
     if (res.stat) {
+      checkInStatRef.current = res.stat;
       setCheckInStat(res.stat);
     } else {
-      setCheckInStat((prev) =>
-        prev
+      setCheckInStat((prev) => {
+        const nextStat: NgaCheckInStat = prev
           ? {
               ...prev,
               checkedInToday: true,
@@ -405,54 +651,69 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               sum: 1,
               lastTime: Math.floor(Date.now() / 1000),
               checkedInToday: true,
-            }
-      );
+            };
+        checkInStatRef.current = nextStat;
+        return nextStat;
+      });
     }
     if (res.rewards?.summaryText) {
       setLastCheckInRewardText(res.rewards.summaryText);
     }
-    const todayKey = `v2:${session.uid}:${getBjtDayKey()}`;
+    const todayKey = `v2:${activeSession.uid}:${getBjtDayKey()}`;
     lastAutoCheckInKeyRef.current = todayKey;
     await ngaStorage.saveLastAutoCheckIn(todayKey);
     return res;
-  }, [session]);
+  }, []);
 
   const claimCheckInRewardsNow = useCallback(async () => {
-    if (!session) return null;
-    const res = await ngaApi.claimCheckInMissions(session, checkInStat);
+    const activeSession = sessionRef.current;
+    const epoch = sessionEpochRef.current;
+    if (!activeSession) return null;
+    const res = await ngaApi.claimCheckInMissions(activeSession, checkInStatRef.current);
+    if (epoch !== sessionEpochRef.current) return null;
     if (res.stat) {
+      checkInStatRef.current = res.stat;
       setCheckInStat(res.stat);
     }
     if (res.rewards?.summaryText) {
       setLastCheckInRewardText(res.rewards.summaryText);
     }
-    const todayKey = `v2:${session.uid}:${getBjtDayKey()}`;
+    const todayKey = `v2:${activeSession.uid}:${getBjtDayKey()}`;
     lastAutoCheckInKeyRef.current = todayKey;
     await ngaStorage.saveLastAutoCheckIn(todayKey);
     return res;
-  }, [session, checkInStat]);
+  }, []);
 
-  // Also check on returning to foreground (auto check-in across midnight + unread notifications badge)
+  const hasSession = Boolean(session?.uid);
+
+  // Foreground resume check (15s minimum throttle) + 90s periodic unread sync
   useEffect(() => {
-    if (!isHydrated || !session) return;
+    if (!isHydrated || !hasSession) return;
     const sub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') {
-        if (autoCheckIn) {
-          runAutoCheckInIfNeeded(session, autoCheckIn).catch(() => undefined);
-        }
-        refreshUnreadCount(session).catch(() => undefined);
+      if (nextState !== 'active') return;
+      const now = Date.now();
+      if (now - lastForegroundSyncAtRef.current < FOREGROUND_SYNC_THROTTLE_MS) return;
+      lastForegroundSyncAtRef.current = now;
+
+      const activeSession = sessionRef.current;
+      if (!activeSession?.uid) return;
+      const epoch = sessionEpochRef.current;
+      if (autoCheckInRef.current) {
+        runAutoCheckInIfNeeded(activeSession, true, epoch).catch(() => undefined);
       }
+      refreshUnreadCount(activeSession).catch(() => undefined);
     });
     const timer = setInterval(() => {
-      if (AppState.currentState === 'active') {
-        refreshUnreadCount(session).catch(() => undefined);
-      }
+      if (AppState.currentState !== 'active') return;
+      const activeSession = sessionRef.current;
+      if (!activeSession?.uid) return;
+      refreshUnreadCount(activeSession).catch(() => undefined);
     }, 90_000);
     return () => {
       sub.remove();
       clearInterval(timer);
     };
-  }, [isHydrated, session, autoCheckIn, runAutoCheckInIfNeeded, refreshUnreadCount]);
+  }, [isHydrated, hasSession, runAutoCheckInIfNeeded, refreshUnreadCount]);
 
   const recordHistory = useCallback(async (item: NgaHistoryItem) => {
     const next = await ngaStorage.upsertHistory(item);
@@ -482,11 +743,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const isAccountBoardsSynced = Boolean(session && accountBoards !== null);
+  const isAccountBoardsSyncedRef = useRef<boolean>(false);
+  isAccountBoardsSyncedRef.current = isAccountBoardsSynced;
 
   const favoriteBoards = useMemo(() => {
     const base = isAccountBoardsSynced && accountBoards ? accountBoards : pinnedBoards;
     return applyBoardOrder(base, boardOrder);
   }, [accountBoards, boardOrder, isAccountBoardsSynced, pinnedBoards]);
+  const favoriteBoardsRef = useRef<BoardEntry[]>(favoriteBoards);
+  favoriteBoardsRef.current = favoriteBoards;
 
   const isBoardPinned = useCallback(
     (fid: string, stid?: string) => {
@@ -496,68 +761,81 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [favoriteBoards]
   );
 
-  const togglePinBoard = useCallback(
-    async (board: BoardEntry): Promise<boolean> => {
-      const targetKey = getBoardKey(board);
+  const togglePinBoard = useCallback(async (board: BoardEntry): Promise<boolean> => {
+    const targetKey = getBoardKey(board);
+    const activeSession = sessionRef.current;
+    const curAccountBoards = accountBoardsRef.current;
+    const curBoardOrder = boardOrderRef.current;
+    const epoch = sessionEpochRef.current;
 
-      if (session && accountBoards !== null) {
-        const prevAccount = accountBoards;
-        const prevOrder = boardOrder;
-        const exists = prevAccount.some((b) => boardMatches(b, board));
-        const nextAccount = exists
-          ? prevAccount.filter((b) => !boardMatches(b, board))
-          : [board, ...prevAccount];
-        const nextOrder = exists
-          ? prevOrder.filter((k) => k !== targetKey)
-          : [targetKey, ...prevOrder.filter((k) => k !== targetKey)];
+    if (activeSession && curAccountBoards !== null) {
+      const prevAccount = curAccountBoards;
+      const prevOrder = curBoardOrder;
+      const exists = prevAccount.some((b) => boardMatches(b, board));
+      const nextAccount = exists
+        ? prevAccount.filter((b) => !boardMatches(b, board))
+        : [board, ...prevAccount];
+      const nextOrder = exists
+        ? prevOrder.filter((k) => k !== targetKey)
+        : [targetKey, ...prevOrder.filter((k) => k !== targetKey)];
 
-        setAccountBoards(nextAccount);
-        setBoardOrder(nextOrder);
-        try {
-          if (exists) {
-            await ngaApi.removeFavoriteBoard(session, board);
-          } else {
-            await ngaApi.addFavoriteBoard(session, board);
-          }
+      accountBoardsRef.current = nextAccount;
+      boardOrderRef.current = nextOrder;
+      setAccountBoards(nextAccount);
+      setBoardOrder(nextOrder);
+      try {
+        if (exists) {
+          await ngaApi.removeFavoriteBoard(activeSession, board);
+        } else {
+          await ngaApi.addFavoriteBoard(activeSession, board);
+        }
+        if (epoch === sessionEpochRef.current) {
           await ngaStorage.saveBoardOrder(nextOrder);
-          return !exists;
-        } catch (err) {
+        }
+        return !exists;
+      } catch (err) {
+        // Guard rollback against account switch / logout during the in-flight request
+        if (epoch === sessionEpochRef.current) {
+          accountBoardsRef.current = prevAccount;
+          boardOrderRef.current = prevOrder;
           setAccountBoards(prevAccount);
           setBoardOrder(prevOrder);
-          throw err;
         }
+        throw err;
       }
+    }
 
-      const exists = pinnedBoards.some((b) => boardMatches(b, board));
-      const next = exists
-        ? pinnedBoards.filter((b) => !boardMatches(b, board))
-        : [board, ...pinnedBoards];
-      const nextOrder = exists
-        ? boardOrder.filter((k) => k !== targetKey)
-        : [targetKey, ...boardOrder.filter((k) => k !== targetKey)];
-      setPinnedBoards(next);
-      setBoardOrder(nextOrder);
-      await Promise.all([
-        ngaStorage.savePinnedBoards(next),
-        ngaStorage.saveBoardOrder(nextOrder),
-      ]);
-      return !exists;
-    },
-    [accountBoards, boardOrder, pinnedBoards, session]
-  );
+    const curPinned = pinnedBoardsRef.current;
+    const exists = curPinned.some((b) => boardMatches(b, board));
+    const next = exists
+      ? curPinned.filter((b) => !boardMatches(b, board))
+      : [board, ...curPinned];
+    const nextOrder = exists
+      ? curBoardOrder.filter((k) => k !== targetKey)
+      : [targetKey, ...curBoardOrder.filter((k) => k !== targetKey)];
+    pinnedBoardsRef.current = next;
+    boardOrderRef.current = nextOrder;
+    setPinnedBoards(next);
+    setBoardOrder(nextOrder);
+    await Promise.all([
+      ngaStorage.savePinnedBoards(next),
+      ngaStorage.saveBoardOrder(nextOrder),
+    ]);
+    return !exists;
+  }, []);
 
   const removeFavoriteBoard = useCallback(
     async (board: BoardEntry) => {
-      const exists = favoriteBoards.some((b) => boardMatches(b, board));
+      const exists = favoriteBoardsRef.current.some((b) => boardMatches(b, board));
       if (!exists) return;
       await togglePinBoard(board);
     },
-    [favoriteBoards, togglePinBoard]
+    [togglePinBoard]
   );
 
   const moveFavoriteBoard = useCallback(
     async (board: BoardEntry, direction: 'left' | 'right' | 'top') => {
-      const current = [...favoriteBoards];
+      const current = [...favoriteBoardsRef.current];
       const idx = current.findIndex((b) => boardMatches(b, board));
       if (idx < 0) return;
 
@@ -570,11 +848,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const [moved] = current.splice(idx, 1);
       current.splice(targetIdx, 0, moved);
       const nextOrder = current.map((b) => getBoardKey(b));
+      boardOrderRef.current = nextOrder;
       setBoardOrder(nextOrder);
-      if (isAccountBoardsSynced) {
+      if (isAccountBoardsSyncedRef.current) {
+        accountBoardsRef.current = current;
         setAccountBoards(current);
         await ngaStorage.saveBoardOrder(nextOrder);
       } else {
+        pinnedBoardsRef.current = current;
         setPinnedBoards(current);
         await Promise.all([
           ngaStorage.savePinnedBoards(current),
@@ -582,7 +863,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ]);
       }
     },
-    [favoriteBoards, isAccountBoardsSynced]
+    []
   );
 
   const setThemePref = useCallback(async (pref: ThemePreference) => {
@@ -595,10 +876,33 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await ngaStorage.saveBackgroundPref(pref);
   }, []);
 
-  const setCardOpacity = useCallback(async (opacity: number) => {
+  const setCardOpacity = useCallback((opacity: number): Promise<void> => {
     const safe = clampCardOpacity(opacity);
     setCardOpacityState(safe);
-    await ngaStorage.saveCardOpacity(safe);
+    pendingCardOpacityRef.current = safe;
+
+    return new Promise<void>((resolve) => {
+      cardOpacityResolversRef.current.push(resolve);
+      if (cardOpacityTimerRef.current) {
+        clearTimeout(cardOpacityTimerRef.current);
+      }
+      cardOpacityTimerRef.current = setTimeout(() => {
+        cardOpacityTimerRef.current = null;
+        const target = pendingCardOpacityRef.current;
+        pendingCardOpacityRef.current = null;
+        const resolvers = cardOpacityResolversRef.current.splice(0);
+        if (target === null) {
+          resolvers.forEach((r) => r());
+          return;
+        }
+        cardOpacityPersistChainRef.current = cardOpacityPersistChainRef.current
+          .then(() => ngaStorage.saveCardOpacity(target))
+          .catch(() => undefined)
+          .finally(() => {
+            resolvers.forEach((r) => r());
+          });
+      }, SLIDER_PERSIST_DEBOUNCE_MS);
+    });
   }, []);
 
   const setFontScale = useCallback(async (scale: number) => {
@@ -607,17 +911,80 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await ngaStorage.saveFontScale(safe);
   }, []);
 
-  const setAppBrightness = useCallback(async (brightness: number | null) => {
+  const setAppBrightness = useCallback((brightness: number | null): Promise<void> => {
+    const seq = ++brightnessSeqRef.current;
+
     if (brightness === null) {
+      appBrightnessRef.current = null;
       setAppBrightnessState(null);
-      await restoreSystemBrightness();
-      await ngaStorage.saveAppBrightness(null);
-      return;
+
+      // Cancel any pending debounced brightness disk write so "follow system" is never overwritten
+      if (brightnessTimerRef.current) {
+        clearTimeout(brightnessTimerRef.current);
+        brightnessTimerRef.current = null;
+      }
+      pendingBrightnessRef.current = null;
+      const staleResolvers = brightnessResolversRef.current.splice(0);
+
+      nativeBrightnessChainRef.current = nativeBrightnessChainRef.current
+        .then(async () => {
+          if (seq !== brightnessSeqRef.current) return;
+          await restoreSystemBrightness();
+        })
+        .catch(() => undefined);
+
+      const persistPromise = (brightnessPersistChainRef.current = brightnessPersistChainRef.current
+        .then(async () => {
+          if (seq !== brightnessSeqRef.current) return;
+          await ngaStorage.saveAppBrightness(null);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          staleResolvers.forEach((r) => r());
+        }));
+
+      return Promise.all([nativeBrightnessChainRef.current, persistPromise]).then(() => undefined);
     }
+
     const safe = clampAppBrightness(brightness);
+    appBrightnessRef.current = safe;
     setAppBrightnessState(safe);
-    await setNativeAppBrightness(safe);
-    await ngaStorage.saveAppBrightness(safe);
+
+    // Apply live preview immediately on a serialized native chain guarded by brightnessSeqRef
+    nativeBrightnessChainRef.current = nativeBrightnessChainRef.current
+      .then(async () => {
+        if (seq !== brightnessSeqRef.current) return;
+        await setNativeAppBrightness(safe);
+      })
+      .catch(() => undefined);
+
+    // Debounce disk write by 200ms on a serialized persistence chain guarded by brightnessSeqRef
+    pendingBrightnessRef.current = { seq, value: safe };
+    return new Promise<void>((resolve) => {
+      brightnessResolversRef.current.push(resolve);
+      if (brightnessTimerRef.current) {
+        clearTimeout(brightnessTimerRef.current);
+      }
+      brightnessTimerRef.current = setTimeout(() => {
+        brightnessTimerRef.current = null;
+        const pending = pendingBrightnessRef.current;
+        pendingBrightnessRef.current = null;
+        const resolvers = brightnessResolversRef.current.splice(0);
+        if (!pending || pending.seq !== brightnessSeqRef.current) {
+          resolvers.forEach((r) => r());
+          return;
+        }
+        brightnessPersistChainRef.current = brightnessPersistChainRef.current
+          .then(async () => {
+            if (pending.seq !== brightnessSeqRef.current) return;
+            await ngaStorage.saveAppBrightness(pending.value);
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            resolvers.forEach((r) => r());
+          });
+      }, SLIDER_PERSIST_DEBOUNCE_MS);
+    });
   }, []);
 
   const setPrevPageLanding = useCallback(async (pref: PrevPageLanding) => {
@@ -629,14 +996,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // Re-apply per-app brightness whenever user returns to the app from background
   useEffect(() => {
     const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') {
-        const current = appBrightnessRef.current;
-        if (current !== null) {
-          setNativeAppBrightness(current).catch(() => undefined);
-        } else {
-          restoreSystemBrightness().catch(() => undefined);
-        }
-      }
+      if (state !== 'active') return;
+      const seq = brightnessSeqRef.current;
+      const current = appBrightnessRef.current;
+      nativeBrightnessChainRef.current = nativeBrightnessChainRef.current
+        .then(async () => {
+          if (seq !== brightnessSeqRef.current) return;
+          if (current !== null) {
+            await setNativeAppBrightness(current);
+          } else {
+            await restoreSystemBrightness();
+          }
+        })
+        .catch(() => undefined);
     });
     return () => sub.remove();
   }, []);
@@ -645,7 +1017,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const val = ts ?? Math.floor(Date.now() / 1000);
     notiReadTsRef.current = val;
     setNotiReadTs(val);
-    setUnreadNotiCount(0);
+    setUnreadNotiCount((prev) => (prev === 0 ? prev : 0));
     await ngaStorage.saveNotiReadTs(val);
   }, []);
 

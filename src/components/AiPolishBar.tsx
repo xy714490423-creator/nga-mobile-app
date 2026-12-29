@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -44,11 +44,82 @@ export function AiPolishBar({
     '点上方风格胶囊一键润色草稿（发送前仍可自由修改）'
   );
 
+  const mountedRef = useRef(true);
+  const requestIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const latestDraftRef = useRef(draft);
+  const lastAppliedOutputRef = useRef<string | null>(null);
+  const pendingApplyRef = useRef<{ targetText: string; expectedPrevDraft: string } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!config.enabled) {
+      requestIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      setBusyStyle(null);
+    }
+  }, [config.enabled]);
+
+  useEffect(() => {
+    latestDraftRef.current = draft;
+
+    const pending = pendingApplyRef.current;
+    if (pending) {
+      if (draft === pending.targetText) {
+        pendingApplyRef.current = null;
+        return;
+      }
+      if (draft === pending.expectedPrevDraft) {
+        return;
+      }
+      pendingApplyRef.current = null;
+    }
+
+    if (
+      originalDraft !== null &&
+      lastAppliedOutputRef.current !== null &&
+      draft !== lastAppliedOutputRef.current
+    ) {
+      setOriginalDraft(null);
+      lastAppliedOutputRef.current = null;
+      setHintText(
+        draft.trim()
+          ? '检测到你已手动修改正文，后续润色将以当前内容为准。'
+          : '点上方风格胶囊一键润色草稿（发送前仍可自由修改）'
+      );
+    }
+  }, [draft, originalDraft]);
+
   if (!config.enabled) return null;
 
+  const cancelInFlightPolish = () => {
+    requestIdRef.current += 1;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setBusyStyle(null);
+  };
+
   const handlePolish = async (style: AiPolishStyle) => {
-    if (busyStyle) return;
-    const clean = draft.trim();
+    if (busyStyle === style) {
+      cancelInFlightPolish();
+      setHintText('已取消本次润色。');
+      return;
+    }
+
+    const draftAtSend = draft;
+    const clean = draftAtSend.trim();
     if (!clean) {
       ngaAlert('还没有草稿', '请先在正文框里写几句话，再点 AI 润色。');
       return;
@@ -61,10 +132,18 @@ export function AiPolishBar({
       return;
     }
 
-    const baseDraft = originalDraft ?? draft;
-    if (originalDraft === null) {
-      setOriginalDraft(draft);
-    }
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const reqId = ++requestIdRef.current;
+
+    const hasValidOriginal =
+      originalDraft !== null &&
+      lastAppliedOutputRef.current !== null &&
+      draftAtSend === lastAppliedOutputRef.current;
+    const wasFirstPolish = !hasValidOriginal;
+    const baseDraft = hasValidOriginal && originalDraft !== null ? originalDraft : draftAtSend;
+    const snapshotProviderName = runtime.provider.shortName;
 
     setBusyStyle(style);
     try {
@@ -75,23 +154,60 @@ export function AiPolishBar({
         draft: baseDraft,
         threadTitle,
         quotePreview,
+        signal: controller.signal,
       });
+      if (!mountedRef.current || reqId !== requestIdRef.current || controller.signal.aborted) {
+        return;
+      }
+
+      if (latestDraftRef.current !== draftAtSend) {
+        if (wasFirstPolish) {
+          setOriginalDraft(null);
+          lastAppliedOutputRef.current = null;
+        }
+        setHintText('润色期间你修改了草稿，已保留你的最新输入未覆盖。');
+        return;
+      }
+
+      pendingApplyRef.current = {
+        targetText: res.text,
+        expectedPrevDraft: draftAtSend,
+      };
+      lastAppliedOutputRef.current = res.text;
+      setOriginalDraft(baseDraft);
       onApplyDraft(res.text);
       const label = POLISH_ITEMS.find((p) => p.key === style)?.label || '润色';
-      setHintText(`已按「${label}」改写（${runtime.provider.shortName} · ${(res.latencyMs / 1000).toFixed(1)}s）`);
+      setHintText(
+        `已按「${label}」改写（${snapshotProviderName} · ${(res.latencyMs / 1000).toFixed(1)}s）`
+      );
     } catch (err) {
+      if (!mountedRef.current || reqId !== requestIdRef.current || controller.signal.aborted) {
+        return;
+      }
+      if (wasFirstPolish) {
+        setOriginalDraft(null);
+        lastAppliedOutputRef.current = null;
+      }
       ngaAlert('AI 润色失败', err instanceof Error ? err.message : '请稍后重试');
     } finally {
-      setBusyStyle(null);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (mountedRef.current && reqId === requestIdRef.current) {
+        setBusyStyle(null);
+      }
     }
   };
 
   const handleRestore = () => {
-    if (originalDraft !== null) {
-      onApplyDraft(originalDraft);
-      setOriginalDraft(null);
-      setHintText('已还原为原始草稿。');
-    }
+    if (originalDraft === null) return;
+    cancelInFlightPolish();
+    const restored = originalDraft;
+    pendingApplyRef.current = null;
+    lastAppliedOutputRef.current = null;
+    setOriginalDraft(null);
+    onApplyDraft(restored);
+    setHintText('已还原为原始草稿。');
   };
 
   return (
@@ -137,14 +253,13 @@ export function AiPolishBar({
           return (
             <Pressable
               key={item.key}
-              disabled={Boolean(busyStyle)}
               onPress={() => handlePolish(item.key)}
               style={[
                 styles.chip,
                 {
                   backgroundColor: isBusy ? palette.accentSoft : palette.surfaceAlt,
                   borderColor: isBusy ? palette.accent : palette.glassBorder,
-                  opacity: busyStyle && !isBusy ? 0.55 : 1,
+                  opacity: busyStyle && !isBusy ? 0.65 : 1,
                 },
               ]}
             >
@@ -155,7 +270,7 @@ export function AiPolishBar({
                 {...ANDROID_SAFE_TEXT_PROPS}
                 style={[styles.chipText, { color: isBusy ? palette.accent : palette.textSecondary }]}
               >
-                {item.label}
+                {isBusy ? `${item.label}（点此取消）` : item.label}
               </Text>
             </Pressable>
           );

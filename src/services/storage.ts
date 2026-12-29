@@ -1,6 +1,25 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { createNgaStorage, type KeyValueStorage } from './storageCore';
+import {
+  deleteSecureItemNative,
+  getSecureItemNative,
+  isSecureStorageAvailable,
+  setSecureItemNative,
+} from '../../modules/nga-native-tools';
+import {
+  createNgaStorage,
+  type KeyValueStorage,
+  type SecureStorageAdapter,
+} from './storageCore';
 
-export type { KeyValueStorage };
+export type { KeyValueStorage, SecureStorageAdapter };
 export { createNgaStorage };
-export const ngaStorage = createNgaStorage(AsyncStorage);
+
+const nativeSecureAdapter: SecureStorageAdapter | undefined = isSecureStorageAvailable
+  ? {
+      getItem: getSecureItemNative,
+      setItem: setSecureItemNative,
+      removeItem: deleteSecureItemNative,
+    }
+  : undefined;
+
+export const ngaStorage = createNgaStorage(AsyncStorage, nativeSecureAdapter);

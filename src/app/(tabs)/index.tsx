@@ -42,6 +42,7 @@ export default function ForumHomeScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const {
+    isHydrated,
     palette,
     session,
     profile,
@@ -75,10 +76,38 @@ export default function ForumHomeScreen() {
   const [loadingMoreThreads, setLoadingMoreThreads] = useState(false);
   const [refreshingThreads, setRefreshingThreads] = useState(false);
   const [threadError, setThreadError] = useState<string | null>(null);
+  const [threadErrorIsAppend, setThreadErrorIsAppend] = useState(false);
   const threadListRef = useRef<React.ComponentRef<typeof FlatList<NgaThreadItem>>>(null);
+  const threadResultsRef = useRef<NgaThreadItem[]>([]);
   const threadReqIdRef = useRef(0);
+  const remoteBoardReqIdRef = useRef(0);
+  const remoteDataReqIdRef = useRef(0);
+  const refreshingRef = useRef(false);
+  const refreshingThreadsRef = useRef(false);
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const searchDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeSearchQueryRef = useRef('');
   const threadLoadingMoreRef = useRef(false);
   const thumbAttemptedRef = useRef<Set<number>>(new Set());
+  const mountedRef = useRef(true);
+
+  activeSearchQueryRef.current = searchText.trim();
+  const bottomPad = 96 + Math.max(0, insets.bottom);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      threadReqIdRef.current += 1;
+      remoteBoardReqIdRef.current += 1;
+      remoteDataReqIdRef.current += 1;
+      if (searchDebounceTimerRef.current) {
+        clearTimeout(searchDebounceTimerRef.current);
+        searchDebounceTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const [editingFavorites, setEditingFavorites] = useState(false);
   const [selectedEditKey, setSelectedEditKey] = useState<string | null>(null);
@@ -137,21 +166,32 @@ export default function ForumHomeScreen() {
     [selectedRailId, paneAnim]
   );
 
-  const loadRemoteData = useCallback(async () => {
-    try {
-      const cats = await ngaApi.fetchCategories(session);
-      setCategories(cats);
-    } catch {
-      // Keep fallback categories if offline
-    }
-    if (session) {
+  const loadRemoteData = useCallback(
+    async (options?: { syncFavorites?: boolean }) => {
+      const reqId = ++remoteDataReqIdRef.current;
+      const activeSession = sessionRef.current;
       try {
-        await refreshFavoriteBoards();
+        const cats = await ngaApi.fetchCategories(activeSession);
+        if (!mountedRef.current || reqId !== remoteDataReqIdRef.current) return;
+        setCategories(cats);
       } catch {
-        // ignore optional sync error
+        // Keep fallback categories if offline
       }
-    }
-  }, [session, refreshFavoriteBoards]);
+      if (
+        options?.syncFavorites &&
+        activeSession &&
+        mountedRef.current &&
+        reqId === remoteDataReqIdRef.current
+      ) {
+        try {
+          await refreshFavoriteBoards();
+        } catch {
+          // ignore optional sync error
+        }
+      }
+    },
+    [refreshFavoriteBoards]
+  );
 
   const handleQuickCheckIn = useCallback(async () => {
     if (!session) {
@@ -175,9 +215,11 @@ export default function ForumHomeScreen() {
     }
   }, [session, checkingIn, router, performCheckInNow]);
 
+  const sessionUid = session?.uid || null;
   useEffect(() => {
-    loadRemoteData();
-  }, [loadRemoteData]);
+    if (!isHydrated) return;
+    loadRemoteData({ syncFavorites: false });
+  }, [isHydrated, sessionUid, loadRemoteData]);
 
   // Clear edit selection if board was removed
   useEffect(() => {
@@ -187,9 +229,15 @@ export default function ForumHomeScreen() {
   }, [favoriteBoards, selectedEditKey]);
 
   const onRefresh = useCallback(async () => {
-    setRefreshing(true);
-    await loadRemoteData();
-    setRefreshing(false);
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
+    if (mountedRef.current) setRefreshing(true);
+    try {
+      await loadRemoteData({ syncFavorites: true });
+    } finally {
+      refreshingRef.current = false;
+      if (mountedRef.current) setRefreshing(false);
+    }
   }, [loadRemoteData]);
 
   const openBoard = useCallback(
@@ -252,7 +300,7 @@ export default function ForumHomeScreen() {
   }, [clearVisitedBoards]);
 
   const enrichSearchThumbnails = useCallback(
-    (items: NgaThreadItem[]) => {
+    (items: NgaThreadItem[], reqId: number) => {
       const candidates = items
         .filter(
           (item) =>
@@ -264,21 +312,41 @@ export default function ForumHomeScreen() {
             !thumbAttemptedRef.current.has(item.tid)
         )
         .slice(0, 6);
+      if (candidates.length === 0) return;
+
       for (const item of candidates) {
         thumbAttemptedRef.current.add(item.tid);
-        ngaApi
-          .fetchThreadPreviewThumbnails(item.tid, session)
-          .then((hit) => {
-            if (!hit) return;
-            setThreadResults((prev) =>
-              prev.map((t) =>
-                t.tid === item.tid && !t.previewImages?.length
-                  ? { ...t, previewImages: hit.urls, totalImageCount: hit.total }
-                  : t
-              )
-            );
-          })
-          .catch(() => undefined);
+      }
+
+      const MAX_CONCURRENCY = 2;
+      let cursor = 0;
+      const runWorker = async () => {
+        while (cursor < candidates.length) {
+          if (!mountedRef.current || reqId !== threadReqIdRef.current) return;
+          const item = candidates[cursor++];
+          try {
+            const hit = await ngaApi.fetchThreadPreviewThumbnails(item.tid, session);
+            if (!mountedRef.current || reqId !== threadReqIdRef.current || !hit) continue;
+            const prev = threadResultsRef.current;
+            let changed = false;
+            const next = prev.map((t) => {
+              if (t.tid !== item.tid || t.previewImages?.length) return t;
+              changed = true;
+              return { ...t, previewImages: hit.urls, totalImageCount: hit.total };
+            });
+            if (changed) {
+              threadResultsRef.current = next;
+              setThreadResults(next);
+            }
+          } catch {
+            // ignore individual thumbnail fetch errors
+          }
+        }
+      };
+
+      const workerCount = Math.min(MAX_CONCURRENCY, candidates.length);
+      for (let i = 0; i < workerCount; i++) {
+        runWorker().catch(() => undefined);
       }
     },
     [session]
@@ -300,10 +368,16 @@ export default function ForumHomeScreen() {
       if (append) {
         threadLoadingMoreRef.current = true;
         setLoadingMoreThreads(true);
-      } else if (!isRefresh) {
-        setSearchingThreads(true);
+      } else {
+        threadLoadingMoreRef.current = false;
+        setLoadingMoreThreads(false);
+        thumbAttemptedRef.current.clear();
+        if (!isRefresh) {
+          setSearchingThreads(true);
+        }
       }
       setThreadError(null);
+      setThreadErrorIsAppend(false);
 
       try {
         const res = await ngaApi.searchGlobalThreads({
@@ -312,16 +386,30 @@ export default function ForumHomeScreen() {
           content: withContent,
           session,
         });
-        if (reqId !== threadReqIdRef.current) return;
+        if (!mountedRef.current || reqId !== threadReqIdRef.current) return;
 
-        let addedCount = res.threads.length;
-        setThreadResults((prev) => {
-          if (!append) return res.threads;
-          const seen = new Set(prev.map((x) => x.tid));
-          const unique = res.threads.filter((x) => !seen.has(x.tid));
-          addedCount = unique.length;
-          return [...prev, ...unique];
+        // Deduplicate incoming rows by tid even on page 1 to avoid duplicate FlatList keys
+        const incomingSeen = new Set<number>();
+        const dedupedIncoming = res.threads.filter((x) => {
+          if (incomingSeen.has(x.tid)) return false;
+          incomingSeen.add(x.tid);
+          return true;
         });
+
+        let nextResults: NgaThreadItem[];
+        let addedCount: number;
+        if (!append) {
+          nextResults = dedupedIncoming;
+          addedCount = dedupedIncoming.length;
+        } else {
+          const seen = new Set(threadResultsRef.current.map((x) => x.tid));
+          const unique = dedupedIncoming.filter((x) => !seen.has(x.tid));
+          addedCount = unique.length;
+          nextResults = [...threadResultsRef.current, ...unique];
+        }
+
+        threadResultsRef.current = nextResults;
+        setThreadResults(nextResults);
         setThreadPage(targetPage);
         setThreadHasMore(
           computeHasMorePages(
@@ -332,16 +420,17 @@ export default function ForumHomeScreen() {
             append ? addedCount : undefined
           )
         );
-        enrichSearchThumbnails(res.threads);
+        enrichSearchThumbnails(dedupedIncoming, reqId);
       } catch (err) {
-        if (reqId !== threadReqIdRef.current) return;
+        if (!mountedRef.current || reqId !== threadReqIdRef.current) return;
+        setThreadErrorIsAppend(append);
         if (err instanceof NgaApiError && err.isAuthError) {
           setThreadError('登录状态已过期或当前账号暂无搜索权限，请重新登录重试');
         } else {
           setThreadError(err instanceof Error ? err.message : '搜索帖子失败，请稍后重试');
         }
       } finally {
-        if (reqId === threadReqIdRef.current) {
+        if (mountedRef.current && reqId === threadReqIdRef.current) {
           setSearchingThreads(false);
           setLoadingMoreThreads(false);
           threadLoadingMoreRef.current = false;
@@ -355,23 +444,55 @@ export default function ForumHomeScreen() {
     async (keyword: string) => {
       const q = keyword.trim();
       if (!q || !session) return;
+      const reqId = ++remoteBoardReqIdRef.current;
       setSearching(true);
       setBoardSearchError(null);
       try {
         const remote = await ngaApi.searchBoards(q, 1, session);
+        if (
+          !mountedRef.current ||
+          reqId !== remoteBoardReqIdRef.current ||
+          !activeSearchQueryRef.current ||
+          activeSearchQueryRef.current !== q
+        ) {
+          return;
+        }
         setRemoteSearchResults(remote);
       } catch (err) {
+        if (
+          !mountedRef.current ||
+          reqId !== remoteBoardReqIdRef.current ||
+          !activeSearchQueryRef.current ||
+          activeSearchQueryRef.current !== q
+        ) {
+          return;
+        }
         setBoardSearchError(err instanceof Error ? err.message : '联网检索版面失败');
       } finally {
-        setSearching(false);
+        if (mountedRef.current && reqId === remoteBoardReqIdRef.current) {
+          setSearching(false);
+        }
       }
     },
     [session]
   );
 
   const handleQuickAction = useCallback(async () => {
+    // Cancel pending debounced search immediately so we never trigger a second duplicate request
+    if (searchDebounceTimerRef.current) {
+      clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
+
     const q = searchText.trim();
     if (!q) {
+      threadReqIdRef.current += 1;
+      remoteBoardReqIdRef.current += 1;
+      threadLoadingMoreRef.current = false;
+      threadResultsRef.current = [];
+      setLoadingMoreThreads(false);
+      setSearchingThreads(false);
+      setSearching(false);
       setRemoteSearchResults(null);
       setThreadResults([]);
       return;
@@ -489,36 +610,63 @@ export default function ForumHomeScreen() {
 
   // Debounced automatic global post search (600ms to respect NGA search rate limit while typing)
   useEffect(() => {
+    if (searchDebounceTimerRef.current) {
+      clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
     if (!trimmedQuery || /^\d{6,}$/.test(trimmedQuery) || isUrlDirectQuery) {
       threadReqIdRef.current += 1;
+      remoteBoardReqIdRef.current += 1;
+      threadLoadingMoreRef.current = false;
+      threadResultsRef.current = [];
       setThreadResults([]);
       setThreadPage(1);
       setThreadHasMore(false);
       setThreadError(null);
+      setThreadErrorIsAppend(false);
       setSearchingThreads(false);
+      setLoadingMoreThreads(false);
+      setRefreshingThreads(false);
+      setSearching(false);
       setRemoteSearchResults(null);
       setBoardSearchError(null);
       return;
     }
     if (!session) return;
-    const timer = setTimeout(() => {
+    searchDebounceTimerRef.current = setTimeout(() => {
+      searchDebounceTimerRef.current = null;
       executeThreadSearch(trimmedQuery, 1, false, searchContent, false);
     }, 600);
-    return () => clearTimeout(timer);
+    return () => {
+      if (searchDebounceTimerRef.current) {
+        clearTimeout(searchDebounceTimerRef.current);
+        searchDebounceTimerRef.current = null;
+      }
+    };
   }, [trimmedQuery, isUrlDirectQuery, session, searchContent, executeThreadSearch]);
 
   const exitSearchMode = useCallback(() => {
+    if (searchDebounceTimerRef.current) {
+      clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
     threadReqIdRef.current += 1;
+    remoteBoardReqIdRef.current += 1;
+    activeSearchQueryRef.current = '';
+    threadLoadingMoreRef.current = false;
+    threadResultsRef.current = [];
     setSearchText('');
     setRemoteSearchResults(null);
     setBoardSearchError(null);
+    setSearching(false);
     setThreadResults([]);
     setThreadPage(1);
     setThreadHasMore(false);
     setThreadError(null);
+    setThreadErrorIsAppend(false);
     setSearchingThreads(false);
     setLoadingMoreThreads(false);
-    threadLoadingMoreRef.current = false;
+    setRefreshingThreads(false);
     Keyboard.dismiss();
   }, []);
 
@@ -618,6 +766,8 @@ export default function ForumHomeScreen() {
           <TextInput
             value={searchText}
             onChangeText={(t) => {
+              remoteBoardReqIdRef.current += 1;
+              setSearching(false);
               setSearchText(t);
               setRemoteSearchResults(null);
               setBoardSearchError(null);
@@ -824,7 +974,10 @@ export default function ForumHomeScreen() {
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode="on-drag"
               showsVerticalScrollIndicator={false}
-              contentContainerStyle={styles.postSearchListContent}
+              contentContainerStyle={[
+                styles.postSearchListContent,
+                { paddingBottom: bottomPad },
+              ]}
               ListHeaderComponent={
                 <View style={styles.postHeaderBlock}>
                   {isTidQuery || isFidQuery ? (
@@ -1008,9 +1161,15 @@ export default function ForumHomeScreen() {
                   <RefreshControl
                     refreshing={refreshingThreads}
                     onRefresh={async () => {
-                      setRefreshingThreads(true);
-                      await executeThreadSearch(trimmedQuery, 1, false, searchContent, true);
-                      setRefreshingThreads(false);
+                      if (refreshingThreadsRef.current) return;
+                      refreshingThreadsRef.current = true;
+                      if (mountedRef.current) setRefreshingThreads(true);
+                      try {
+                        await executeThreadSearch(trimmedQuery, 1, false, searchContent, true);
+                      } finally {
+                        refreshingThreadsRef.current = false;
+                        if (mountedRef.current) setRefreshingThreads(false);
+                      }
                     }}
                     colors={[palette.accent]}
                     progressBackgroundColor={palette.surface}
@@ -1024,7 +1183,9 @@ export default function ForumHomeScreen() {
                   session &&
                   threadHasMore &&
                   !searchingThreads &&
-                  !loadingMoreThreads
+                  !loadingMoreThreads &&
+                  !refreshingThreads &&
+                  !threadError
                 ) {
                   executeThreadSearch(trimmedQuery, threadPage + 1, true, searchContent, false);
                 }
@@ -1153,6 +1314,33 @@ export default function ForumHomeScreen() {
                       正在加载更多帖子…
                     </Text>
                   </View>
+                ) : threadError && threadResults.length > 0 ? (
+                  <Pressable
+                    onPress={() =>
+                      threadErrorIsAppend
+                        ? executeThreadSearch(trimmedQuery, threadPage + 1, true, searchContent, false)
+                        : executeThreadSearch(trimmedQuery, 1, false, searchContent, false)
+                    }
+                    style={[
+                      styles.footerErrorCard,
+                      { backgroundColor: palette.card, borderColor: palette.accent },
+                    ]}
+                  >
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[styles.footerErrorText, { color: palette.text }]}
+                    >
+                      {threadErrorIsAppend
+                        ? `加载第 ${threadPage + 1} 页失败：${threadError}`
+                        : `刷新失败：${threadError}`}
+                    </Text>
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[styles.footerRetryText, { color: palette.accent }]}
+                    >
+                      {threadErrorIsAppend ? `点击重试第 ${threadPage + 1} 页` : '点击重新加载'}
+                    </Text>
+                  </Pressable>
                 ) : threadResults.length > 0 && !threadHasMore ? (
                   <View style={styles.footerEndRow}>
                     <Text style={{ color: palette.textMuted, fontSize: 11.5 }}>
@@ -1165,7 +1353,10 @@ export default function ForumHomeScreen() {
           ) : (
             <ScrollView
               style={[styles.searchScroll, { backgroundColor: palette.background }]}
-              contentContainerStyle={styles.searchScrollContent}
+              contentContainerStyle={[
+                styles.searchScrollContent,
+                { paddingBottom: bottomPad },
+              ]}
               keyboardShouldPersistTaps="handled"
             >
               {isTidQuery || isFidQuery ? (
@@ -1291,7 +1482,10 @@ export default function ForumHomeScreen() {
             ]}
           >
             <ScrollView
-              contentContainerStyle={styles.leftRailContent}
+              contentContainerStyle={[
+                styles.leftRailContent,
+                { paddingBottom: bottomPad },
+              ]}
               showsVerticalScrollIndicator={false}
             >
             {/* Spring-animated sliding active highlight & crimson bar */}
@@ -1421,7 +1615,10 @@ export default function ForumHomeScreen() {
           >
           <ScrollView
             style={[styles.rightPane, { backgroundColor: palette.railActiveBg }]}
-            contentContainerStyle={styles.rightPaneContent}
+            contentContainerStyle={[
+              styles.rightPaneContent,
+              { paddingBottom: bottomPad },
+            ]}
             showsVerticalScrollIndicator={false}
             refreshControl={
               <RefreshControl
@@ -1550,10 +1747,12 @@ export default function ForumHomeScreen() {
 
                     <Pressable
                       onPress={() => {
-                        setEditingFavorites((prev) => {
-                          if (prev) setSelectedEditKey(null);
-                          return !prev;
-                        });
+                        if (editingFavorites) {
+                          setSelectedEditKey(null);
+                          setEditingFavorites(false);
+                        } else {
+                          setEditingFavorites(true);
+                        }
                       }}
                       hitSlop={8}
                       style={[
@@ -2645,6 +2844,24 @@ const styles = StyleSheet.create({
   footerEndRow: {
     alignItems: 'center',
     paddingVertical: 14,
+  },
+  footerErrorCard: {
+    marginHorizontal: 14,
+    marginVertical: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: 16,
+    borderWidth: 1,
+    alignItems: 'center',
+    gap: 6,
+  },
+  footerErrorText: {
+    fontSize: 12.5,
+    textAlign: 'center',
+  },
+  footerRetryText: {
+    fontSize: 13.5,
+    fontWeight: '700',
   },
   searchScroll: {
     flex: 1,

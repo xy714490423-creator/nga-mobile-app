@@ -1,10 +1,12 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useRouter } from 'expo-router';
 import * as WebBrowser from 'expo-web-browser';
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  BackHandler,
   Dimensions,
+  KeyboardAvoidingView,
   Platform,
   Pressable,
   ScrollView,
@@ -13,17 +15,23 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
-import type { AndroidWebViewProps } from 'react-native-webview/lib/WebViewTypes';
+import type {
+  AndroidWebViewProps,
+  ShouldStartLoadRequest,
+} from 'react-native-webview/lib/WebViewTypes';
 
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import { useApp } from '@/context/AppContext';
-import { parseCookieString } from '@/services/ngaJson';
 import { ngaAlert } from '@/services/ngaDialog';
+import { parseCookieString } from '@/services/ngaJson';
+import { clearWebViewCookiesNative } from '../../modules/nga-native-tools';
 
 interface WebViewHandle {
   injectJavaScript: (script: string) => void;
   reload: () => void;
+  goBack: () => void;
 }
 
 const NativeWebView = WebView as unknown as React.ComponentType<
@@ -60,8 +68,74 @@ const LOGIN_ENDPOINTS: { key: LoginEndpointKey; label: string; url: string }[] =
 const ANDROID_MOBILE_UA =
   'Mozilla/5.0 (Linux; Android 14; android Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36';
 
+function isTrustedNgaAuthHost(hostname: string): boolean {
+  const host = (hostname || '').toLowerCase().replace(/\.$/, '');
+  return (
+    host === 'nga.cn' ||
+    host.endsWith('.nga.cn') ||
+    host === 'ngabbs.com' ||
+    host.endsWith('.ngabbs.com') ||
+    host === '178.com' ||
+    host.endsWith('.178.com')
+  );
+}
+
+function isTrustedNgaHttpsUrl(rawUrl?: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    return isTrustedNgaAuthHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+const SAFE_LOGIN_AUX_SUFFIXES = [
+  'qq.com',
+  'gtimg.com',
+  'gtimg.cn',
+  'geetest.com',
+  'qcloud.com',
+  'myqcloud.com',
+  'alicdn.com',
+  'sina.com.cn',
+  'weibo.com',
+  'weibo.cn',
+  'appleid.apple.com',
+];
+
+function isAllowedLoginNavigationUrl(rawUrl?: string): boolean {
+  if (!rawUrl) return false;
+  if (rawUrl === 'about:blank') return true;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (isTrustedNgaAuthHost(host)) return true;
+    return SAFE_LOGIN_AUX_SUFFIXES.some(
+      (suffix) => host === suffix || host.endsWith(`.${suffix}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
 const INJECTED_LOGIN_HOOK = `
 (function() {
+  function isNgaDomain(host) {
+    host = String(host || '').toLowerCase().replace(/\\.$/, '');
+    return (
+      host === 'nga.cn' || host.endsWith('.nga.cn') ||
+      host === 'ngabbs.com' || host.endsWith('.ngabbs.com') ||
+      host === '178.com' || host.endsWith('.178.com')
+    );
+  }
+
+  if (window.location.protocol !== 'https:' || !isNgaDomain(window.location.hostname)) {
+    return true;
+  }
+
   try {
     var iff = document.getElementById('iff');
     if (iff) {
@@ -79,24 +153,44 @@ const INJECTED_LOGIN_HOOK = `
   if (window.__ngaHookInstalled) return true;
   window.__ngaHookInstalled = true;
 
-  function emit(uid, cid, cookieStr) {
+  var timer = null;
+  var emitted = false;
+
+  function stopPolling() {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  function emit(uid, cid) {
+    if (emitted) return;
+    if (window.location.protocol !== 'https:' || !isNgaDomain(window.location.hostname)) return;
+    var u = String(uid || '').trim();
+    var c = String(cid || '').trim();
+    if (!u || !c) return;
+    emitted = true;
+    stopPolling();
     try {
       window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'NGA_LOGIN_SUCCESS',
-        uid: String(uid || ''),
-        cid: String(cid || ''),
-        cookie: String(cookieStr || '')
+        uid: u,
+        cid: c
       }));
     } catch (e) {}
   }
 
   function checkCookie() {
     try {
+      if (window.location.protocol !== 'https:' || !isNgaDomain(window.location.hostname)) {
+        stopPolling();
+        return false;
+      }
       var c = document.cookie || '';
       var uidM = c.match(/(?:^|;\\s*)ngaPassportUid=([^;]+)/);
       var cidM = c.match(/(?:^|;\\s*)ngaPassportCid=([^;]+)/);
       if (uidM && cidM && uidM[1] && cidM[1]) {
-        emit(decodeURIComponent(uidM[1]), decodeURIComponent(cidM[1]), c);
+        emit(decodeURIComponent(uidM[1]), decodeURIComponent(cidM[1]));
         return true;
       }
     } catch (e) {}
@@ -113,7 +207,7 @@ const INJECTED_LOGIN_HOOK = `
             try {
               var parsed = typeof arg === 'string' ? JSON.parse(arg) : arg;
               if (parsed && parsed.uid && parsed.token) {
-                emit(parsed.uid, parsed.token, document.cookie || '');
+                emit(parsed.uid, parsed.token);
               }
             } catch (err) {}
           }
@@ -131,7 +225,7 @@ const INJECTED_LOGIN_HOOK = `
           var u = this.querySelector('input[name="uid"]');
           var c = this.querySelector('input[name="cid"]');
           if (u && c && u.value && c.value) {
-            emit(u.value, c.value, document.cookie || '');
+            emit(u.value, c.value);
           }
         }
       } catch (e) {}
@@ -140,18 +234,44 @@ const INJECTED_LOGIN_HOOK = `
   } catch (e) {}
 
   hookApi();
-  var timer = setInterval(function() {
-    hookApi();
-    if (checkCookie()) {
-      clearInterval(timer);
-    }
-  }, 800);
+  if (!checkCookie()) {
+    timer = setInterval(function() {
+      if (emitted || window.location.protocol !== 'https:' || !isNgaDomain(window.location.hostname)) {
+        stopPolling();
+        return;
+      }
+      hookApi();
+      if (checkCookie()) {
+        stopPolling();
+      }
+    }, 800);
+  }
+})();
+true;
+`;
+
+const INJECTED_COOKIE_CHECK_SCRIPT = `
+(function() {
+  try {
+    var host = String(window.location.hostname || '').toLowerCase().replace(/\\.$/, '');
+    var isNga =
+      host === 'nga.cn' || host.endsWith('.nga.cn') ||
+      host === 'ngabbs.com' || host.endsWith('.ngabbs.com') ||
+      host === '178.com' || host.endsWith('.178.com');
+    if (window.location.protocol !== 'https:' || !isNga) return true;
+    window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
+      type: 'NGA_COOKIE_CHECK',
+      cookie: document.cookie || ''
+    }));
+  } catch (e) {}
+  return true;
 })();
 true;
 `;
 
 export default function LoginScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { palette, loginWithCredentials } = useApp();
   const webViewRef = useRef<WebViewHandle | null>(null);
 
@@ -169,27 +289,109 @@ export default function LoginScreen() {
   const [uidInput, setUidInput] = useState('');
   const [cidInput, setCidInput] = useState('');
   const [verifying, setVerifying] = useState(false);
+  const [cookiesReady, setCookiesReady] = useState(Platform.OS === 'web');
+  const [webInstanceKey, setWebInstanceKey] = useState(0);
   const [webLoading, setWebLoading] = useState(true);
   const [loadProgress, setLoadProgress] = useState(0);
   const [webError, setWebError] = useState<string | null>(null);
+  const [canGoBack, setCanGoBack] = useState(false);
+
   const handledRef = useRef(false);
+  const verifyingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const canGoBackRef = useRef(false);
+  const renderCrashTimestampsRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Clear residual WebView cookies on entry (logout / switch-account) BEFORE mounting WebView
+  // so old cookies never trigger an 800ms auto-relogin to the previous account.
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    let active = true;
+    clearWebViewCookiesNative()
+      .catch(() => undefined)
+      .finally(() => {
+        if (active && mountedRef.current) {
+          setCookiesReady(true);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (mode === 'webview' && !webError && canGoBackRef.current && webViewRef.current) {
+        webViewRef.current.goBack();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [mode, webError]);
 
   const currentUrl =
     LOGIN_ENDPOINTS.find((e) => e.key === endpointKey)?.url || LOGIN_ENDPOINTS[0].url;
 
+  const switchMode = useCallback((nextMode: 'webview' | 'cookie') => {
+    handledRef.current = false;
+    canGoBackRef.current = false;
+    setCanGoBack(false);
+    setMode(nextMode);
+  }, []);
+
+  const selectEndpoint = useCallback((nextKey: LoginEndpointKey) => {
+    handledRef.current = false;
+    renderCrashTimestampsRef.current = [];
+    canGoBackRef.current = false;
+    setCanGoBack(false);
+    setWebError(null);
+    setWebLoading(true);
+    setLoadProgress(0);
+    setEndpointKey(nextKey);
+  }, []);
+
   const completeLogin = useCallback(
     async (uid: string, cid: string, extraCookie?: string) => {
-      if (verifying) return;
-      setVerifying(true);
+      if (verifyingRef.current) return;
+      verifyingRef.current = true;
+      if (mountedRef.current) setVerifying(true);
       try {
         const profile = await loginWithCredentials(uid, cid, extraCookie);
+        if (!mountedRef.current) return;
+        let navigatedBack = false;
+        const goBackOnce = () => {
+          if (navigatedBack) return;
+          navigatedBack = true;
+          if (mountedRef.current) {
+            router.back();
+          }
+        };
         ngaAlert(
           '登录成功',
           `欢迎回来，${profile?.username || `UID ${uid}`}！`,
-          [{ text: '确定', onPress: () => router.back() }]
+          [
+            {
+              text: '确定',
+              onPress: goBackOnce,
+            },
+          ],
+          {
+            cancelable: false,
+            onDismiss: goBackOnce,
+          }
         );
       } catch (err) {
         handledRef.current = false;
+        if (!mountedRef.current) return;
         ngaAlert(
           '登录验证失败',
           err instanceof Error
@@ -197,23 +399,41 @@ export default function LoginScreen() {
             : '未能通过 NGA 登录状态校验，请检查 Cookie 或重新登录。'
         );
       } finally {
-        setVerifying(false);
+        verifyingRef.current = false;
+        if (mountedRef.current) {
+          setVerifying(false);
+        }
       }
     },
-    [loginWithCredentials, router, verifying]
+    [loginWithCredentials, router]
   );
+
+  const handleShouldStartLoad = useCallback((request: ShouldStartLoadRequest) => {
+    return isAllowedLoginNavigationUrl(request?.url);
+  }, []);
 
   const handleWebViewMessage = useCallback(
     (event: WebViewMessageEvent) => {
+      // Strictly reject messages from non-HTTPS or non-NGA origins
+      if (!isTrustedNgaHttpsUrl(event.nativeEvent.url)) {
+        return;
+      }
       try {
         const payload = JSON.parse(event.nativeEvent.data);
-        if (payload?.type === 'NGA_LOGIN_SUCCESS' && payload.uid && payload.cid) {
-          if (handledRef.current) return;
+        if (payload?.type === 'NGA_LOGIN_SUCCESS') {
+          const uid = typeof payload.uid === 'string' ? payload.uid.trim() : String(payload.uid || '').trim();
+          const cid = typeof payload.cid === 'string' ? payload.cid.trim() : String(payload.cid || '').trim();
+          if (!uid || !cid) return;
+          if (handledRef.current || verifyingRef.current) return;
           handledRef.current = true;
-          completeLogin(payload.uid, payload.cid);
+          completeLogin(uid, cid);
         } else if (payload?.type === 'NGA_COOKIE_CHECK') {
-          const parsed = parseCookieString(payload.cookie || '');
+          if (handledRef.current || verifyingRef.current) return;
+          const parsed = parseCookieString(
+            typeof payload.cookie === 'string' ? payload.cookie : ''
+          );
           if (parsed) {
+            handledRef.current = true;
             completeLogin(parsed.uid, parsed.cid, parsed.extraCookie);
           } else {
             ngaAlert(
@@ -228,6 +448,30 @@ export default function LoginScreen() {
     },
     [completeLogin]
   );
+
+  const handleRenderProcessGone = useCallback(() => {
+    if (!mountedRef.current) return;
+    const now = Date.now();
+    renderCrashTimestampsRef.current = renderCrashTimestampsRef.current.filter(
+      (ts) => now - ts < 10_000
+    );
+    renderCrashTimestampsRef.current.push(now);
+
+    handledRef.current = false;
+    canGoBackRef.current = false;
+    setCanGoBack(false);
+
+    if (renderCrashTimestampsRef.current.length > 3) {
+      setWebLoading(false);
+      setWebError('网页渲染进程多次异常退出，请刷新重试或改用 Cookie / UID+CID 导入');
+      return;
+    }
+
+    setWebError(null);
+    setWebLoading(true);
+    setLoadProgress(0);
+    setWebInstanceKey((k) => k + 1);
+  }, []);
 
   const handleManualImport = () => {
     if (cookieInput.trim()) {
@@ -264,7 +508,7 @@ export default function LoginScreen() {
       >
         {Platform.OS !== 'web' ? (
           <Pressable
-            onPress={() => setMode('webview')}
+            onPress={() => switchMode('webview')}
             style={[
               styles.modeBtn,
               {
@@ -283,7 +527,7 @@ export default function LoginScreen() {
           </Pressable>
         ) : null}
         <Pressable
-          onPress={() => setMode('cookie')}
+          onPress={() => switchMode('cookie')}
           style={[
             styles.modeBtn,
             {
@@ -312,7 +556,7 @@ export default function LoginScreen() {
       ) : null}
 
       {mode === 'webview' && Platform.OS !== 'web' ? (
-        <View style={styles.webWrap}>
+        <View style={[styles.webWrap, { paddingBottom: Math.max(0, insets.bottom) }]}>
           {/* Endpoint & Refresh Toolbar */}
           <View
             style={[
@@ -330,12 +574,7 @@ export default function LoginScreen() {
                 return (
                   <Pressable
                     key={ep.key}
-                    onPress={() => {
-                      setWebError(null);
-                      setWebLoading(true);
-                      setLoadProgress(0);
-                      setEndpointKey(ep.key);
-                    }}
+                    onPress={() => selectEndpoint(ep.key)}
                     style={[
                       styles.epChip,
                       {
@@ -358,8 +597,22 @@ export default function LoginScreen() {
               })}
             </ScrollView>
 
+            {canGoBack ? (
+              <Pressable
+                onPress={() => webViewRef.current?.goBack()}
+                style={[
+                  styles.iconActionBtn,
+                  { borderColor: palette.border, backgroundColor: palette.card },
+                ]}
+                hitSlop={6}
+              >
+                <Ionicons name="chevron-back" size={16} color={palette.text} />
+              </Pressable>
+            ) : null}
+
             <Pressable
               onPress={() => {
+                handledRef.current = false;
                 setWebError(null);
                 setWebLoading(true);
                 setLoadProgress(0);
@@ -375,18 +628,14 @@ export default function LoginScreen() {
             </Pressable>
 
             <Pressable
+              disabled={!cookiesReady || verifying}
               onPress={() => {
-                webViewRef.current?.injectJavaScript(`
-                  try {
-                    window.ReactNativeWebView.postMessage(JSON.stringify({
-                      type: 'NGA_COOKIE_CHECK',
-                      cookie: document.cookie || ''
-                    }));
-                  } catch (e) {}
-                  true;
-                `);
+                webViewRef.current?.injectJavaScript(INJECTED_COOKIE_CHECK_SCRIPT);
               }}
-              style={[styles.extractBtn, { backgroundColor: palette.accent }]}
+              style={[
+                styles.extractBtn,
+                { backgroundColor: palette.accent, opacity: !cookiesReady || verifying ? 0.6 : 1 },
+              ]}
             >
               <Text style={{ color: palette.accentText, fontSize: 12, fontWeight: '700' }}>
                 提取凭证
@@ -394,11 +643,13 @@ export default function LoginScreen() {
             </Pressable>
           </View>
 
-          {webLoading ? (
+          {webLoading || !cookiesReady ? (
             <View style={[styles.webLoader, { backgroundColor: palette.surface }]}>
               <ActivityIndicator size="small" color={palette.accent} />
               <Text style={{ color: palette.textMuted, fontSize: 12 }}>
-                正在打开 NGA 通行证 ({Math.round(loadProgress * 100)}%)…
+                {cookiesReady
+                  ? `正在打开 NGA 通行证 (${Math.round(loadProgress * 100)}%)…`
+                  : '正在清理旧登录会话…'}
               </Text>
             </View>
           ) : null}
@@ -412,7 +663,11 @@ export default function LoginScreen() {
               }
             }}
           >
-            {webError ? (
+            {!cookiesReady ? (
+              <View style={styles.webErrorBox}>
+                <ActivityIndicator size="large" color={palette.accent} />
+              </View>
+            ) : webError ? (
               <View style={styles.webErrorBox}>
                 <Ionicons name="cloud-offline-outline" size={36} color={palette.danger} />
                 <Text style={[styles.webErrorTitle, { color: palette.text }]}>
@@ -424,9 +679,12 @@ export default function LoginScreen() {
                 <View style={styles.webErrorActions}>
                   <Pressable
                     onPress={() => {
+                      handledRef.current = false;
+                      renderCrashTimestampsRef.current = [];
                       setWebError(null);
                       setWebLoading(true);
-                      webViewRef.current?.reload();
+                      setLoadProgress(0);
+                      setWebInstanceKey((k) => k + 1);
                     }}
                     style={[styles.retryBtn, { backgroundColor: palette.accent }]}
                   >
@@ -435,11 +693,7 @@ export default function LoginScreen() {
                     </Text>
                   </Pressable>
                   <Pressable
-                    onPress={() => {
-                      setWebError(null);
-                      setWebLoading(true);
-                      setEndpointKey('mirror');
-                    }}
+                    onPress={() => selectEndpoint('mirror')}
                     style={[styles.retryBtn, { backgroundColor: palette.surfaceAlt }]}
                   >
                     <Text style={{ color: palette.text, fontWeight: '600', fontSize: 13 }}>
@@ -448,7 +702,7 @@ export default function LoginScreen() {
                   </Pressable>
                 </View>
                 <Pressable
-                  onPress={() => setMode('cookie')}
+                  onPress={() => switchMode('cookie')}
                   style={[styles.retryBtn, { backgroundColor: palette.card, borderWidth: 1, borderColor: palette.border }]}
                 >
                   <Text style={{ color: palette.link, fontWeight: '600', fontSize: 13 }}>
@@ -458,16 +712,27 @@ export default function LoginScreen() {
               </View>
             ) : (
               <NativeWebView
-                key={endpointKey}
+                key={`${endpointKey}_${webInstanceKey}`}
                 ref={webViewRef}
                 source={{ uri: currentUrl }}
                 userAgent={ANDROID_MOBILE_UA}
                 javaScriptEnabled
                 domStorageEnabled
-                thirdPartyCookiesEnabled
-                mixedContentMode="always"
+                thirdPartyCookiesEnabled={true}
+                mixedContentMode="never"
                 originWhitelist={['*']}
+                allowFileAccess={false}
+                allowFileAccessFromFileURLs={false}
+                allowUniversalAccessFromFileURLs={false}
+                javaScriptCanOpenWindowsAutomatically={false}
                 setSupportMultipleWindows={false}
+                onShouldStartLoadWithRequest={handleShouldStartLoad}
+                onNavigationStateChange={(navState) => {
+                  const nextBack = Boolean(navState.canGoBack);
+                  canGoBackRef.current = nextBack;
+                  setCanGoBack(nextBack);
+                }}
+                onRenderProcessGone={handleRenderProcessGone}
                 injectedJavaScript={INJECTED_LOGIN_HOOK}
                 onMessage={handleWebViewMessage}
                 onLoadProgress={(e) => setLoadProgress(e.nativeEvent.progress)}
@@ -509,7 +774,18 @@ export default function LoginScreen() {
           </View>
         </View>
       ) : (
-        <ScrollView contentContainerStyle={styles.cookieContainer}>
+        <KeyboardAvoidingView
+          style={{ flex: 1 }}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        >
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
+            contentContainerStyle={[
+              styles.cookieContainer,
+              { paddingBottom: 24 + Math.max(0, insets.bottom) },
+            ]}
+          >
           <View
             style={[
               styles.card,
@@ -611,6 +887,7 @@ export default function LoginScreen() {
             </Text>
           </Pressable>
         </ScrollView>
+        </KeyboardAvoidingView>
       )}
     </View>
   );

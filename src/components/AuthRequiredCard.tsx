@@ -4,6 +4,7 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { getCardShadow } from '../constants/ngaTheme';
+import { ANDROID_SAFE_TEXT_PROPS } from '../constants/textSafety';
 import { useApp } from '../context/AppContext';
 
 interface AuthRequiredCardProps {
@@ -32,8 +33,12 @@ export function AuthRequiredCard({
         <View style={[styles.iconWrap, { backgroundColor: palette.accentSoft }]}>
           <Ionicons name={iconName} size={32} color={palette.accent} />
         </View>
-        <Text style={[styles.title, { color: palette.text }]}>{title}</Text>
-        <Text style={[styles.desc, { color: palette.textSecondary }]}>{description}</Text>
+        <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.title, { color: palette.text }]}>
+          {title}
+        </Text>
+        <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.desc, { color: palette.textSecondary }]}>
+          {description}
+        </Text>
         <Pressable
           onPress={() => router.push('/login')}
           style={({ pressed }) => [
@@ -42,7 +47,9 @@ export function AuthRequiredCard({
           ]}
         >
           <Ionicons name="log-in-outline" size={18} color={palette.accentText} />
-          <Text style={[styles.btnText, { color: palette.accentText }]}>立即登录 NGA 账号</Text>
+          <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.btnText, { color: palette.accentText }]}>
+            立即登录 NGA 账号
+          </Text>
         </Pressable>
       </View>
     </View>

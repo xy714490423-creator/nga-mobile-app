@@ -17,6 +17,7 @@ import {
   RefreshControl as GHRefreshControl,
   usePanGesture,
 } from 'react-native-gesture-handler';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AuthRequiredCard } from '@/components/AuthRequiredCard';
 import { ThreadRow } from '@/components/ThreadRow';
@@ -30,9 +31,11 @@ import { ngaAlert } from '@/services/ngaDialog';
 
 export default function FavoritesScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { session, palette } = useApp();
   const textOutline = getTextOutlineStyle(palette, 'normal');
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
+  const listBottomPad = 96 + Math.max(0, insets.bottom);
 
   const [folders, setFolders] = useState<NgaFavorFolder[]>([
     { id: '1', name: '默认收藏夹', isDefault: true },
@@ -42,9 +45,47 @@ export default function FavoritesScreen() {
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [authExpired, setAuthExpired] = useState(false);
+
+  const reqIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  const loadingMoreRef = useRef(false);
+  const threadsRef = useRef<NgaThreadItem[]>([]);
+  const selectedFolderRef = useRef(selectedFolder);
+  selectedFolderRef.current = selectedFolder;
+  const foldersLoadedUidRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqIdRef.current += 1;
+    };
+  }, []);
+
+  // Reset folder/thread state cleanly when account changes or logs out
+  const sessionUid = session?.uid || null;
+  const sessionUidRef = useRef(sessionUid);
+  sessionUidRef.current = sessionUid;
+  useEffect(() => {
+    reqIdRef.current += 1;
+    loadingMoreRef.current = false;
+    foldersLoadedUidRef.current = null;
+    threadsRef.current = [];
+    setThreads([]);
+    setFolders([{ id: '1', name: '默认收藏夹', isDefault: true }]);
+    setSelectedFolder('1');
+    setPage(1);
+    setHasMore(false);
+    setLoading(false);
+    setLoadingMore(false);
+    setRefreshing(false);
+    setErrorMsg(null);
+    setAuthExpired(false);
+  }, [sessionUid]);
 
   // Spring-animated sliding pill behind folder chips + directional cyclic swipe transition
   const folderScrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
@@ -109,36 +150,93 @@ export default function FavoritesScreen() {
   }, [listAnim]);
 
   const loadFavorites = useCallback(
-    async (folderId: string, targetPage: number, append: boolean) => {
+    async (
+      folderId: string,
+      targetPage: number,
+      append: boolean,
+      options?: { isRefresh?: boolean; fetchFolders?: boolean }
+    ) => {
       if (!session) return;
-      if (targetPage === 1 && !append) setLoading(true);
+      if (append && loadingMoreRef.current) return;
+
+      const reqId = ++reqIdRef.current;
+      if (append) {
+        loadingMoreRef.current = true;
+        setLoadingMore(true);
+      } else {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+        if (!options?.isRefresh) {
+          setLoading(true);
+        }
+      }
       setErrorMsg(null);
       setAuthExpired(false);
 
       try {
-        if (targetPage === 1 && !append) {
+        const shouldFetchFolders =
+          !append &&
+          targetPage === 1 &&
+          (options?.fetchFolders || foldersLoadedUidRef.current !== session.uid);
+
+        if (shouldFetchFolders) {
           const list = await ngaApi.fetchFavoriteFolders(session);
+          if (!mountedRef.current || reqId !== reqIdRef.current) return;
+          foldersLoadedUidRef.current = session.uid;
           setFolders(list);
           if (!list.some((f) => f.id === folderId) && list[0]) {
-            folderId = list[0].id;
-            setSelectedFolder(folderId);
+            // Switch to the valid first folder and let the single focus effect load it once
+            setSelectedFolder(list[0].id);
+            return;
           }
         }
+
         const res = await ngaApi.fetchFavoriteThreads(session, folderId, targetPage);
-        setPage(targetPage);
-        setHasMore(computeHasMorePages(res.threads.length, res.perPage, targetPage, res.totalRows));
-        setThreads((prev) => {
-          if (!append) return res.threads;
-          const existing = new Set(prev.map((x) => x.tid));
-          return [...prev, ...res.threads.filter((x) => !existing.has(x.tid))];
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
+
+        const incomingSeen = new Set<number>();
+        const dedupedIncoming = res.threads.filter((x) => {
+          if (incomingSeen.has(x.tid)) return false;
+          incomingSeen.add(x.tid);
+          return true;
         });
+
+        let nextThreads: NgaThreadItem[];
+        let addedUniqueCount: number;
+        if (!append) {
+          nextThreads = dedupedIncoming;
+          addedUniqueCount = dedupedIncoming.length;
+        } else {
+          const existing = new Set(threadsRef.current.map((x) => x.tid));
+          const fresh = dedupedIncoming.filter((x) => !existing.has(x.tid));
+          addedUniqueCount = fresh.length;
+          nextThreads = [...threadsRef.current, ...fresh];
+        }
+
+        threadsRef.current = nextThreads;
+        setThreads(nextThreads);
+        setPage(targetPage);
+        setHasMore(
+          computeHasMorePages(
+            res.threads.length,
+            res.perPage,
+            targetPage,
+            res.totalRows,
+            append ? addedUniqueCount : undefined
+          )
+        );
       } catch (err) {
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
         if (err instanceof NgaApiError && err.isAuthError) {
           setAuthExpired(true);
         }
         setErrorMsg(err instanceof Error ? err.message : '加载收藏夹失败');
       } finally {
-        setLoading(false);
+        if (mountedRef.current && reqId === reqIdRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+          loadingMoreRef.current = false;
+        }
       }
     },
     [session]
@@ -150,11 +248,18 @@ export default function FavoritesScreen() {
       const curIdx = folders.findIndex((f) => f.id === selectedFolder);
       const nextIdx = folders.findIndex((f) => f.id === targetFolderId);
       slideDirRef.current = explicitDir ?? (nextIdx >= curIdx ? 1 : -1);
+      reqIdRef.current += 1;
+      loadingMoreRef.current = false;
+      threadsRef.current = [];
+      setThreads([]);
+      setPage(1);
+      setHasMore(false);
+      setLoadingMore(false);
+      setErrorMsg(null);
       setSelectedFolder(targetFolderId);
       animateListSwitch();
-      loadFavorites(targetFolderId, 1, false);
     },
-    [selectedFolder, folders, animateListSwitch, loadFavorites]
+    [selectedFolder, folders, animateListSwitch]
   );
 
   const swipeStateRef = useRef({
@@ -258,6 +363,10 @@ export default function FavoritesScreen() {
       if (session) {
         loadFavorites(selectedFolder, 1, false);
       }
+      return () => {
+        reqIdRef.current += 1;
+        loadingMoreRef.current = false;
+      };
     }, [session, selectedFolder, loadFavorites])
   );
 
@@ -282,6 +391,9 @@ export default function FavoritesScreen() {
   }
 
   const handleRemove = (item: NgaThreadItem) => {
+    const targetUid = session.uid;
+    const targetFolder = selectedFolder;
+    const targetPage = page;
     ngaAlert('取消收藏', `确定将《${item.subject}》从收藏夹移除吗？`, [
       { text: '取消', style: 'cancel' },
       {
@@ -289,10 +401,20 @@ export default function FavoritesScreen() {
         style: 'destructive',
         onPress: async () => {
           try {
-            await ngaApi.removeFavoriteThread(session, item.tid, 0, page);
-            setThreads((prev) => prev.filter((x) => x.tid !== item.tid));
+            await ngaApi.removeFavoriteThread(session, item.tid, 0, targetPage, targetFolder);
+            if (
+              mountedRef.current &&
+              sessionUidRef.current === targetUid &&
+              selectedFolderRef.current === targetFolder
+            ) {
+              const next = threadsRef.current.filter((x) => x.tid !== item.tid);
+              threadsRef.current = next;
+              setThreads(next);
+            }
           } catch (err) {
-            ngaAlert('操作失败', err instanceof Error ? err.message : '移除收藏失败');
+            if (mountedRef.current) {
+              ngaAlert('操作失败', err instanceof Error ? err.message : '移除收藏失败');
+            }
           }
         },
       },
@@ -392,15 +514,25 @@ export default function FavoritesScreen() {
         ) : (
           <GHFlatList
             data={threads}
-            keyExtractor={(item, index) => `${item.tid}_${index}`}
-            contentContainerStyle={threads.length === 0 ? styles.emptyList : styles.listContent}
+            keyExtractor={(item) => String(item.tid)}
+            contentContainerStyle={[
+              threads.length === 0 ? styles.emptyList : styles.listContent,
+              { paddingBottom: listBottomPad },
+            ]}
             refreshControl={
               <GHRefreshControl
                 refreshing={refreshing}
                 onRefresh={async () => {
+                  if (refreshing) return;
                   setRefreshing(true);
-                  await loadFavorites(selectedFolder, 1, false);
-                  setRefreshing(false);
+                  try {
+                    await loadFavorites(selectedFolder, 1, false, {
+                      isRefresh: true,
+                      fetchFolders: true,
+                    });
+                  } finally {
+                    if (mountedRef.current) setRefreshing(false);
+                  }
                 }}
                 colors={[palette.accent]}
                 progressBackgroundColor={palette.surface}
@@ -433,12 +565,24 @@ export default function FavoritesScreen() {
             ListFooterComponent={
               hasMore ? (
                 <Pressable
+                  disabled={loadingMore || refreshing}
                   onPress={() => loadFavorites(selectedFolder, page + 1, true)}
-                  style={[styles.loadMoreBtn, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}
+                  style={[
+                    styles.loadMoreBtn,
+                    {
+                      backgroundColor: palette.card,
+                      borderColor: palette.glassBorder,
+                      opacity: loadingMore || refreshing ? 0.65 : 1,
+                    },
+                  ]}
                 >
-                  <Text style={[styles.loadMoreText, subtleOutline, { color: palette.accent }]}>
-                    加载下一页
-                  </Text>
+                  {loadingMore ? (
+                    <ActivityIndicator size="small" color={palette.accent} />
+                  ) : (
+                    <Text style={[styles.loadMoreText, subtleOutline, { color: palette.accent }]}>
+                      加载下一页
+                    </Text>
+                  )}
                 </Pressable>
               ) : undefined
             }

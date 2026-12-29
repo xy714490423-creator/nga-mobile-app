@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Stack } from 'expo-router';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -18,7 +18,9 @@ import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
 import {
   AI_PROVIDERS,
   getProtocolLabel,
-  makeSlotKey,
+  getProviderById,
+  getRouteModels,
+  isModelVisionCapable,
   type AiProviderId,
   type AiSavedProfile,
 } from '@/constants/aiProviders';
@@ -27,9 +29,13 @@ import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { fetchProviderModels, testAiConnection } from '@/services/aiAssistant';
 import {
-  getSlotForConfig,
+  applyProfileToConfig,
+  getAiConfigSnapshot,
   recordVerifiedModel,
+  resolveEffectiveAiRuntime,
+  updateActiveSlotInConfig,
   useAiConfig,
+  type AiSlotConfig,
 } from '@/services/aiStorage';
 import { ngaAlert } from '@/services/ngaDialog';
 
@@ -37,14 +43,19 @@ export default function AiSettingsScreen() {
   const insets = useSafeAreaInsets();
   const { palette } = useApp();
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
-  const { config, runtime, updateConfig } = useAiConfig();
+  const { config, runtime, ready, updateConfig } = useAiConfig();
 
   const [showKey, setShowKey] = useState(false);
   const [urlOverrideExpanded, setUrlOverrideExpanded] = useState(false);
+  const [urlInputFocused, setUrlInputFocused] = useState(false);
   const [providerPickerOpen, setProviderPickerOpen] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [modelSearch, setModelSearch] = useState('');
   const [fetchingModels, setFetchingModels] = useState(false);
+  const [modelPickerFeedback, setModelPickerFeedback] = useState<{
+    tone: 'ok' | 'warn' | 'err';
+    text: string;
+  } | null>(null);
   const [testing, setTesting] = useState(false);
   const [statusBanner, setStatusBanner] = useState<{
     tone: 'idle' | 'ok' | 'warn' | 'err';
@@ -52,10 +63,33 @@ export default function AiSettingsScreen() {
   } | null>(null);
   const [saveProfileModalOpen, setSaveProfileModalOpen] = useState(false);
   const [newProfileName, setNewProfileName] = useState('');
+  const [saveProfileError, setSaveProfileError] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const urlInputRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
+  const testReqIdRef = useRef(0);
+  const testAbortRef = useRef<AbortController | null>(null);
+  const fetchReqIdRef = useRef(0);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      testReqIdRef.current += 1;
+      testAbortRef.current?.abort();
+      testAbortRef.current = null;
+      fetchReqIdRef.current += 1;
+      fetchAbortRef.current?.abort();
+      fetchAbortRef.current = null;
+    };
+  }, []);
 
   const { provider, route, slotKey, slot } = runtime;
   const activeUrl = runtime.baseUrl;
   const activeModel = runtime.model;
+  const defaultUrl = route ? route.baseUrl : provider.defaultBaseUrl;
+  const routeModels = useMemo(() => getRouteModels(provider, route), [provider, route]);
 
   const modelSourceBadge = useMemo(() => {
     if (!activeModel) {
@@ -64,185 +98,352 @@ export default function AiSettingsScreen() {
     if (slot.recentModels.includes(activeModel)) {
       return { text: '最近已验证', bg: palette.successSoft, color: palette.success };
     }
-    if (provider.models.includes(activeModel) || slot.fetchedModels.includes(activeModel)) {
+    if (routeModels.includes(activeModel) || slot.fetchedModels.includes(activeModel)) {
       return { text: '预设列表', bg: palette.accentSoft, color: palette.accent };
     }
     return { text: '手动输入', bg: palette.goldSoft, color: palette.gold };
-  }, [activeModel, palette, provider.models, slot.fetchedModels, slot.recentModels]);
-
-  const updateCurrentSlot = (patch: Partial<typeof slot>) => {
-    updateConfig((prev) => {
-      const existing = getSlotForConfig(prev, provider.id, route?.id);
-      return {
-        ...prev,
-        slots: {
-          ...prev.slots,
-          [slotKey]: {
-            ...existing,
-            ...patch,
-          },
-        },
-      };
-    });
-  };
-
-  const handleSelectProvider = (pid: AiProviderId, routeOverride?: string, modelOverride?: string, profileId?: string | null) => {
-    setUrlOverrideExpanded(false);
-    setStatusBanner(null);
-    updateConfig((prev) => {
-      const nextRoutes = { ...prev.selectedRoutes };
-      if (routeOverride) {
-        nextRoutes[pid] = routeOverride;
-      }
-      const nextSlots = { ...prev.slots };
-      if (modelOverride) {
-        const targetProvider = AI_PROVIDERS.find((p) => p.id === pid) || AI_PROVIDERS[0];
-        const targetRouteId =
-          routeOverride || nextRoutes[pid] || targetProvider.defaultRouteId;
-        const sk = makeSlotKey(pid, targetProvider.routes?.length ? targetRouteId : undefined);
-        const existing = getSlotForConfig(prev, pid, targetProvider.routes?.length ? targetRouteId : undefined);
-        nextSlots[sk] = { ...existing, model: modelOverride };
-      }
-      return {
-        ...prev,
-        activeProviderId: pid,
-        activeProfileId: profileId !== undefined ? profileId : null,
-        selectedRoutes: nextRoutes,
-        slots: nextSlots,
-      };
-    });
-  };
-
-  const handleApplyProfile = (prof: AiSavedProfile) => {
-    handleSelectProvider(prof.providerId, prof.routeId, prof.model, prof.id);
-    if (prof.customUrl) {
-      const targetProvider = AI_PROVIDERS.find((p) => p.id === prof.providerId) || AI_PROVIDERS[0];
-      const sk = makeSlotKey(
-        prof.providerId,
-        targetProvider.routes?.length ? prof.routeId || targetProvider.defaultRouteId : undefined
-      );
-      updateConfig((prev) => {
-        const existing = getSlotForConfig(
-          prev,
-          prof.providerId,
-          targetProvider.routes?.length ? prof.routeId || targetProvider.defaultRouteId : undefined
-        );
-        return {
-          ...prev,
-          slots: {
-            ...prev.slots,
-            [sk]: { ...existing, customUrl: prof.customUrl },
-          },
-        };
-      });
-    }
-  };
-
-  const handleSaveNewProfile = () => {
-    const cleanName = newProfileName.trim();
-    if (!cleanName) {
-      ngaAlert('请输入预设名称', '例如：火山订阅豆包、本地Ollama 等');
-      return;
-    }
-    const newProf: AiSavedProfile = {
-      id: `custom_${Date.now()}`,
-      name: cleanName,
-      providerId: provider.id,
-      routeId: route?.id,
-      model: activeModel,
-      customUrl: slot.customUrl?.trim() || undefined,
-      builtIn: false,
-    };
-    updateConfig((prev) => ({
-      ...prev,
-      activeProfileId: newProf.id,
-      profiles: [...prev.profiles, newProf],
-    }));
-    setNewProfileName('');
-    setSaveProfileModalOpen(false);
-  };
-
-  const handleDeleteProfile = (prof: AiSavedProfile) => {
-    if (prof.builtIn) return;
-    ngaAlert('删除预设', `确定删除「${prof.name}」吗？（不会删除已保存的 API 密钥）`, [
-      { text: '取消', style: 'cancel' },
-      {
-        text: '删除',
-        style: 'destructive',
-        onPress: () =>
-          updateConfig((prev) => ({
-            ...prev,
-            activeProfileId: prev.activeProfileId === prof.id ? null : prev.activeProfileId,
-            profiles: prev.profiles.filter((p) => p.id !== prof.id),
-          })),
-      },
-    ]);
-  };
-
-  const handleFetchModels = async () => {
-    if (fetchingModels) return;
-    setFetchingModels(true);
-    try {
-      const fetched = await fetchProviderModels({
-        protocol: runtime.protocol,
-        baseUrl: runtime.baseUrl,
-        apiKey: runtime.apiKey,
-        keyOptional: runtime.keyOptional,
-      });
-      if (fetched.length === 0) {
-        setStatusBanner({ tone: 'warn', text: '接口返回了空模型列表，可直接手填模型 ID。' });
-      } else {
-        updateCurrentSlot({ fetchedModels: fetched });
-        setStatusBanner({
-          tone: 'ok',
-          text: `已拉取 ${fetched.length} 个线上模型（未覆盖你当前输入的模型 ID）`,
-        });
-      }
-    } catch (err) {
-      setStatusBanner({
-        tone: 'err',
-        text: err instanceof Error ? err.message : '拉取模型列表失败',
-      });
-    } finally {
-      setFetchingModels(false);
-    }
-  };
-
-  const handleTestConnection = async () => {
-    if (testing) return;
-    setTesting(true);
-    setStatusBanner({
-      tone: 'warn',
-      text: `正在连接 ${provider.shortName}（${getProtocolLabel(runtime.protocol)}）…`,
-    });
-    try {
-      const res = await testAiConnection(runtime);
-      await recordVerifiedModel(slotKey, activeModel, provider.id);
-      setStatusBanner({
-        tone: 'ok',
-        text: `连接成功 · ${provider.shortName} · ${res.model} · ${res.latencyMs} ms（已记入「最近」）`,
-      });
-    } catch (err) {
-      setStatusBanner({
-        tone: 'err',
-        text: err instanceof Error ? err.message : '连接测试失败',
-      });
-    } finally {
-      setTesting(false);
-    }
-  };
+  }, [activeModel, palette, routeModels, slot.fetchedModels, slot.recentModels]);
 
   const mergedAvailableModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
     const recent = slot.recentModels.filter((m) => !q || m.toLowerCase().includes(q));
     const recentSet = new Set(slot.recentModels);
-    const allOthers = Array.from(new Set([...slot.fetchedModels, ...provider.models])).filter(
+    const allOthers = Array.from(new Set([...slot.fetchedModels, ...routeModels])).filter(
       (m) => !recentSet.has(m) && (!q || m.toLowerCase().includes(q))
     );
     return { recent, others: allOthers };
-  }, [modelSearch, provider.models, slot.fetchedModels, slot.recentModels]);
+  }, [modelSearch, routeModels, slot.fetchedModels, slot.recentModels]);
+
+  const cancelTestRequest = () => {
+    testReqIdRef.current += 1;
+    if (testAbortRef.current) {
+      testAbortRef.current.abort();
+      testAbortRef.current = null;
+    }
+    setTesting(false);
+  };
+
+  const cancelFetchModelsRequest = () => {
+    fetchReqIdRef.current += 1;
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+      fetchAbortRef.current = null;
+    }
+    setFetchingModels(false);
+  };
+
+  const cancelInFlightRequests = () => {
+    cancelTestRequest();
+    cancelFetchModelsRequest();
+  };
+
+  const updateCurrentSlot = (patch: Partial<AiSlotConfig>) => {
+    const expectedSlotKey = slotKey;
+    if (resolveEffectiveAiRuntime(getAiConfigSnapshot()).slotKey !== expectedSlotKey) {
+      return;
+    }
+    if ('customUrl' in patch || 'apiKey' in patch || 'model' in patch) {
+      cancelTestRequest();
+      setStatusBanner(null);
+    }
+    void updateConfig((prev) => {
+      if (resolveEffectiveAiRuntime(prev).slotKey !== expectedSlotKey) {
+        return prev;
+      }
+      return updateActiveSlotInConfig(prev, patch);
+    });
+  };
+
+  const handleSelectProvider = (pid: AiProviderId) => {
+    cancelInFlightRequests();
+    urlInputRef.current?.blur();
+    setShowKey(false);
+    setUrlOverrideExpanded(false);
+    setUrlInputFocused(false);
+    setStatusBanner(null);
+    setModelPickerFeedback(null);
+    void updateConfig((prev) => ({
+      ...prev,
+      activeProviderId: pid,
+      activeProfileId: null,
+    }));
+  };
+
+  const handleSelectRoute = (routeId: string) => {
+    cancelInFlightRequests();
+    urlInputRef.current?.blur();
+    setShowKey(false);
+    setUrlOverrideExpanded(false);
+    setUrlInputFocused(false);
+    setStatusBanner(null);
+    setModelPickerFeedback(null);
+    void updateConfig((prev) => ({
+      ...prev,
+      activeProfileId: null,
+      selectedRoutes: { ...prev.selectedRoutes, [provider.id]: routeId },
+    }));
+  };
+
+  const handleApplyProfile = (prof: AiSavedProfile) => {
+    cancelInFlightRequests();
+    urlInputRef.current?.blur();
+    setShowKey(false);
+    setUrlOverrideExpanded(false);
+    setUrlInputFocused(false);
+    setStatusBanner(null);
+    setModelPickerFeedback(null);
+    void updateConfig((prev) => {
+      const next = applyProfileToConfig(prev, prof.id);
+      const targetProf = next.profiles.find((p) => p.id === prof.id);
+      if (!targetProf) return next;
+      const targetProvider = getProviderById(targetProf.providerId);
+      const resolved = resolveEffectiveAiRuntime(next);
+      const targetDefaultUrl = resolved.route
+        ? resolved.route.baseUrl
+        : targetProvider.defaultBaseUrl;
+      const expectedCustomUrl =
+        typeof targetProf.customUrl === 'string' && targetProf.customUrl.trim()
+          ? targetProf.customUrl.trim()
+          : undefined;
+
+      if (expectedCustomUrl) {
+        if (resolved.slot.customUrl !== expectedCustomUrl) {
+          return {
+            ...next,
+            slots: {
+              ...next.slots,
+              [resolved.slotKey]: {
+                ...resolved.slot,
+                customUrl: expectedCustomUrl,
+              },
+            },
+          };
+        }
+      } else if (targetDefaultUrl && resolved.slot.customUrl !== undefined) {
+        return {
+          ...next,
+          slots: {
+            ...next.slots,
+            [resolved.slotKey]: {
+              ...resolved.slot,
+              customUrl: undefined,
+            },
+          },
+        };
+      }
+      return next;
+    });
+  };
+
+  const handleSaveNewProfile = () => {
+    const cleanName = newProfileName.trim();
+    if (!cleanName) {
+      setSaveProfileError('请输入预设名称（如：火山订阅豆包、本地 Ollama 等）');
+      return;
+    }
+    const cleanModel = activeModel.trim();
+    if (!cleanModel) {
+      setSaveProfileError('当前未填写模型 ID，请先关闭弹窗填写或选择模型后再另存预设');
+      return;
+    }
+    cancelInFlightRequests();
+    setStatusBanner(null);
+    setModelPickerFeedback(null);
+    const newProf: AiSavedProfile = {
+      id: `custom_${Date.now()}`,
+      name: cleanName,
+      providerId: provider.id,
+      routeId: route?.id,
+      model: cleanModel,
+      customUrl: slot.customUrl?.trim() || undefined,
+      builtIn: false,
+    };
+    void updateConfig((prev) => ({
+      ...prev,
+      activeProfileId: newProf.id,
+      profiles: [...prev.profiles, newProf],
+    }));
+    setNewProfileName('');
+    setSaveProfileError(null);
+    setSaveProfileModalOpen(false);
+  };
+
+  const handleDeleteProfile = (prof: AiSavedProfile) => {
+    if (prof.builtIn) return;
+    ngaAlert(
+      '删除预设',
+      `确定删除预设「${prof.name}」吗？（将一并清除该预设独立的密钥槽位，不影响服务商默认配置和其他预设）`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '删除',
+          style: 'destructive',
+          onPress: () => {
+            if (mountedRef.current && config.activeProfileId === prof.id) {
+              cancelInFlightRequests();
+              urlInputRef.current?.blur();
+              setShowKey(false);
+              setUrlOverrideExpanded(false);
+              setUrlInputFocused(false);
+              setStatusBanner(null);
+            }
+            void updateConfig((prev) => ({
+              ...prev,
+              activeProfileId: prev.activeProfileId === prof.id ? null : prev.activeProfileId,
+              profiles: prev.profiles.filter((p) => p.id !== prof.id),
+            }));
+          },
+        },
+      ]
+    );
+  };
+
+  const handleFetchModels = async () => {
+    if (fetchingModels) return;
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+    const reqId = ++fetchReqIdRef.current;
+    const snapshotRuntime = runtime;
+
+    setFetchingModels(true);
+    setModelPickerFeedback(null);
+    try {
+      const fetched = await fetchProviderModels({
+        protocol: snapshotRuntime.protocol,
+        baseUrl: snapshotRuntime.baseUrl,
+        apiKey: snapshotRuntime.apiKey,
+        keyOptional: snapshotRuntime.keyOptional,
+        signal: controller.signal,
+      });
+      if (!mountedRef.current || reqId !== fetchReqIdRef.current || controller.signal.aborted) {
+        return;
+      }
+      if (fetched.length === 0) {
+        const msg = '接口返回了空模型列表，可直接关闭弹窗在输入框手填模型 ID。';
+        setModelPickerFeedback({ tone: 'warn', text: msg });
+        setStatusBanner({ tone: 'warn', text: msg });
+      } else {
+        await updateConfig((prev) => {
+          const curRuntime = resolveEffectiveAiRuntime(prev);
+          if (curRuntime.slotKey !== snapshotRuntime.slotKey) return prev;
+          return updateActiveSlotInConfig(prev, { fetchedModels: fetched });
+        });
+        if (!mountedRef.current || reqId !== fetchReqIdRef.current) return;
+        const msg = `已拉取 ${fetched.length} 个线上模型（未覆盖你当前输入的模型 ID）`;
+        setModelPickerFeedback({ tone: 'ok', text: msg });
+        setStatusBanner({ tone: 'ok', text: msg });
+      }
+    } catch (err) {
+      if (!mountedRef.current || reqId !== fetchReqIdRef.current || controller.signal.aborted) {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : '拉取模型列表失败';
+      setModelPickerFeedback({ tone: 'err', text: msg });
+      setStatusBanner({ tone: 'err', text: msg });
+    } finally {
+      if (fetchAbortRef.current === controller) {
+        fetchAbortRef.current = null;
+      }
+      if (mountedRef.current && reqId === fetchReqIdRef.current) {
+        setFetchingModels(false);
+      }
+    }
+  };
+
+  const handleTestConnection = async () => {
+    if (testing) return;
+    testAbortRef.current?.abort();
+    const controller = new AbortController();
+    testAbortRef.current = controller;
+    const reqId = ++testReqIdRef.current;
+    const snapshotRuntime = runtime;
+    const snapshotProvider = provider;
+    const snapshotSlotKey = slotKey;
+    const snapshotModel = activeModel;
+
+    setTesting(true);
+    setStatusBanner({
+      tone: 'warn',
+      text: `正在连接 ${snapshotProvider.shortName}（${getProtocolLabel(snapshotRuntime.protocol)}）…`,
+    });
+    try {
+      const res = await testAiConnection({
+        ...snapshotRuntime,
+        signal: controller.signal,
+      });
+      if (!mountedRef.current || reqId !== testReqIdRef.current || controller.signal.aborted) {
+        return;
+      }
+      await recordVerifiedModel(snapshotSlotKey, snapshotModel, snapshotProvider.id);
+      if (!mountedRef.current || reqId !== testReqIdRef.current) return;
+      setStatusBanner({
+        tone: 'ok',
+        text: `连接成功 · ${snapshotProvider.shortName} · ${res.model} · ${res.latencyMs} ms（已记入「最近」）`,
+      });
+    } catch (err) {
+      if (!mountedRef.current || reqId !== testReqIdRef.current || controller.signal.aborted) {
+        return;
+      }
+      setStatusBanner({
+        tone: 'err',
+        text: err instanceof Error ? err.message : '连接测试失败',
+      });
+    } finally {
+      if (testAbortRef.current === controller) {
+        testAbortRef.current = null;
+      }
+      if (mountedRef.current && reqId === testReqIdRef.current) {
+        setTesting(false);
+      }
+    }
+  };
+
+  const handleCloseModelPicker = () => {
+    cancelFetchModelsRequest();
+    setModelPickerOpen(false);
+  };
+
+  if (!ready) {
+    return (
+      <View style={styles.container}>
+        <CatgirlBackdrop />
+        <Stack.Screen options={{ title: 'AI 助手设置' }} />
+        <View style={styles.loadingScreenWrap}>
+          <View
+            style={[
+              styles.loadingCard,
+              getCardShadow(palette, 'sm'),
+              { backgroundColor: palette.card, borderColor: palette.glassBorder },
+            ]}
+          >
+            <ActivityIndicator size="small" color={palette.accent} />
+            <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.loadingScreenText, { color: palette.textSecondary }]}>
+              正在读取本地 AI 配置…
+            </Text>
+          </View>
+        </View>
+      </View>
+    );
+  }
 
   const showCustomUrlInput = Boolean(provider.editableUrlByDefault) || urlOverrideExpanded;
+  const customUrlDisplayValue = urlInputFocused
+    ? slot.customUrl !== undefined
+      ? slot.customUrl
+      : defaultUrl
+    : slot.customUrl && slot.customUrl.trim()
+      ? slot.customUrl
+      : defaultUrl;
+  const canRestoreDefaultUrl =
+    Boolean(defaultUrl) &&
+    slot.customUrl !== undefined &&
+    slot.customUrl.trim() !== defaultUrl;
+  const visionDescription = !provider.supportsVision
+    ? '当前服务商以纯文本为主，已自动跳过传图'
+    : activeModel && !isModelVisionCapable(provider.id, activeModel)
+      ? '当前所选模型不支持识图，已自动跳过传图（切至视觉模型后：省流最多 4 张 / 追问最多 12 张，相册传图最多 10 张）'
+      : '省流自动附带最多 4 张、追问自动附带最多 12 张帖内配图；追问相册传图最多 10 张';
 
   return (
     <View style={styles.container}>
@@ -312,6 +513,7 @@ export default function AiSettingsScreen() {
             <Pressable
               onPress={() => {
                 setNewProfileName(`${provider.shortName}${route ? `-${route.shortTag}` : ''}`);
+                setSaveProfileError(null);
                 setSaveProfileModalOpen(true);
               }}
               style={[styles.miniBtn, { backgroundColor: palette.accentSoft }]}
@@ -439,13 +641,7 @@ export default function AiSettingsScreen() {
                   return (
                     <Pressable
                       key={r.id}
-                      onPress={() => {
-                        setStatusBanner(null);
-                        updateConfig((prev) => ({
-                          ...prev,
-                          selectedRoutes: { ...prev.selectedRoutes, [provider.id]: r.id },
-                        }));
-                      }}
+                      onPress={() => handleSelectRoute(r.id)}
                       style={[
                         styles.routeChip,
                         {
@@ -505,7 +701,16 @@ export default function AiSettingsScreen() {
               >
                 已自动配好 · {activeUrl.replace(/^https?:\/\//i, '')}
               </Text>
-              <Pressable onPress={() => setUrlOverrideExpanded((v) => !v)} hitSlop={8}>
+              <Pressable
+                onPress={() => {
+                  if (urlOverrideExpanded) {
+                    urlInputRef.current?.blur();
+                    setUrlInputFocused(false);
+                  }
+                  setUrlOverrideExpanded((v) => !v);
+                }}
+                hitSlop={8}
+              >
                 <Text style={[styles.inlineLink, { color: palette.accent }]}>
                   {urlOverrideExpanded ? '收起' : '查看/修改'}
                 </Text>
@@ -519,16 +724,69 @@ export default function AiSettingsScreen() {
                 <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.fieldLabel, { color: palette.text }]}>
                   接口端点 URL（支持自定义端口）
                 </Text>
-                {slot.customUrl ? (
-                  <Pressable onPress={() => updateCurrentSlot({ customUrl: '' })} hitSlop={8}>
+                {canRestoreDefaultUrl ? (
+                  <Pressable
+                    onPress={() => {
+                      updateCurrentSlot({ customUrl: undefined });
+                      urlInputRef.current?.blur();
+                    }}
+                    hitSlop={8}
+                  >
                     <Text style={[styles.inlineLink, { color: palette.textMuted }]}>恢复默认</Text>
                   </Pressable>
                 ) : null}
               </View>
               <TextInput
-                value={slot.customUrl ?? (route ? route.baseUrl : provider.defaultBaseUrl)}
+                ref={urlInputRef}
+                value={customUrlDisplayValue}
+                onFocus={() => setUrlInputFocused(true)}
+                onBlur={() => {
+                  const blurredSlotKey = slotKey;
+                  const liveConfig = getAiConfigSnapshot();
+                  const liveRuntime = resolveEffectiveAiRuntime(liveConfig);
+                  if (liveRuntime.slotKey !== blurredSlotKey) {
+                    return;
+                  }
+                  setUrlInputFocused(false);
+                  const liveCustomUrl = liveRuntime.slot.customUrl;
+                  const liveDefaultUrl = liveRuntime.route
+                    ? liveRuntime.route.baseUrl
+                    : liveRuntime.provider.defaultBaseUrl;
+                  if (
+                    liveCustomUrl !== undefined &&
+                    (!liveCustomUrl.trim() ||
+                      (liveDefaultUrl && liveCustomUrl.trim() === liveDefaultUrl))
+                  ) {
+                    const activeProf = liveConfig.activeProfileId
+                      ? liveConfig.profiles.find((p) => p.id === liveConfig.activeProfileId)
+                      : null;
+                    const willChangeEffectiveUrl = Boolean(
+                      activeProf?.customUrl?.trim() && activeProf.customUrl.trim() !== liveDefaultUrl
+                    );
+                    if (willChangeEffectiveUrl) {
+                      cancelTestRequest();
+                      setStatusBanner(null);
+                    }
+                    void updateConfig((prev) => {
+                      const prevRuntime = resolveEffectiveAiRuntime(prev);
+                      if (prevRuntime.slotKey !== blurredSlotKey) return prev;
+                      const prevCustomUrl = prevRuntime.slot.customUrl;
+                      const prevDefaultUrl = prevRuntime.route
+                        ? prevRuntime.route.baseUrl
+                        : prevRuntime.provider.defaultBaseUrl;
+                      if (
+                        prevCustomUrl === undefined ||
+                        (prevCustomUrl.trim() &&
+                          (!prevDefaultUrl || prevCustomUrl.trim() !== prevDefaultUrl))
+                      ) {
+                        return prev;
+                      }
+                      return updateActiveSlotInConfig(prev, { customUrl: undefined });
+                    });
+                  }
+                }}
                 onChangeText={(txt) => updateCurrentSlot({ customUrl: txt })}
-                placeholder="http://192.168.1.20:11434/v1 或 https://..."
+                placeholder="https://api.example.com/v1 或 http://127.0.0.1:11434/v1"
                 placeholderTextColor={palette.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -541,8 +799,8 @@ export default function AiSettingsScreen() {
                   },
                 ]}
               />
-              <Text style={[styles.helperText, { color: palette.textMuted }]}>
-                自动兼容末尾带或不带 /v1、/chat/completions，并支持局域网自定义端口。
+              <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.helperText, { color: palette.textMuted }]}>
+                自动兼容末尾带或不带 /v1、/chat/completions。正式版仅支持公网 HTTPS 或本机回环 http://127.0.0.1（连电脑本地服务请使用 adb reverse 端口转发或 HTTPS 反代）。
               </Text>
             </View>
           ) : null}
@@ -630,6 +888,7 @@ export default function AiSettingsScreen() {
               <Pressable
                 onPress={() => {
                   setModelSearch('');
+                  setModelPickerFeedback(null);
                   setModelPickerOpen(true);
                 }}
                 style={[
@@ -708,9 +967,7 @@ export default function AiSettingsScreen() {
                 自动识别主楼配图（多模态）
               </Text>
               <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.subText, { color: palette.textMuted }]}>
-                {provider.supportsVision
-                  ? '省流和追问时默认附带主楼/指定楼层配图（最多 2 张）；追问相册传图最多 10 张'
-                  : '当前服务商以纯文本为主，已自动跳过传图'}
+                {visionDescription}
               </Text>
             </View>
             <Switch
@@ -847,10 +1104,10 @@ export default function AiSettingsScreen() {
         visible={modelPickerOpen}
         transparent
         animationType="slide"
-        onRequestClose={() => setModelPickerOpen(false)}
+        onRequestClose={handleCloseModelPicker}
       >
         <View style={styles.modalBackdrop}>
-          <Pressable style={{ flex: 1 }} onPress={() => setModelPickerOpen(false)} />
+          <Pressable style={{ flex: 1 }} onPress={handleCloseModelPicker} />
           <View
             style={[
               styles.modalSheet,
@@ -865,7 +1122,7 @@ export default function AiSettingsScreen() {
               <Text style={[styles.modalTitle, { color: palette.text }]}>
                 选择或拉取模型（{provider.shortName}）
               </Text>
-              <Pressable onPress={() => setModelPickerOpen(false)} hitSlop={8}>
+              <Pressable onPress={handleCloseModelPicker} hitSlop={8}>
                 <Ionicons name="close" size={22} color={palette.textSecondary} />
               </Pressable>
             </View>
@@ -900,6 +1157,45 @@ export default function AiSettingsScreen() {
               </Pressable>
             </View>
 
+            {modelPickerFeedback ? (
+              <View
+                style={[
+                  styles.modalFeedbackBanner,
+                  {
+                    backgroundColor:
+                      modelPickerFeedback.tone === 'err'
+                        ? palette.dangerSoft
+                        : modelPickerFeedback.tone === 'warn'
+                          ? palette.goldSoft
+                          : palette.successSoft,
+                    borderColor:
+                      modelPickerFeedback.tone === 'err'
+                        ? palette.danger
+                        : modelPickerFeedback.tone === 'warn'
+                          ? palette.gold
+                          : palette.success,
+                  },
+                ]}
+              >
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[
+                    styles.modalFeedbackText,
+                    {
+                      color:
+                        modelPickerFeedback.tone === 'err'
+                          ? palette.danger
+                          : modelPickerFeedback.tone === 'warn'
+                            ? palette.gold
+                            : palette.success,
+                    },
+                  ]}
+                >
+                  {modelPickerFeedback.text}
+                </Text>
+              </View>
+            ) : null}
+
             <ScrollView contentContainerStyle={styles.modalList} keyboardShouldPersistTaps="handled">
               {mergedAvailableModels.recent.length > 0 ? (
                 <>
@@ -913,7 +1209,7 @@ export default function AiSettingsScreen() {
                         key={`rec_${m}`}
                         onPress={() => {
                           updateCurrentSlot({ model: m });
-                          setModelPickerOpen(false);
+                          handleCloseModelPicker();
                         }}
                         style={[
                           styles.modalRow,
@@ -946,7 +1242,9 @@ export default function AiSettingsScreen() {
               </Text>
               {mergedAvailableModels.others.length === 0 ? (
                 <Text style={[styles.emptySearchText, { color: palette.textMuted }]}>
-                  未找到匹配模型，可直接关闭弹窗在唯一输入框中手填任意模型 ID。
+                  {modelSearch.trim()
+                    ? '未找到匹配模型，可清空搜索词或关闭弹窗在唯一输入框中手填任意模型 ID。'
+                    : '暂无可选模型，可点右上角「拉取列表」或关闭弹窗在唯一输入框中手填任意模型 ID。'}
                 </Text>
               ) : (
                 mergedAvailableModels.others.map((m) => {
@@ -956,7 +1254,7 @@ export default function AiSettingsScreen() {
                       key={`opt_${m}`}
                       onPress={() => {
                         updateCurrentSlot({ model: m });
-                        setModelPickerOpen(false);
+                        handleCloseModelPicker();
                       }}
                       style={[
                         styles.modalRow,
@@ -992,7 +1290,10 @@ export default function AiSettingsScreen() {
         visible={saveProfileModalOpen}
         transparent
         animationType="fade"
-        onRequestClose={() => setSaveProfileModalOpen(false)}
+        onRequestClose={() => {
+          setSaveProfileError(null);
+          setSaveProfileModalOpen(false);
+        }}
       >
         <View style={styles.centerBackdrop}>
           <View
@@ -1007,11 +1308,14 @@ export default function AiSettingsScreen() {
             <Text style={[styles.dialogTitle, { color: palette.text }]}>另存当前连接为预设</Text>
             <Text style={[styles.dialogSub, { color: palette.textMuted }]}>
               将记住：{provider.shortName}
-              {route ? ` (${route.shortTag})` : ''} · {activeModel}
+              {route ? ` (${route.shortTag})` : ''} · {activeModel || '未填写模型'}
             </Text>
             <TextInput
               value={newProfileName}
-              onChangeText={setNewProfileName}
+              onChangeText={(txt) => {
+                setNewProfileName(txt);
+                if (saveProfileError) setSaveProfileError(null);
+              }}
               placeholder="输入预设名称（如：火山豆包订阅）"
               placeholderTextColor={palette.textMuted}
               autoFocus
@@ -1019,14 +1323,32 @@ export default function AiSettingsScreen() {
                 styles.textInput,
                 {
                   backgroundColor: palette.surfaceAlt,
-                  borderColor: palette.accent,
+                  borderColor: saveProfileError ? palette.danger : palette.accent,
                   color: palette.text,
                 },
               ]}
             />
+            {saveProfileError ? (
+              <View
+                style={[
+                  styles.dialogErrorBanner,
+                  { backgroundColor: palette.dangerSoft, borderColor: palette.danger },
+                ]}
+              >
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[styles.dialogErrorText, { color: palette.danger }]}
+                >
+                  {saveProfileError}
+                </Text>
+              </View>
+            ) : null}
             <View style={styles.dialogBtns}>
               <Pressable
-                onPress={() => setSaveProfileModalOpen(false)}
+                onPress={() => {
+                  setSaveProfileError(null);
+                  setSaveProfileModalOpen(false);
+                }}
                 style={[styles.dialogBtn, { backgroundColor: palette.surfaceAlt }]}
               >
                 <Text style={{ color: palette.textSecondary, fontWeight: '700' }}>取消</Text>
@@ -1047,6 +1369,22 @@ export default function AiSettingsScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
+  loadingScreenWrap: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+  },
+  loadingCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 18,
+    paddingVertical: 14,
+    borderRadius: 16,
+    borderWidth: 1,
+  },
+  loadingScreenText: { fontSize: 13, fontWeight: '600' },
   scrollContent: { padding: 14, gap: 12 },
   privacyBanner: {
     flexDirection: 'row',
@@ -1264,6 +1602,15 @@ const styles = StyleSheet.create({
     borderRadius: 12,
   },
   fetchBtnText: { fontSize: 12.5, fontWeight: '800' },
+  modalFeedbackBanner: {
+    marginHorizontal: 14,
+    marginTop: 4,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  modalFeedbackText: { fontSize: 12, lineHeight: 17, fontWeight: '600' },
   modalList: { padding: 14, gap: 8 },
   modalRow: {
     flexDirection: 'row',
@@ -1295,6 +1642,13 @@ const styles = StyleSheet.create({
   },
   dialogTitle: { fontSize: 15, fontWeight: '800' },
   dialogSub: { fontSize: 12 },
+  dialogErrorBanner: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  dialogErrorText: { fontSize: 12, lineHeight: 17, fontWeight: '600' },
   dialogBtns: { flexDirection: 'row', justifyContent: 'flex-end', gap: 10 },
   dialogBtn: { paddingHorizontal: 16, paddingVertical: 9, borderRadius: 10 },
 });

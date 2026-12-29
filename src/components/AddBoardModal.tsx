@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -12,13 +12,13 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { getBoardKey, type BoardCategory, type BoardEntry } from '@/constants/boards';
+import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { ngaApi } from '@/services/ngaApi';
 import { BoardIcon } from './BoardIcon';
-import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
-import { ngaAlert } from '@/services/ngaDialog';
 
 interface AddBoardModalProps {
   visible: boolean;
@@ -28,10 +28,33 @@ interface AddBoardModalProps {
 
 export function AddBoardModal({ visible, categories, onClose }: AddBoardModalProps) {
   const { palette, session, isBoardPinned, togglePinBoard } = useApp();
+  const insets = useSafeAreaInsets();
   const [query, setQuery] = useState('');
   const [remoteResults, setRemoteResults] = useState<BoardEntry[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [inlineNotice, setInlineNotice] = useState<string | null>(null);
+
+  const reqIdRef = useRef(0);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqIdRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!visible) {
+      reqIdRef.current += 1;
+      setSearching(false);
+      setInlineNotice(null);
+    }
+  }, [visible]);
 
   const allBoards = useMemo(() => {
     const seen = new Set<string>();
@@ -63,24 +86,51 @@ export function AddBoardModal({ visible, categories, onClose }: AddBoardModalPro
       .slice(0, 60);
   }, [allBoards, query]);
 
-  const displayed = remoteResults ?? localResults;
+  const displayed = useMemo(() => {
+    const src = remoteResults ?? localResults;
+    const seen = new Set<string>();
+    const out: BoardEntry[] = [];
+    for (const item of src) {
+      const key = getBoardKey(item);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+    return out;
+  }, [remoteResults, localResults]);
+
   const trimmed = query.trim();
   const isDirectFid = /^-?\d{1,9}$/.test(trimmed) && trimmed !== '0';
   const hasExactFid = isDirectFid && displayed.some((b) => b.fid === trimmed && !b.stid);
+  const directFidPinned = isDirectFid ? isBoardPinned(trimmed) : false;
+  const directFidBoard = useMemo(
+    () => (isDirectFid ? { fid: trimmed, name: `版面 ${trimmed}` } : null),
+    [isDirectFid, trimmed]
+  );
+  const directFidBusy = Boolean(directFidBoard && busyKey === getBoardKey(directFidBoard));
 
   const handleRemoteSearch = async () => {
+    if (searching) return;
     if (!trimmed) {
+      reqIdRef.current += 1;
       setRemoteResults(null);
+      setInlineNotice(null);
       return;
     }
+    const reqId = ++reqIdRef.current;
     setSearching(true);
+    setInlineNotice(null);
     try {
       const res = await ngaApi.searchBoards(trimmed, 1, session);
+      if (!mountedRef.current || !visibleRef.current || reqId !== reqIdRef.current) return;
       setRemoteResults(res);
     } catch (err) {
-      ngaAlert('搜索提示', err instanceof Error ? err.message : '搜索版面失败');
+      if (!mountedRef.current || !visibleRef.current || reqId !== reqIdRef.current) return;
+      setInlineNotice(err instanceof Error ? err.message : '搜索版面失败，请稍后重试');
     } finally {
-      setSearching(false);
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setSearching(false);
+      }
     }
   };
 
@@ -88,18 +138,26 @@ export function AddBoardModal({ visible, categories, onClose }: AddBoardModalPro
     const key = getBoardKey(board);
     if (busyKey === key) return;
     setBusyKey(key);
+    setInlineNotice(null);
     try {
       await togglePinBoard(board);
     } catch (err) {
-      ngaAlert('操作失败', err instanceof Error ? err.message : '更新收藏版面失败');
+      if (mountedRef.current && visibleRef.current) {
+        setInlineNotice(err instanceof Error ? err.message : '更新收藏版面失败');
+      }
     } finally {
-      setBusyKey(null);
+      if (mountedRef.current) {
+        setBusyKey(null);
+      }
     }
   };
 
   const handleClose = () => {
+    reqIdRef.current += 1;
     setQuery('');
     setRemoteResults(null);
+    setSearching(false);
+    setInlineNotice(null);
     onClose();
   };
 
@@ -112,7 +170,7 @@ export function AddBoardModal({ visible, categories, onClose }: AddBoardModalPro
     >
       <KeyboardAvoidingView
         style={styles.backdrop}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
         <Pressable style={styles.backdropTouch} onPress={handleClose} />
         <View
@@ -149,8 +207,11 @@ export function AddBoardModal({ visible, categories, onClose }: AddBoardModalPro
             <TextInput
               value={query}
               onChangeText={(t) => {
+                reqIdRef.current += 1;
                 setQuery(t);
-                if (!t.trim()) setRemoteResults(null);
+                setRemoteResults(null);
+                setSearching(false);
+                setInlineNotice(null);
               }}
               onSubmitEditing={handleRemoteSearch}
               placeholder="输入版面名称、简介或 FID（如 854 / -7）"
@@ -161,8 +222,11 @@ export function AddBoardModal({ visible, categories, onClose }: AddBoardModalPro
             {query ? (
               <Pressable
                 onPress={() => {
+                  reqIdRef.current += 1;
                   setQuery('');
                   setRemoteResults(null);
+                  setSearching(false);
+                  setInlineNotice(null);
                 }}
                 hitSlop={8}
               >
@@ -171,8 +235,12 @@ export function AddBoardModal({ visible, categories, onClose }: AddBoardModalPro
             ) : null}
             {trimmed ? (
               <Pressable
+                disabled={searching}
                 onPress={handleRemoteSearch}
-                style={[styles.remoteBtn, { backgroundColor: palette.accent }]}
+                style={[
+                  styles.remoteBtn,
+                  { backgroundColor: palette.accent, opacity: searching ? 0.65 : 1 },
+                ]}
               >
                 {searching ? (
                   <ActivityIndicator size="small" color={palette.accentText} />
@@ -183,32 +251,86 @@ export function AddBoardModal({ visible, categories, onClose }: AddBoardModalPro
             ) : null}
           </View>
 
-          {isDirectFid && !hasExactFid ? (
+          {inlineNotice ? (
+            <View
+              style={[
+                styles.noticeBar,
+                { backgroundColor: palette.dangerSoft, borderColor: palette.danger },
+              ]}
+            >
+              <Ionicons name="alert-circle-outline" size={16} color={palette.danger} />
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                style={[styles.noticeText, { color: palette.danger }]}
+                numberOfLines={3}
+              >
+                {inlineNotice}
+              </Text>
+              <Pressable onPress={() => setInlineNotice(null)} hitSlop={8}>
+                <Ionicons name="close" size={15} color={palette.danger} />
+              </Pressable>
+            </View>
+          ) : null}
+
+          {isDirectFid && !hasExactFid && directFidBoard ? (
             <Pressable
-              onPress={() => handleToggle({ fid: trimmed, name: `版面 ${trimmed}` })}
+              disabled={directFidBusy}
+              onPress={() => handleToggle(directFidBoard)}
               style={[
                 styles.directRow,
-                { backgroundColor: palette.accentSoft, borderColor: palette.accent },
+                {
+                  backgroundColor: directFidPinned ? palette.goldSoft : palette.accentSoft,
+                  borderColor: directFidPinned ? palette.gold : palette.accent,
+                  opacity: directFidBusy ? 0.65 : 1,
+                },
               ]}
             >
               <BoardIcon fid={trimmed} size={34} borderRadius={10} variant="tile" tilePadding={3} />
               <View style={styles.rowText}>
-                <Text style={[styles.rowName, { color: palette.accent }]}>
-                  直接收藏版面 FID: {trimmed}
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[
+                    styles.rowName,
+                    { color: directFidPinned ? palette.gold : palette.accent },
+                  ]}
+                >
+                  {directFidPinned
+                    ? `已收藏版面 FID: ${trimmed}`
+                    : `直接收藏版面 FID: ${trimmed}`}
                 </Text>
-                <Text style={[styles.rowInfo, { color: palette.textSecondary }]}>
-                  适用于未收录在导航里的子版面或隐藏版面
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[styles.rowInfo, { color: palette.textSecondary }]}
+                >
+                  {directFidPinned
+                    ? '点击可取消收藏该版面'
+                    : '适用于未收录在导航里的子版面或隐藏版面'}
                 </Text>
               </View>
-              <Ionicons name="add-circle" size={22} color={palette.accent} />
+              {directFidBusy ? (
+                <ActivityIndicator
+                  size="small"
+                  color={directFidPinned ? palette.gold : palette.accent}
+                />
+              ) : (
+                <Ionicons
+                  name={directFidPinned ? 'checkmark-circle' : 'add-circle'}
+                  size={22}
+                  color={directFidPinned ? palette.gold : palette.accent}
+                />
+              )}
             </Pressable>
           ) : null}
 
           <FlatList
             data={displayed}
-            keyExtractor={(item, idx) => `${getBoardKey(item)}_${idx}`}
+            keyExtractor={(item) => getBoardKey(item)}
             keyboardShouldPersistTaps="handled"
-            contentContainerStyle={styles.listContent}
+            keyboardDismissMode="on-drag"
+            contentContainerStyle={[
+              styles.listContent,
+              { paddingBottom: 28 + Math.max(0, insets.bottom) },
+            ]}
             renderItem={({ item }) => {
               const key = getBoardKey(item);
               const pinned = isBoardPinned(item.fid, item.stid);
@@ -368,6 +490,21 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     borderWidth: 1,
     gap: 10,
+  },
+  noticeBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  noticeText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '600',
   },
   listContent: {
     paddingBottom: 28,

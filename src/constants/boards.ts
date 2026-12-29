@@ -6,17 +6,23 @@ export interface BoardEntry {
   icon?: string;
 }
 
-export function getBoardKey(board: { fid?: string | number; stid?: string | number }): string {
-  const stid = board.stid !== undefined ? String(board.stid).trim() : '';
+export function getBoardKey(
+  board?: { fid?: string | number | null; stid?: string | number | null } | null
+): string {
+  if (!board || typeof board !== 'object') return 'fid:0';
+  const stid =
+    board.stid !== undefined && board.stid !== null ? String(board.stid).trim() : '';
   if (stid && stid !== '0') return `stid:${stid}`;
-  const fid = board.fid !== undefined ? String(board.fid).trim() : '0';
+  const fid =
+    board.fid !== undefined && board.fid !== null ? String(board.fid).trim() : '';
   return `fid:${fid || '0'}`;
 }
 
 export function boardMatches(
-  a: { fid?: string | number; stid?: string | number },
-  b: { fid?: string | number; stid?: string | number }
+  a?: { fid?: string | number | null; stid?: string | number | null } | null,
+  b?: { fid?: string | number | null; stid?: string | number | null } | null
 ): boolean {
+  if (!a || !b) return false;
   return getBoardKey(a) === getBoardKey(b);
 }
 
@@ -681,7 +687,7 @@ export const FALLBACK_CATEGORIES: BoardCategory[] = [
             "name": "海外游戏讨论区"
           },
           {
-            "fid": "",
+            "fid": "0",
             "stid": "29182350",
             "name": "评测/安利"
           },

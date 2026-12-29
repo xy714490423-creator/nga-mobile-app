@@ -36,6 +36,7 @@ export default function PmDetailScreen() {
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
 
   const mid = Number(params.mid || 0);
+  const isValidMid = Number.isFinite(mid) && mid > 0;
   const myUid = Number(session?.uid || 0);
   const listRef = useRef<FlatList<NgaPmMessage>>(null);
 
@@ -44,78 +45,224 @@ export default function PmDetailScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
   const [sending, setSending] = useState(false);
+  const [leaving, setLeaving] = useState(false);
   const [viewerUrl, setViewerUrl] = useState<string | null>(null);
 
-  const loadConversation = useCallback(
-    async (targetPage = 1, scrollToEnd = false) => {
-      if (!session || !mid) return;
-      setLoading(true);
-      setErrorMsg(null);
-      try {
-        const res = await ngaApi.fetchPmDetail(session, mid, targetPage);
-        setDetail(res);
-        setPage(targetPage);
-        if (scrollToEnd) {
-          setTimeout(() => {
-            listRef.current?.scrollToEnd({ animated: true });
-          }, 220);
-        }
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : '加载私信对话失败');
-      } finally {
-        setLoading(false);
+  const mountedRef = useRef(true);
+  const reqIdRef = useRef(0);
+  const sendingRef = useRef(false);
+  const leavingRef = useRef(false);
+  const detailRef = useRef<NgaPmDetailResult | null>(detail);
+  detailRef.current = detail;
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearScrollTimer = useCallback(() => {
+    if (scrollTimerRef.current) {
+      clearTimeout(scrollTimerRef.current);
+      scrollTimerRef.current = null;
+    }
+  }, []);
+
+  const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastMsg(msg);
+    toastTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) {
+        setToastMsg((cur) => (cur === msg ? null : cur));
       }
-    },
-    [session, mid]
-  );
+      toastTimerRef.current = null;
+    }, 2400);
+  }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearScrollTimer();
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, [clearScrollTimer]);
+
+  const scheduleScrollToEnd = useCallback(() => {
+    clearScrollTimer();
+    scrollTimerRef.current = setTimeout(() => {
+      scrollTimerRef.current = null;
+      if (!mountedRef.current) return;
+      try {
+        listRef.current?.scrollToEnd({ animated: true });
+      } catch {
+        // ignore scroll errors
+      }
+    }, 220);
+  }, [clearScrollTimer]);
+
+  const loadConversation = useCallback(
+    async (targetPage = 1, scrollToEnd = false): Promise<NgaPmDetailResult | null> => {
+      const reqId = ++reqIdRef.current;
+      clearScrollTimer();
+
+      if (!session) {
+        setDetail(null);
+        setLoading(false);
+        setRefreshing(false);
+        setErrorMsg('请先登录 NGA 账号后再查看私信对话');
+        return null;
+      }
+      if (!isValidMid) {
+        setDetail(null);
+        setLoading(false);
+        setRefreshing(false);
+        setErrorMsg('无效的私信会话 ID');
+        return null;
+      }
+
+      setLoading(true);
+      if (!detailRef.current) {
+        setErrorMsg(null);
+      }
+      try {
+        const res = await ngaApi.fetchPmDetail(session, mid, targetPage);
+        if (!mountedRef.current || reqId !== reqIdRef.current) return null;
+        setDetail(res);
+        setPage(targetPage);
+        setErrorMsg(null);
+        if (scrollToEnd) {
+          scheduleScrollToEnd();
+        }
+        return res;
+      } catch (err) {
+        if (!mountedRef.current || reqId !== reqIdRef.current) return null;
+        const msg = err instanceof Error ? err.message : '加载私信对话失败';
+        if (detailRef.current) {
+          showToast(msg);
+        } else {
+          setErrorMsg(msg);
+        }
+        return null;
+      } finally {
+        if (mountedRef.current && reqId === reqIdRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [session, mid, isValidMid, clearScrollTimer, scheduleScrollToEnd, showToast]
+  );
+
+  const loadLastConversationPage = useCallback(async () => {
+    if (!session || !isValidMid) return;
+    const reqId = ++reqIdRef.current;
+    clearScrollTimer();
+    setLoading(true);
+    try {
+      let currentPage = Math.max(1, pageRef.current);
+      let latestRes: NgaPmDetailResult | null = null;
+      const maxAdvanceSteps = 15;
+      for (let step = 0; step < maxAdvanceSteps; step++) {
+        const res = await ngaApi.fetchPmDetail(session, mid, currentPage);
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
+        latestRes = res;
+        if (!res.hasNextPage) break;
+        currentPage += 1;
+      }
+      if (!mountedRef.current || reqId !== reqIdRef.current || !latestRes) return;
+      setDetail(latestRes);
+      setPage(latestRes.currentPage);
+      setErrorMsg(null);
+      scheduleScrollToEnd();
+    } catch (err) {
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
+      const msg = err instanceof Error ? err.message : '刷新最新私信失败';
+      if (detailRef.current) {
+        showToast(msg);
+      } else {
+        setErrorMsg(msg);
+      }
+    } finally {
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [session, mid, isValidMid, clearScrollTimer, scheduleScrollToEnd, showToast]);
+
+  useEffect(() => {
+    setDetail(null);
+    setPage(1);
+    setErrorMsg(null);
     loadConversation(1, true);
   }, [loadConversation]);
 
   const handleSendReply = async () => {
-    if (!session || !mid) return;
-    const text = replyText.trim();
+    if (sendingRef.current || !session || !isValidMid) return;
+    const rawSnapshot = replyText;
+    const text = rawSnapshot.trim();
     if (!text) return;
+
+    sendingRef.current = true;
     setSending(true);
     try {
       await ngaApi.replyPm({
         session,
         mid,
-        subject: detail?.subject || params.subject || '',
+        subject: detailRef.current?.subject || params.subject || '',
         content: text,
       });
-      setReplyText('');
-      await loadConversation(page, true);
+      if (!mountedRef.current) return;
+      // Preserve any new text the user started typing while the request was in flight
+      setReplyText((cur) => (cur === rawSnapshot ? '' : cur));
+      await loadLastConversationPage();
     } catch (err) {
-      ngaAlert('发送失败', err instanceof Error ? err.message : '回复私信失败');
+      if (mountedRef.current) {
+        ngaAlert('发送失败', err instanceof Error ? err.message : '回复私信失败');
+      }
     } finally {
-      setSending(false);
+      sendingRef.current = false;
+      if (mountedRef.current) {
+        setSending(false);
+      }
     }
   };
 
   const handleLeave = () => {
-    if (!session || !mid) return;
+    if (!session || !isValidMid || leavingRef.current) return;
     ngaAlert('退出/删除私信', '确定要离开并删除此私信会话吗？', [
       { text: '取消', style: 'cancel' },
       {
         text: '删除',
         style: 'destructive',
         onPress: async () => {
+          if (leavingRef.current) return;
+          leavingRef.current = true;
+          if (mountedRef.current) setLeaving(true);
           try {
             await ngaApi.leavePm(session, mid);
-            router.back();
+            if (mountedRef.current) {
+              router.back();
+            }
           } catch (err) {
-            ngaAlert('操作失败', err instanceof Error ? err.message : '删除失败');
+            leavingRef.current = false;
+            if (mountedRef.current) {
+              setLeaving(false);
+              ngaAlert('操作失败', err instanceof Error ? err.message : '删除失败');
+            }
           }
         },
       },
     ]);
   };
 
-  const titleText = detail?.subject || params.subject || `私信 #${mid}`;
+  const titleText = detail?.subject || params.subject || (isValidMid ? `私信 #${mid}` : '私信对话');
 
   const openUserProfile = (uid: number, username?: string, avatar?: string) => {
     if (!uid || uid <= 0) {
@@ -135,7 +282,8 @@ export default function PmDetailScreen() {
   return (
     <KeyboardAvoidingView
       style={[styles.container, { backgroundColor: 'transparent' }]}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 88 : 80}
     >
       <CatgirlBackdrop />
       <Stack.Screen
@@ -143,10 +291,20 @@ export default function PmDetailScreen() {
           title: titleText,
           headerRight: () => (
             <View style={styles.headerActions}>
-              <Pressable onPress={() => loadConversation(page, false)} hitSlop={8}>
+              <Pressable
+                disabled={loading || refreshing || !session || !isValidMid}
+                onPress={() => loadConversation(page, false)}
+                hitSlop={8}
+                style={{ opacity: loading || refreshing || !session || !isValidMid ? 0.4 : 1 }}
+              >
                 <Ionicons name="refresh-outline" size={20} color={palette.text} />
               </Pressable>
-              <Pressable onPress={handleLeave} hitSlop={8}>
+              <Pressable
+                disabled={leaving || !session || !isValidMid}
+                onPress={handleLeave}
+                hitSlop={8}
+                style={{ opacity: leaving || !session || !isValidMid ? 0.4 : 1 }}
+              >
                 <Ionicons name="trash-outline" size={20} color={palette.danger} />
               </Pressable>
             </View>
@@ -154,45 +312,57 @@ export default function PmDetailScreen() {
         }}
       />
 
-      {detail?.participants && detail.participants.length > 0 ? (
+      {detail != null &&
+      ((detail.participants?.length ?? 0) > 0 || page > 1 || detail.hasNextPage) ? (
         <View
           style={[
             styles.participantsBar,
             { backgroundColor: palette.surface, borderBottomColor: palette.divider },
           ]}
         >
-          <Ionicons name="people-outline" size={14} color={palette.textSecondary} />
-          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
-            <Text
-              {...ANDROID_SAFE_TEXT_PROPS}
-              style={[styles.participantsText, subtleOutline, { color: palette.textSecondary, flex: 0 }]}
-            >
-              参与者：
-            </Text>
-            {detail.participants.map((p, pi) => (
-              <Pressable
-                key={`part_${p.uid}_${pi}`}
-                onPress={() => openUserProfile(p.uid, p.username, p.avatar)}
-                hitSlop={4}
-              >
+          {(detail.participants?.length ?? 0) > 0 ? (
+            <>
+              <Ionicons name="people-outline" size={14} color={palette.textSecondary} />
+              <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
                 <Text
                   {...ANDROID_SAFE_TEXT_PROPS}
-                  style={[
-                    styles.participantsText,
-                    subtleOutline,
-                    { color: p.uid > 0 ? palette.accent : palette.textSecondary, flex: 0, fontWeight: p.uid > 0 ? '700' : '400' },
-                  ]}
-                  numberOfLines={1}
+                  style={[styles.participantsText, subtleOutline, { color: palette.textSecondary, flex: 0 }]}
                 >
-                  {p.username}{pi < detail.participants.length - 1 ? '、' : ''}
+                  参与者：
                 </Text>
-              </Pressable>
-            ))}
-          </View>
+                {detail.participants.map((p, pi) => (
+                  <Pressable
+                    key={`part_${p.uid}_${pi}`}
+                    onPress={() => openUserProfile(p.uid, p.username, p.avatar)}
+                    hitSlop={4}
+                  >
+                    <Text
+                      {...ANDROID_SAFE_TEXT_PROPS}
+                      style={[
+                        styles.participantsText,
+                        subtleOutline,
+                        { color: p.uid > 0 ? palette.accent : palette.textSecondary, flex: 0, fontWeight: p.uid > 0 ? '700' : '400' },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {p.username}{pi < detail.participants.length - 1 ? '、' : ''}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            </>
+          ) : (
+            <View style={{ flex: 1 }} />
+          )}
           {page > 1 || detail.hasNextPage ? (
             <View style={styles.pageControls}>
               {page > 1 ? (
-                <Pressable onPress={() => loadConversation(page - 1, false)} hitSlop={6}>
+                <Pressable
+                  disabled={loading || refreshing}
+                  onPress={() => loadConversation(page - 1, false)}
+                  hitSlop={6}
+                  style={{ opacity: loading || refreshing ? 0.4 : 1 }}
+                >
                   <Text style={[styles.pageLink, { color: palette.accent }]}>上页</Text>
                 </Pressable>
               ) : null}
@@ -200,7 +370,12 @@ export default function PmDetailScreen() {
                 第{page}页
               </Text>
               {detail.hasNextPage ? (
-                <Pressable onPress={() => loadConversation(page + 1, false)} hitSlop={6}>
+                <Pressable
+                  disabled={loading || refreshing}
+                  onPress={() => loadConversation(page + 1, false)}
+                  hitSlop={6}
+                  style={{ opacity: loading || refreshing ? 0.4 : 1 }}
+                >
                   <Text style={[styles.pageLink, { color: palette.accent }]}>下页</Text>
                 </Pressable>
               ) : null}
@@ -219,14 +394,34 @@ export default function PmDetailScreen() {
       ) : errorMsg && !detail ? (
         <View style={styles.center}>
           <View style={[styles.emptyCard, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
-            <Ionicons name="alert-circle-outline" size={34} color={palette.danger} />
+            <Ionicons
+              name={!session ? 'lock-closed-outline' : 'alert-circle-outline'}
+              size={34}
+              color={!session ? palette.accent : palette.danger}
+            />
             <Text style={[styles.hintText, textOutline, { color: palette.text }]}>{errorMsg}</Text>
-            <Pressable
-              onPress={() => loadConversation(page, false)}
-              style={[styles.retryBtn, { borderColor: palette.accent }]}
-            >
-              <Text style={{ color: palette.accent, fontWeight: '700' }}>重试</Text>
-            </Pressable>
+            {!session ? (
+              <Pressable
+                onPress={() => router.push('/login')}
+                style={[styles.retryBtn, { borderColor: palette.accent }]}
+              >
+                <Text style={{ color: palette.accent, fontWeight: '700' }}>去登录</Text>
+              </Pressable>
+            ) : !isValidMid ? (
+              <Pressable
+                onPress={() => router.back()}
+                style={[styles.retryBtn, { borderColor: palette.accent }]}
+              >
+                <Text style={{ color: palette.accent, fontWeight: '700' }}>返回</Text>
+              </Pressable>
+            ) : (
+              <Pressable
+                onPress={() => loadConversation(page, false)}
+                style={[styles.retryBtn, { borderColor: palette.accent }]}
+              >
+                <Text style={{ color: palette.accent, fontWeight: '700' }}>重试</Text>
+              </Pressable>
+            )}
           </View>
         </View>
       ) : (
@@ -239,9 +434,12 @@ export default function PmDetailScreen() {
             <RefreshControl
               refreshing={refreshing}
               onRefresh={async () => {
+                if (refreshing || loading) return;
                 setRefreshing(true);
                 await loadConversation(page, false);
-                setRefreshing(false);
+                if (mountedRef.current) {
+                  setRefreshing(false);
+                }
               }}
               tintColor={palette.accent}
             />
@@ -348,6 +546,14 @@ export default function PmDetailScreen() {
         />
       )}
 
+      {toastMsg ? (
+        <View pointerEvents="none" style={[styles.toastWrap, { bottom: Math.max(76, insets.bottom + 66) }]}>
+          <View style={[styles.toastPill, { backgroundColor: palette.surface, borderColor: palette.border }]}>
+            <Text style={{ fontSize: 12.5, fontWeight: '700', color: palette.text }}>{toastMsg}</Text>
+          </View>
+        </View>
+      ) : null}
+
       {/* Bottom Reply Bar */}
       <View
         style={[
@@ -362,7 +568,8 @@ export default function PmDetailScreen() {
         <TextInput
           value={replyText}
           onChangeText={setReplyText}
-          placeholder="回复私信内容…"
+          editable={Boolean(session && isValidMid)}
+          placeholder={session && isValidMid ? '回复私信内容…' : '当前无法回复此会话'}
           placeholderTextColor={palette.textMuted}
           multiline
           maxLength={2000}
@@ -377,13 +584,13 @@ export default function PmDetailScreen() {
           ]}
         />
         <Pressable
-          disabled={sending || !replyText.trim()}
+          disabled={sending || !session || !isValidMid || !replyText.trim()}
           onPress={handleSendReply}
           style={[
             styles.sendBtn,
             {
               backgroundColor: palette.accent,
-              opacity: sending || !replyText.trim() ? 0.5 : 1,
+              opacity: sending || !session || !isValidMid || !replyText.trim() ? 0.5 : 1,
             },
           ]}
         >
@@ -536,5 +743,18 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  toastWrap: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 30,
+  },
+  toastPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 16,
+    borderWidth: 1,
   },
 });

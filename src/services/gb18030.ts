@@ -28,7 +28,10 @@ function getGb18030Codec(): DbcsCodecInstance {
 export function decodeGb18030(bytes: Uint8Array): string {
   const codec = getGb18030Codec();
   const decoder = new codec.decoder(undefined, codec);
-  const res = decoder.write(Buffer.from(bytes));
+  const buf = Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);
+  const res = decoder.write(buf);
   const trail = decoder.end();
   return trail ? res + trail : res;
 }
@@ -39,7 +42,13 @@ export function encodeGb18030(text: string): Uint8Array {
   const res = encoder.write(text);
   const trail = encoder.end();
   if (trail && trail.length > 0) {
-    return Buffer.concat([Buffer.from(res), Buffer.from(trail)]);
+    const a = Buffer.isBuffer(res)
+      ? res
+      : Buffer.from(res.buffer as ArrayBuffer, res.byteOffset, res.byteLength);
+    const b = Buffer.isBuffer(trail)
+      ? trail
+      : Buffer.from(trail.buffer as ArrayBuffer, trail.byteOffset, trail.byteLength);
+    return Buffer.concat([a, b]);
   }
   return res;
 }

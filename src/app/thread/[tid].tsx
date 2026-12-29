@@ -11,6 +11,7 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   Share,
@@ -48,6 +49,7 @@ import {
   bbCodeToPlainPreview,
   extractImagesFromBbNodes,
   parseBbCode,
+  type BbNode,
 } from '@/services/bbcodeParser';
 import { copyTextNative } from '../../../modules/nga-native-tools';
 import { ngaApi } from '@/services/ngaApi';
@@ -55,11 +57,27 @@ import {
   evaluateVerticalPull,
   formatNgaTime,
   isThreadScrollAtBottom,
+  resolveImageUrl,
   resolveSwipePageTarget,
   type VerticalPullEvaluation,
 } from '@/services/ngaJson';
-import type { NgaFavorFolder, NgaPostItem, NgaThreadDetailResult } from '@/types/nga';
+import type { NgaFavorFolder, NgaPostAttachment, NgaPostItem, NgaThreadDetailResult } from '@/types/nga';
 import { ngaAlert } from '@/services/ngaDialog';
+
+function safeDecodeParam(raw?: string | string[]): string {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (!value) return '';
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function normalizeGalleryImageKey(rawUrl: string, attachBase?: string): string {
+  const resolved = resolveImageUrl(rawUrl, attachBase) || rawUrl.trim();
+  return resolved.replace(/\.(medium|thumb|thumb_s|thumb_ss)\.jpg$/i, '');
+}
 
 function formatClientLabel(raw?: string): string {
   if (!raw) return '';
@@ -72,6 +90,273 @@ function cleanHonorLabel(raw?: string): string {
   if (!raw) return '';
   return raw.replace(/^\d{6,}\s+/, '').trim();
 }
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+interface ParsedPostCacheEntry {
+  nodes: BbNode[];
+  inlineImages: string[];
+  extraImgs: NgaPostAttachment[];
+  commentNodes: BbNode[][];
+}
+
+interface ThreadFloorRowProps {
+  item: NgaPostItem;
+  isOp: boolean;
+  isHighlighted: boolean;
+  attachBaseUrl?: string;
+  parsedEntry?: ParsedPostCacheEntry;
+  voteDelta: number;
+  onUserPress: (uid: number, name?: string, avatar?: string) => void;
+  onCopyAuthor: (authorName: string) => void;
+  onImagePress: (url: string) => void;
+  onThreadPress: (nextTid: number, nextPid?: number) => void;
+  onBoardPress: (nextFid: string, nextStid?: string, label?: string) => void;
+  onVote: (post: NgaPostItem, value: 1 | -1) => void;
+  onReply: (post: NgaPostItem) => void;
+}
+
+const ThreadFloorRow = React.memo(function ThreadFloorRow({
+  item,
+  isOp,
+  isHighlighted,
+  attachBaseUrl,
+  parsedEntry,
+  voteDelta,
+  onUserPress,
+  onCopyAuthor,
+  onImagePress,
+  onThreadPress,
+  onBoardPress,
+  onVote,
+  onReply,
+}: ThreadFloorRowProps) {
+  const { palette } = useApp();
+  const textOutline = getTextOutlineStyle(palette, 'normal');
+  const subtleOutline = getTextOutlineStyle(palette, 'subtle');
+
+  const fallbackParsed = useMemo<ParsedPostCacheEntry>(() => {
+    if (parsedEntry) return parsedEntry;
+    const nodes = item.content ? parseBbCode(item.content, attachBaseUrl) : [];
+    const inlineImages = extractImagesFromBbNodes(nodes);
+    const inlineNormSet = new Set(
+      inlineImages.map((u) => normalizeGalleryImageKey(u, attachBaseUrl))
+    );
+    const extraImgs = item.attachs.filter(
+      (a) => a.type === 'img' && a.url && !inlineNormSet.has(normalizeGalleryImageKey(a.url, attachBaseUrl))
+    );
+    const commentNodes = (item.comments || []).map((cm) =>
+      cm.content ? parseBbCode(cm.content, attachBaseUrl) : []
+    );
+    return { nodes, inlineImages, extraImgs, commentNodes };
+  }, [parsedEntry, item.content, item.attachs, item.comments, attachBaseUrl]);
+
+  const totalRecommend = item.recommend + voteDelta;
+
+  return (
+    <View
+      style={[
+        styles.floorCard,
+        getCardShadow(palette, 'sm'),
+        {
+          backgroundColor: palette.card,
+          borderColor: isHighlighted ? palette.accent : palette.glassBorder,
+          borderWidth: isHighlighted ? 2 : 1,
+        },
+      ]}
+    >
+      {/* Floor Header */}
+      <View style={styles.floorHeader}>
+        <Pressable
+          onPress={() => onUserPress(item.authorid, item.author, item.avatar)}
+          onLongPress={() => onCopyAuthor(item.author)}
+          style={({ pressed }) => [
+            {
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 10,
+              flex: 1,
+              opacity: pressed ? 0.72 : 1,
+            },
+          ]}
+        >
+          {item.avatar ? (
+            <ExpoImage
+              source={{ uri: item.avatar, headers: { Referer: 'https://bbs.nga.cn/' } }}
+              style={styles.avatar}
+              contentFit="cover"
+              cachePolicy="memory-disk"
+            />
+          ) : (
+            <View style={[styles.avatarFallback, { backgroundColor: palette.surfaceAlt }]}>
+              <Text style={{ color: palette.textSecondary, fontWeight: '700', fontSize: 13 }}>
+                {item.author.slice(0, 1).toUpperCase()}
+              </Text>
+            </View>
+          )}
+
+          <View style={styles.floorAuthorBox}>
+            <View style={styles.authorNameLine}>
+              <Text
+                {...ANDROID_SAFE_TEXT_PROPS}
+                style={[styles.authorName, textOutline, { color: palette.text }]}
+                numberOfLines={1}
+              >
+                {item.author}
+              </Text>
+              {isOp ? (
+                <View style={[styles.opBadge, { backgroundColor: palette.badgeOp }]}>
+                  <Text {...ANDROID_SAFE_TEXT_PROPS} style={styles.opBadgeText}>
+                    楼主
+                  </Text>
+                </View>
+              ) : null}
+              {cleanHonorLabel(item.authorGroup) ? (
+                <Text
+                  {...ANDROID_SAFE_TEXT_PROPS}
+                  style={[styles.groupTag, subtleOutline, { color: palette.textMuted }]}
+                  numberOfLines={1}
+                >
+                  {cleanHonorLabel(item.authorGroup)}
+                </Text>
+              ) : null}
+            </View>
+            <Text style={[styles.floorSub, subtleOutline, { color: palette.textMuted }]}>
+              {item.postdate || formatNgaTime(item.postTimestamp)}
+              {formatClientLabel(item.fromClient)
+                ? ` · ${formatClientLabel(item.fromClient)}`
+                : ''}
+            </Text>
+          </View>
+        </Pressable>
+
+        <View style={[styles.louPill, { backgroundColor: palette.surfaceAlt }]}>
+          <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.louText, { color: palette.textSecondary }]}>
+            {item.lou === 0 ? '主楼' : `#${item.lou}`}
+          </Text>
+        </View>
+      </View>
+
+      {/* Floor Body */}
+      <View style={styles.floorBody}>
+        {item.content ? (
+          <BBCodeRenderer
+            content={item.content}
+            parsedNodes={fallbackParsed.nodes}
+            attachBaseUrl={attachBaseUrl}
+            onImagePress={onImagePress}
+            onThreadPress={onThreadPress}
+            onBoardPress={onBoardPress}
+          />
+        ) : (
+          <Text style={[styles.emptyContent, { color: palette.textMuted }]}>
+            (该楼层正文为空或仅包含贴条)
+          </Text>
+        )}
+
+        {/* Un-inlined Attachments */}
+        {fallbackParsed.extraImgs.map((att, ai) => (
+          <PostImageBlock
+            key={`att_${item.pid}_${ai}`}
+            url={att.url}
+            onPress={onImagePress}
+          />
+        ))}
+
+        {/* Edit / Moderation info */}
+        {item.alterinfo ? (
+          <Text style={[styles.alterText, { color: palette.textMuted }]}>
+            {item.alterinfo}
+          </Text>
+        ) : null}
+      </View>
+
+      {/* Floor Comments (贴条) */}
+      {item.comments.length > 0 ? (
+        <View
+          style={[
+            styles.commentsBox,
+            { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
+          ]}
+        >
+          <Text style={[styles.commentsTitle, { color: palette.textSecondary }]}>
+            贴条评论 ({item.comments.length})
+          </Text>
+          {item.comments.map((cm, ci) => (
+            <View
+              key={`cm_${cm.pid}_${ci}`}
+              style={[styles.commentRow, { borderTopColor: palette.border }]}
+            >
+              <Pressable
+                onPress={() => onUserPress(cm.authorid, cm.author, cm.avatar)}
+                onLongPress={() => onCopyAuthor(cm.author)}
+                hitSlop={4}
+                style={{ alignSelf: 'flex-start' }}
+              >
+                <Text style={[styles.commentAuthor, { color: palette.accent }]}>
+                  {cm.author} · {cm.postdate}
+                </Text>
+              </Pressable>
+              <BBCodeRenderer
+                content={cm.content}
+                parsedNodes={fallbackParsed.commentNodes[ci]}
+                attachBaseUrl={attachBaseUrl}
+                onImagePress={onImagePress}
+                onThreadPress={onThreadPress}
+                onBoardPress={onBoardPress}
+                compact
+              />
+            </View>
+          ))}
+        </View>
+      ) : null}
+
+      {/* Floor Actions */}
+      <View style={[styles.floorFooter, { borderTopColor: palette.divider }]}>
+        <View style={styles.voteGroup}>
+          <Pressable
+            onPress={() => onVote(item, 1)}
+            style={[styles.floorActionBtn, { backgroundColor: palette.surfaceAlt }]}
+          >
+            <Ionicons name="thumbs-up-outline" size={14} color={palette.textSecondary} />
+            <Text style={[styles.floorActionText, subtleOutline, { color: palette.textSecondary }]}>
+              {totalRecommend}
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => onVote(item, -1)}
+            style={[styles.floorActionBtn, { backgroundColor: palette.surfaceAlt }]}
+          >
+            <Ionicons name="thumbs-down-outline" size={14} color={palette.textMuted} />
+          </Pressable>
+        </View>
+
+        <Pressable
+          onPress={() => onReply(item)}
+          style={[styles.floorActionBtn, { backgroundColor: palette.accentSoft }]}
+        >
+          <Ionicons name="chatbox-ellipses-outline" size={14} color={palette.accent} />
+          <Text style={[styles.floorActionText, subtleOutline, { color: palette.accent }]}>
+            {item.lou === 0 ? '回复主题' : `回复 #${item.lou}`}
+          </Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+});
 
 export default function ThreadDetailScreen() {
   const params = useLocalSearchParams<{
@@ -94,19 +379,26 @@ export default function ThreadDetailScreen() {
   const initialPid = params.pid ? Number(params.pid) : undefined;
   const initialPage = params.page ? Math.max(1, Number(params.page) || 1) : 1;
   const initialFilterUid = params.authorid ? Number(params.authorid) || 0 : 0;
-  const initialFilterName = params.authorName ? decodeURIComponent(params.authorName) : '';
+  const initialFilterName = safeDecodeParam(params.authorName);
 
   const listRef = useRef<RNFlatList<NgaPostItem>>(null);
   const [detail, setDetail] = useState<NgaThreadDetailResult | null>(null);
+  const detailRef = useRef<NgaThreadDetailResult | null>(detail);
+  detailRef.current = detail;
+  const effectiveTid = detail?.tid && detail.tid > 0 ? detail.tid : tid;
+
   const [page, setPage] = useState(initialPage);
   const [onlyOp, setOnlyOp] = useState(false);
   const [filterAuthorId, setFilterAuthorId] = useState<number>(initialFilterUid);
   const [filterAuthorName, setFilterAuthorName] = useState<string>(initialFilterName);
+  const [isPidSingleView, setIsPidSingleView] = useState(Boolean(initialPid && !params.page));
   const [isFavorited, setIsFavorited] = useState(false);
   const [favoritedFolderId, setFavoritedFolderId] = useState<string | null>(null);
   const [favorFolders, setFavorFolders] = useState<NgaFavorFolder[]>([]);
   const [favorModalVisible, setFavorModalVisible] = useState(false);
   const [favorBusy, setFavorBusy] = useState(false);
+  const [favorError, setFavorError] = useState<string | null>(null);
+  const favorBusyRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
@@ -120,7 +412,17 @@ export default function ThreadDetailScreen() {
   const [readingSheetVisible, setReadingSheetVisible] = useState(false);
   const [viewerVisible, setViewerVisible] = useState(false);
   const [viewerIndex, setViewerIndex] = useState(0);
+  const [viewerOverrideImages, setViewerOverrideImages] = useState<string[] | null>(null);
   const [voteDeltas, setVoteDeltas] = useState<Record<number, number>>({});
+  const votingPidsRef = useRef<Set<number>>(new Set());
+
+  // Concurrency, abort & scroll-timer safety refs
+  const isMountedRef = useRef(true);
+  const requestIdRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const scrollTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const scrollRetryMapRef = useRef<Map<number, number>>(new Map());
+  const pendingJumpPidRef = useRef<number | null>(null);
 
   // AI Assistant state
   const { config: aiConfig, runtime: aiRuntime } = useAiConfig();
@@ -139,6 +441,7 @@ export default function ThreadDetailScreen() {
     jumpedFloor: number;
   } | null>(null);
   const aiFetchAbortRef = useRef<{ aborted: boolean }>({ aborted: false });
+  const aiAbortControllerRef = useRef<AbortController | null>(null);
   const floorToPageMapRef = useRef<Map<number, number>>(new Map());
   const pendingJumpFloorRef = useRef<number | null>(null);
 
@@ -180,7 +483,9 @@ export default function ThreadDetailScreen() {
     }
     setToastMsg(msg);
     toastTimerRef.current = setTimeout(() => {
-      setToastMsg((cur) => (cur === msg ? null : cur));
+      if (isMountedRef.current) {
+        setToastMsg((cur) => (cur === msg ? null : cur));
+      }
       toastTimerRef.current = null;
     }, 2200);
   }, []);
@@ -246,46 +551,126 @@ export default function ThreadDetailScreen() {
     }
   }, [jumpModalVisible, readingSheetVisible, scheduleIdleHide, showHud]);
 
+  const clearAllScrollTimers = useCallback(() => {
+    scrollTimersRef.current.forEach((t) => clearTimeout(t));
+    scrollTimersRef.current.clear();
+    scrollRetryMapRef.current.clear();
+  }, []);
+
+  const scheduleScrollTimer = useCallback((fn: () => void, delayMs: number) => {
+    const timer = setTimeout(() => {
+      scrollTimersRef.current.delete(timer);
+      if (!isMountedRef.current) return;
+      fn();
+    }, delayMs);
+    scrollTimersRef.current.add(timer);
+    return timer;
+  }, []);
+
+  const safeScrollToIndex = useCallback((index: number, viewPosition = 0.12) => {
+    if (!isMountedRef.current) return;
+    const postsLen = detailRef.current?.posts?.length || 0;
+    if (!Number.isInteger(index) || index < 0 || index >= postsLen) return;
+    try {
+      listRef.current?.scrollToIndex({ index, animated: true, viewPosition });
+    } catch {
+      // Handled safely without crashing
+    }
+  }, []);
+
+  const abortAiSummary = useCallback(() => {
+    aiFetchAbortRef.current.aborted = true;
+    aiAbortControllerRef.current?.abort();
+    aiAbortControllerRef.current = null;
+  }, []);
+
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+      abortAiSummary();
       clearIdleTimer();
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      clearAllScrollTimers();
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
     };
-  }, [clearIdleTimer]);
+  }, [abortAiSummary, clearAllScrollTimers, clearIdleTimer]);
 
   const loadThread = useCallback(
     async (opts: {
+      tidOverride?: number;
       targetPage?: number | 'e';
       pidQuery?: number;
       opFilter?: boolean;
       authorFilterId?: number;
       scrollToBottom?: boolean;
       preserveScroll?: boolean;
+      onErrorRollback?: () => void;
     }): Promise<NgaThreadDetailResult | null> => {
+      const reqId = ++requestIdRef.current;
+      loadAbortRef.current?.abort();
+      const controller = new AbortController();
+      loadAbortRef.current = controller;
+      clearAllScrollTimers();
+
       if (!opts.preserveScroll) {
         setLoading(true);
       }
-      setErrorMsg(null);
+      if (!detailRef.current) {
+        setErrorMsg(null);
+      }
       try {
-        const effectiveAuthorId =
-          opts.authorFilterId !== undefined
-            ? opts.authorFilterId > 0
-              ? opts.authorFilterId
-              : undefined
-            : opts.opFilter
-              ? detail?.authorid || undefined
-              : filterAuthorId > 0
-                ? filterAuthorId
-                : undefined;
+        const effectiveOp = opts.opFilter !== undefined ? opts.opFilter : onlyOp;
+        const effectiveFilterUid =
+          opts.authorFilterId !== undefined ? opts.authorFilterId : filterAuthorId;
+        const effectiveAuthorId = effectiveOp
+          ? detailRef.current?.authorid || undefined
+          : effectiveFilterUid > 0
+            ? effectiveFilterUid
+            : undefined;
+        const reqTid = opts.tidOverride ?? (tid > 0 ? tid : detailRef.current?.tid || 0);
+
         const res = await ngaApi.fetchThreadDetail({
-          tid,
+          tid: reqTid,
           pid: opts.pidQuery,
           page: opts.pidQuery ? undefined : opts.targetPage ?? 1,
           authorid: effectiveAuthorId,
           session,
+          signal: controller.signal,
         });
+
+        if (!isMountedRef.current || reqId !== requestIdRef.current || controller.signal.aborted) {
+          return null;
+        }
+
+        // Clear local vote deltas for freshly fetched posts so server counts are never double-counted
+        setVoteDeltas((prev) => {
+          if (Object.keys(prev).length === 0) return prev;
+          const next = { ...prev };
+          for (const p of res.posts) delete next[p.pid];
+          if (res.hotReplies) {
+            for (const hr of res.hotReplies) delete next[hr.pid];
+          }
+          return next;
+        });
+
+        detailRef.current = res;
         setDetail(res);
         setPage(res.currentPage);
+        setErrorMsg(null);
+
+        const singlePidMode = Boolean(
+          opts.pidQuery &&
+            res.posts.length <= 1 &&
+            (res.totalPages <= 1) &&
+            (res.replies > 0 || (res.posts[0]?.lou ?? 0) > 0)
+        );
+        setIsPidSingleView(singlePidMode);
+
         for (const p of res.posts) {
           floorToPageMapRef.current.set(p.lou, res.currentPage);
         }
@@ -304,29 +689,65 @@ export default function ThreadDetailScreen() {
           });
         }
 
+        // Auto-escape single-post pidQuery dead-end once we know detail.tid and floor lou
+        if (singlePidMode && res.tid > 0 && opts.pidQuery) {
+          const targetPost = res.posts.find((p) => p.pid === opts.pidQuery) || res.posts[0];
+          const targetLou = targetPost?.lou ?? 0;
+          const fullPage = Math.max(1, Math.floor(Math.max(0, targetLou) / 20) + 1);
+          pendingJumpPidRef.current = opts.pidQuery;
+          pendingJumpFloorRef.current = targetLou;
+          setTargetPid(opts.pidQuery);
+          return loadThread({
+            tidOverride: res.tid,
+            targetPage: fullPage,
+            opFilter: false,
+            authorFilterId: 0,
+          });
+        }
+
         const pendingFloor = pendingJumpFloorRef.current;
-        if (pendingFloor !== null) {
+        const pendingPid = pendingJumpPidRef.current;
+        if (pendingFloor !== null || pendingPid !== null) {
           pendingJumpFloorRef.current = null;
+          pendingJumpPidRef.current = null;
           pendingScrollToBottomUntilRef.current = 0;
-          const jumpIdx = res.posts.findIndex((p) => p.lou === pendingFloor);
-          if (jumpIdx >= 0) {
-            setTimeout(() => {
-              listRef.current?.scrollToIndex({ index: jumpIdx, animated: true, viewPosition: 0.12 });
+          const jumpIdx =
+            pendingPid !== null
+              ? res.posts.findIndex((p) => p.pid === pendingPid)
+              : -1;
+          const resolvedIdx =
+            jumpIdx >= 0
+              ? jumpIdx
+              : pendingFloor !== null
+                ? res.posts.findIndex((p) => p.lou === pendingFloor)
+                : -1;
+          if (resolvedIdx >= 0) {
+            const matchedPost = res.posts[resolvedIdx];
+            if (matchedPost?.pid > 0 && pendingPid !== null) {
+              setTargetPid(matchedPost.pid);
+            }
+            scheduleScrollTimer(() => {
+              safeScrollToIndex(resolvedIdx, 0.12);
             }, 260);
+            const displayFloor = matchedPost?.lou ?? pendingFloor;
             showToast(
-              pendingFloor === 0
+              displayFloor === 0
                 ? '已定位到主楼'
-                : `已跳转到第 ${res.currentPage} 页 #${pendingFloor}`
+                : `已跳转到第 ${res.currentPage} 页 #${displayFloor}`
             );
           } else {
-            showToast(`#${pendingFloor} 可能已被删除或折叠`);
+            showToast(
+              pendingFloor !== null
+                ? `#${pendingFloor} 可能已被删除或折叠`
+                : '目标楼层可能已被删除或折叠'
+            );
           }
         } else if (opts.pidQuery) {
           pendingScrollToBottomUntilRef.current = 0;
           const idx = res.posts.findIndex((p) => p.pid === opts.pidQuery);
           if (idx >= 0) {
-            setTimeout(() => {
-              listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.1 });
+            scheduleScrollTimer(() => {
+              safeScrollToIndex(idx, 0.1);
             }, 250);
           }
         } else if (opts.scrollToBottom) {
@@ -334,9 +755,10 @@ export default function ThreadDetailScreen() {
           pinnedHudEdgeRef.current = 'bottom';
           showHud(false);
           requestAnimationFrame(() => {
+            if (!isMountedRef.current) return;
             listRef.current?.scrollToEnd({ animated: false });
           });
-          setTimeout(() => {
+          scheduleScrollTimer(() => {
             if (Date.now() <= pendingScrollToBottomUntilRef.current) {
               listRef.current?.scrollToEnd({ animated: false });
             }
@@ -355,19 +777,43 @@ export default function ThreadDetailScreen() {
         }
         return res;
       } catch (err) {
-        if (!opts.preserveScroll) {
-          setErrorMsg(err instanceof Error ? err.message : '加载帖子失败');
+        if (!isMountedRef.current || reqId !== requestIdRef.current || controller.signal.aborted) {
+          return null;
+        }
+        pendingJumpFloorRef.current = null;
+        pendingJumpPidRef.current = null;
+        opts.onErrorRollback?.();
+        const msg = err instanceof Error ? err.message : '加载帖子失败';
+        if (detailRef.current) {
+          showToast(msg);
         } else {
-          showToast(err instanceof Error ? err.message : '刷新回复失败');
+          setErrorMsg(msg);
         }
         return null;
       } finally {
-        if (!opts.preserveScroll) {
-          setLoading(false);
+        if (isMountedRef.current && reqId === requestIdRef.current) {
+          if (!opts.preserveScroll) {
+            setLoading(false);
+          }
+          if (loadAbortRef.current === controller) {
+            loadAbortRef.current = null;
+          }
         }
       }
     },
-    [tid, session, detail?.authorid, filterAuthorId, params.forumName, recordHistory, showHud, showToast]
+    [
+      tid,
+      session,
+      onlyOp,
+      filterAuthorId,
+      params.forumName,
+      recordHistory,
+      showHud,
+      showToast,
+      clearAllScrollTimers,
+      scheduleScrollTimer,
+      safeScrollToIndex,
+    ]
   );
 
   const openUserProfile = useCallback(
@@ -382,11 +828,38 @@ export default function ThreadDetailScreen() {
           uid: String(targetUid),
           username: targetName || `UID:${targetUid}`,
           avatar: targetAvatar || '',
-          fromTid: tid > 0 ? String(tid) : '',
+          fromTid: effectiveTid > 0 ? String(effectiveTid) : '',
         },
       });
     },
-    [router, tid]
+    [router, effectiveTid]
+  );
+
+  const handleNavigateThread = useCallback(
+    (nextTid: number, nextPid?: number) => {
+      router.push({
+        pathname: '/thread/[tid]',
+        params: {
+          tid: String(nextTid),
+          pid: nextPid ? String(nextPid) : '',
+        },
+      });
+    },
+    [router]
+  );
+
+  const handleNavigateBoard = useCallback(
+    (nextFid: string, nextStid?: string, label?: string) => {
+      router.push({
+        pathname: '/board/[fid]',
+        params: {
+          fid: nextFid || '0',
+          stid: nextStid || '',
+          name: label || '',
+        },
+      });
+    },
+    [router]
   );
 
   useEffect(() => {
@@ -404,67 +877,145 @@ export default function ThreadDetailScreen() {
       if (
         postMutationSignal &&
         postMutationSignal.kind === 'reply' &&
-        postMutationSignal.tid === tid &&
+        (postMutationSignal.tid === tid || (effectiveTid > 0 && postMutationSignal.tid === effectiveTid)) &&
         postMutationSignal.ts > lastHandledPostTsRef.current
       ) {
         lastHandledPostTsRef.current = postMutationSignal.ts;
         setOnlyOp(false);
+        setFilterAuthorId(0);
+        setFilterAuthorName('');
         setTargetPid(undefined);
-        loadThread({ targetPage: 'e', opFilter: false, scrollToBottom: true });
+        floorToPageMapRef.current.clear();
+        loadThread({
+          targetPage: 'e',
+          opFilter: false,
+          authorFilterId: 0,
+          scrollToBottom: true,
+        });
       }
-    }, [postMutationSignal, tid, loadThread])
+    }, [postMutationSignal, tid, effectiveTid, loadThread])
   );
 
-  // Collect all images across current page posts and hot replies for smooth gallery modal navigation
-  const allPageImages = useMemo(() => {
-    if (!detail) return [];
+  // Parse each floor's BBCode & comments once per detail load so renderItem / gallery / AI reuse it
+  const parsedPostMap = useMemo(() => {
+    const map = new Map<string, ParsedPostCacheEntry>();
+    if (!detail?.posts?.length) return map;
+    for (const post of detail.posts) {
+      const key = `${post.pid}_${post.lou}`;
+      const nodes = post.content ? parseBbCode(post.content, detail.attachBaseUrl) : [];
+      const inlineImages = extractImagesFromBbNodes(nodes);
+      const inlineNormSet = new Set(
+        inlineImages.map((u) => normalizeGalleryImageKey(u, detail.attachBaseUrl))
+      );
+      const extraImgs = post.attachs.filter(
+        (a) =>
+          a.type === 'img' &&
+          a.url &&
+          !inlineNormSet.has(normalizeGalleryImageKey(a.url, detail.attachBaseUrl))
+      );
+      const commentNodes = (post.comments || []).map((cm) =>
+        cm.content ? parseBbCode(cm.content, detail.attachBaseUrl) : []
+      );
+      map.set(key, { nodes, inlineImages, extraImgs, commentNodes });
+    }
+    return map;
+  }, [detail]);
+
+  // Collect all images across posts, comments (贴条), attachments, and hot replies with normalized URL index
+  const { allPageImages, imageIndexByKey } = useMemo(() => {
+    if (!detail) {
+      return { allPageImages: [] as string[], imageIndexByKey: new Map<string, number>() };
+    }
     const urls: string[] = [];
-    const seen = new Set<string>();
-    const collectFromPosts = (posts?: NgaPostItem[]) => {
-      if (!posts?.length) return;
-      for (const post of posts) {
-        const parsed = parseBbCode(post.content, detail.attachBaseUrl);
-        for (const u of extractImagesFromBbNodes(parsed)) {
-          if (!seen.has(u)) {
-            seen.add(u);
-            urls.push(u);
-          }
-        }
+    const keyToIdx = new Map<string, number>();
+    const pushUrl = (rawUrl: string) => {
+      const resolved = resolveImageUrl(rawUrl, detail.attachBaseUrl) || rawUrl.trim();
+      if (!resolved) return;
+      const normKey = normalizeGalleryImageKey(resolved, detail.attachBaseUrl);
+      if (keyToIdx.has(normKey)) return;
+      keyToIdx.set(normKey, urls.length);
+      urls.push(resolved);
+    };
+
+    for (const post of detail.posts || []) {
+      const cached = parsedPostMap.get(`${post.pid}_${post.lou}`);
+      if (cached) {
+        for (const u of cached.inlineImages) pushUrl(u);
         for (const a of post.attachs) {
-          if (a.type === 'img' && !seen.has(a.url)) {
-            seen.add(a.url);
-            urls.push(a.url);
-          }
+          if (a.type === 'img') pushUrl(a.url);
+        }
+        for (const cmNodes of cached.commentNodes) {
+          for (const u of extractImagesFromBbNodes(cmNodes)) pushUrl(u);
         }
       }
-    };
-    collectFromPosts(detail.posts);
-    collectFromPosts(detail.hotReplies);
-    return urls;
-  }, [detail]);
+    }
+
+    for (const hr of detail.hotReplies || []) {
+      const hrNodes = hr.content ? parseBbCode(hr.content, detail.attachBaseUrl) : [];
+      for (const u of extractImagesFromBbNodes(hrNodes)) pushUrl(u);
+      for (const a of hr.attachs || []) {
+        if (a.type === 'img') pushUrl(a.url);
+      }
+      for (const cm of hr.comments || []) {
+        if (cm.content) {
+          const cmNodes = parseBbCode(cm.content, detail.attachBaseUrl);
+          for (const u of extractImagesFromBbNodes(cmNodes)) pushUrl(u);
+        }
+      }
+    }
+
+    return { allPageImages: urls, imageIndexByKey: keyToIdx };
+  }, [detail, parsedPostMap]);
 
   const handleImagePress = useCallback(
     (url: string) => {
-      const idx = allPageImages.indexOf(url);
-      setViewerIndex(idx >= 0 ? idx : 0);
+      const trimmed = (url || '').trim();
+      if (!trimmed) return;
+      const directIdx = allPageImages.indexOf(trimmed);
+      if (directIdx >= 0) {
+        setViewerOverrideImages(null);
+        setViewerIndex(directIdx);
+        setViewerVisible(true);
+        return;
+      }
+      const normKey = normalizeGalleryImageKey(trimmed, detailRef.current?.attachBaseUrl);
+      const normIdx = imageIndexByKey.get(normKey);
+      if (normIdx !== undefined && normIdx >= 0) {
+        setViewerOverrideImages(null);
+        setViewerIndex(normIdx);
+        setViewerVisible(true);
+        return;
+      }
+      // Fallback: open single clicked image directly instead of jumping to wrong image #0
+      setViewerOverrideImages([trimmed]);
+      setViewerIndex(0);
       setViewerVisible(true);
     },
-    [allPageImages]
+    [allPageImages, imageIndexByKey]
   );
 
   const handleAddToFolder = async (folder: NgaFavorFolder) => {
-    if (!session || favorBusy) return;
+    if (!session || favorBusyRef.current) return;
+    favorBusyRef.current = true;
     setFavorBusy(true);
+    setFavorError(null);
     try {
-      await ngaApi.addFavoriteThread(session, tid, 0, folder.id);
+      await ngaApi.addFavoriteThread(session, effectiveTid, 0, folder.id);
+      if (!isMountedRef.current) return;
       setIsFavorited(true);
       setFavoritedFolderId(folder.id);
+      setFavorError(null);
       setFavorModalVisible(false);
-      ngaAlert('收藏成功', `已添加到收藏夹「${folder.name}」。`);
+      showToast(`已收藏到「${folder.name}」`);
     } catch (err) {
-      ngaAlert('操作失败', err instanceof Error ? err.message : '收藏操作失败');
+      if (isMountedRef.current) {
+        setFavorError(err instanceof Error ? err.message : '收藏操作失败');
+      }
     } finally {
-      setFavorBusy(false);
+      favorBusyRef.current = false;
+      if (isMountedRef.current) {
+        setFavorBusy(false);
+      }
     }
   };
 
@@ -476,86 +1027,146 @@ export default function ThreadDetailScreen() {
       ]);
       return;
     }
-    if (favorBusy) return;
+    if (favorBusyRef.current) return;
+    favorBusyRef.current = true;
+    setFavorBusy(true);
     try {
       if (isFavorited) {
-        setFavorBusy(true);
-        await ngaApi.removeFavoriteThread(session, tid, 0, 1);
+        await ngaApi.removeFavoriteThread(
+          session,
+          effectiveTid,
+          0,
+          1,
+          favoritedFolderId || '1'
+        );
+        if (!isMountedRef.current) return;
         setIsFavorited(false);
         setFavoritedFolderId(null);
-        ngaAlert('已取消收藏', '已从收藏夹移除该帖。');
+        showToast('已从收藏夹移除');
         return;
       }
 
-      setFavorBusy(true);
       const folders =
         favorFolders.length > 0
           ? favorFolders
           : await ngaApi.fetchFavoriteFolders(session);
+      if (!isMountedRef.current) return;
       setFavorFolders(folders);
 
       if (folders.length === 1) {
-        await ngaApi.addFavoriteThread(session, tid, 0, folders[0].id);
+        await ngaApi.addFavoriteThread(session, effectiveTid, 0, folders[0].id);
+        if (!isMountedRef.current) return;
         setIsFavorited(true);
         setFavoritedFolderId(folders[0].id);
-        ngaAlert('收藏成功', `已添加到收藏夹「${folders[0].name}」。`);
+        showToast(`已收藏到「${folders[0].name}」`);
       } else if (folders.length > 1) {
+        setFavorError(null);
         setFavorModalVisible(true);
       } else {
         ngaAlert('未找到收藏夹', '请先在网页端或「收藏」页确认你的 NGA 收藏夹列表。');
       }
     } catch (err) {
-      ngaAlert('操作失败', err instanceof Error ? err.message : '收藏操作失败');
+      if (isMountedRef.current) {
+        ngaAlert('操作失败', err instanceof Error ? err.message : '收藏操作失败');
+      }
     } finally {
-      setFavorBusy(false);
+      favorBusyRef.current = false;
+      if (isMountedRef.current) {
+        setFavorBusy(false);
+      }
     }
   };
 
   const handleToggleOnlyOp = () => {
     if (!detail?.authorid) return;
+    const prevOnlyOp = onlyOp;
+    const prevFilterUid = filterAuthorId;
+    const prevFilterName = filterAuthorName;
+    const prevTargetPid = targetPid;
+
     const next = !onlyOp;
     setOnlyOp(next);
+    setFilterAuthorId(0);
+    setFilterAuthorName('');
     setTargetPid(undefined);
-    loadThread({ targetPage: 1, opFilter: next });
-  };
+    floorToPageMapRef.current.clear();
+    pendingJumpFloorRef.current = null;
+    pendingJumpPidRef.current = null;
 
-  const handleVote = async (post: NgaPostItem, value: 1 | -1) => {
-    if (!session) {
-      ngaAlert('需要登录', '点赞/点踩需要登录 NGA 账号。');
-      return;
-    }
-    try {
-      const delta = await ngaApi.votePost(session, post.tid, post.pid, value);
-      setVoteDeltas((prev) => ({
-        ...prev,
-        [post.pid]: (prev[post.pid] || 0) + (delta || value),
-      }));
-    } catch (err) {
-      ngaAlert('评分失败', err instanceof Error ? err.message : '操作失败');
-    }
-  };
-
-  const handleReplyFloor = (post?: NgaPostItem) => {
-    if (!session) {
-      ngaAlert('需要登录', '回复帖子需要先登录 NGA 账号，是否前往登录？', [
-        { text: '取消', style: 'cancel' },
-        { text: '去登录', onPress: () => router.push('/login') },
-      ]);
-      return;
-    }
-    router.push({
-      pathname: '/compose',
-      params: {
-        action: post && post.pid > 0 ? 'quote' : 'reply',
-        tid: String(tid),
-        pid: post && post.pid > 0 ? String(post.pid) : '',
-        fid: String(detail?.fid || 0),
-        subject: detail?.subject || params.subject || '',
-        quoteAuthor: post?.author || '',
-        quoteContent: post?.content || '',
+    loadThread({
+      targetPage: 1,
+      opFilter: next,
+      authorFilterId: 0,
+      onErrorRollback: () => {
+        setOnlyOp(prevOnlyOp);
+        setFilterAuthorId(prevFilterUid);
+        setFilterAuthorName(prevFilterName);
+        setTargetPid(prevTargetPid);
       },
     });
   };
+
+  const handleVote = useCallback(
+    async (post: NgaPostItem, value: 1 | -1) => {
+      if (!session) {
+        ngaAlert('需要登录', '点赞/点踩需要登录 NGA 账号。');
+        return;
+      }
+      if (votingPidsRef.current.has(post.pid)) return;
+      votingPidsRef.current.add(post.pid);
+      try {
+        const delta = await ngaApi.votePost(session, post.tid || effectiveTid, post.pid, value);
+        if (!isMountedRef.current) return;
+        const appliedDelta = typeof delta === 'number' && Number.isFinite(delta) ? delta : value;
+        if (appliedDelta !== 0) {
+          setVoteDeltas((prev) => ({
+            ...prev,
+            [post.pid]: (prev[post.pid] || 0) + appliedDelta,
+          }));
+        } else {
+          showToast('已记录评分');
+        }
+      } catch (err) {
+        if (isMountedRef.current) {
+          ngaAlert('评分失败', err instanceof Error ? err.message : '操作失败');
+        }
+      } finally {
+        votingPidsRef.current.delete(post.pid);
+      }
+    },
+    [effectiveTid, session, showToast]
+  );
+
+  const handleReplyFloor = useCallback(
+    (post?: NgaPostItem) => {
+      if (!session) {
+        ngaAlert('需要登录', '回复帖子需要先登录 NGA 账号，是否前往登录？', [
+          { text: '取消', style: 'cancel' },
+          { text: '去登录', onPress: () => router.push('/login') },
+        ]);
+        return;
+      }
+      const curDetail = detailRef.current;
+      const isReplyToOp = !post || post.pid <= 0 || post.lou === 0;
+      const safeQuoteContent =
+        !isReplyToOp && post?.content
+          ? bbCodeToPlainPreview(post.content, 280)
+          : '';
+      router.push({
+        pathname: '/compose',
+        params: {
+          action: isReplyToOp ? 'reply' : 'quote',
+          tid: String(effectiveTid),
+          pid: isReplyToOp ? '' : String(post.pid),
+          fid: String(curDetail?.fid || 0),
+          subject: curDetail?.subject || params.subject || '',
+          quoteAuthor: isReplyToOp ? '' : post.author || '',
+          quoteContent: safeQuoteContent,
+        },
+      });
+    },
+    [effectiveTid, params.subject, router, session]
+  );
 
   const goPage = useCallback(
     (nextPage: number | 'e', opts?: { scrollToBottom?: boolean }) => {
@@ -570,9 +1181,31 @@ export default function ThreadDetailScreen() {
     [loadThread, onlyOp, showHud]
   );
 
+  const handleViewFullThread = useCallback(() => {
+    if (effectiveTid <= 0) return;
+    const targetPost =
+      (targetPid ? detailRef.current?.posts.find((p) => p.pid === targetPid) : undefined) ||
+      detailRef.current?.posts[0];
+    const targetLou = targetPost?.lou ?? 0;
+    const estPage = Math.max(1, Math.floor(Math.max(0, targetLou) / 20) + 1);
+    setOnlyOp(false);
+    setFilterAuthorId(0);
+    setFilterAuthorName('');
+    floorToPageMapRef.current.clear();
+    if (targetPost?.pid && targetPost.pid > 0) {
+      pendingJumpPidRef.current = targetPost.pid;
+      pendingJumpFloorRef.current = targetLou;
+      setTargetPid(targetPost.pid);
+    }
+    loadThread({
+      tidOverride: effectiveTid,
+      targetPage: estPage,
+      opFilter: false,
+      authorFilterId: 0,
+    });
+  }, [effectiveTid, loadThread, targetPid]);
+
   const totalPages = detail?.totalPages || 1;
-  const detailRef = useRef(detail);
-  detailRef.current = detail;
   const prevPageLandingRef = useRef(prevPageLanding);
   prevPageLandingRef.current = prevPageLanding;
 
@@ -608,7 +1241,9 @@ export default function ThreadDetailScreen() {
         showToast('已是最新回复');
       }
     } finally {
-      setRefreshing(false);
+      if (isMountedRef.current) {
+        setRefreshing(false);
+      }
     }
   }, [loadThread, onlyOp, page, showToast]);
 
@@ -695,7 +1330,7 @@ export default function ThreadDetailScreen() {
       const screenW = Dimensions.get('window').width;
       if (swipeStartXRef.current < 18 || swipeStartXRef.current > screenW - 18) return;
       const { page: cur, totalPages: total, loading: busy, goPage: navigate } = pagerRef.current;
-      if (busy) return;
+      if (busy || refreshingRef.current) return;
       const target = resolveSwipePageTarget(e.translationX, e.velocityX / 1000, cur, total);
       if (target !== null) {
         navigate(target);
@@ -949,7 +1584,8 @@ export default function ThreadDetailScreen() {
   }, [scheduleIdleHide, showHud]);
 
   useEffect(() => {
-    aiFetchAbortRef.current.aborted = true;
+    abortAiSummary();
+    clearAllScrollTimers();
     setAiCollectedFloors(null);
     setAiSummaryData(null);
     setAiSummaryVisible(false);
@@ -957,9 +1593,18 @@ export default function ThreadDetailScreen() {
     setAiSummaryStatus(null);
     setAiSummaryLoading(false);
     setAiReturnState(null);
+    setIsFavorited(false);
+    setFavoritedFolderId(null);
+    setFavorModalVisible(false);
+    setFavorError(null);
+    setVoteDeltas({});
     floorToPageMapRef.current.clear();
     pendingJumpFloorRef.current = null;
-  }, [tid]);
+    pendingJumpPidRef.current = null;
+    return () => {
+      abortAiSummary();
+    };
+  }, [tid, abortAiSummary, clearAllScrollTimers]);
 
   useEffect(() => {
     setAiCollectedFloors(null);
@@ -970,10 +1615,14 @@ export default function ThreadDetailScreen() {
       posts: NgaPostItem[],
       attachBaseUrl: string | undefined,
       opAuthorId: number | undefined,
-      pageNum: number
+      pageNum: number,
+      cachedParsed?: Map<string, ParsedPostCacheEntry>
     ): AiThreadFloorInput[] =>
       posts.map((post) => {
-        const inlineImgs = extractImagesFromBbNodes(parseBbCode(post.content, attachBaseUrl));
+        const cached = cachedParsed?.get(`${post.pid}_${post.lou}`);
+        const inlineImgs = cached
+          ? cached.inlineImages
+          : extractImagesFromBbNodes(parseBbCode(post.content, attachBaseUrl));
         const extraImgs = post.attachs.filter((a) => a.type === 'img').map((a) => a.url);
         const imageUrls = Array.from(new Set([...inlineImgs, ...extraImgs]));
         const commentLines = post.comments
@@ -996,8 +1645,14 @@ export default function ThreadDetailScreen() {
 
   const aiFloorsInput = useMemo<AiThreadFloorInput[]>(() => {
     if (!detail?.posts?.length) return [];
-    return mapNgaPostsToAiFloors(detail.posts, detail.attachBaseUrl, detail.authorid, detail.currentPage);
-  }, [detail, mapNgaPostsToAiFloors]);
+    return mapNgaPostsToAiFloors(
+      detail.posts,
+      detail.attachBaseUrl,
+      detail.authorid,
+      detail.currentPage,
+      parsedPostMap
+    );
+  }, [detail, mapNgaPostsToAiFloors, parsedPostMap]);
 
   const aiFloorsForChat = useMemo<AiThreadFloorInput[]>(() => {
     if (aiCollectedFloors && aiCollectedFloors.length > 0) return aiCollectedFloors;
@@ -1005,11 +1660,15 @@ export default function ThreadDetailScreen() {
   }, [aiCollectedFloors, aiFloorsInput]);
 
   const handleCancelAiSummary = useCallback(() => {
-    aiFetchAbortRef.current.aborted = true;
+    abortAiSummary();
     setAiSummaryLoading(false);
     setAiSummaryStatus(null);
+    setAiSummaryError(null);
+    if (!aiSummaryData) {
+      setAiSummaryVisible(false);
+    }
     showToast('已取消 AI 读取');
-  }, [showToast]);
+  }, [abortAiSummary, aiSummaryData, showToast]);
 
   const runAiSummary = useCallback(
     async (forceRefresh = false) => {
@@ -1020,9 +1679,13 @@ export default function ThreadDetailScreen() {
         return;
       }
 
+      abortAiSummary();
       const abortToken = { aborted: false };
-      aiFetchAbortRef.current.aborted = true;
+      const abortController = new AbortController();
       aiFetchAbortRef.current = abortToken;
+      aiAbortControllerRef.current = abortController;
+      const isCancelled = () =>
+        abortToken.aborted || abortController.signal.aborted || !isMountedRef.current;
 
       setAiSummaryVisible(true);
       setAiSummaryLoading(true);
@@ -1050,7 +1713,7 @@ export default function ThreadDetailScreen() {
 
           let networkFetches = 0;
           for (let p = 1; p <= maxPagesToScan; p++) {
-            if (abortToken.aborted) return;
+            if (isCancelled()) return;
             setAiSummaryStatus(
               `正在读取第 ${p}/${maxPagesToScan} 页（已收集 ${byFloor.size} 层）…`
             );
@@ -1061,22 +1724,24 @@ export default function ThreadDetailScreen() {
                 detail.posts,
                 detail.attachBaseUrl,
                 detail.authorid,
-                p
+                p,
+                parsedPostMap
               );
             } else {
               if (networkFetches > 0) {
-                await new Promise((resolve) => setTimeout(resolve, 200));
-                if (abortToken.aborted) return;
+                await abortableDelay(200, abortController.signal);
+                if (isCancelled()) return;
               }
               networkFetches += 1;
               try {
                 const pageRes = await ngaApi.fetchThreadDetail({
-                  tid,
+                  tid: effectiveTid,
                   page: p,
                   authorid: effectiveAuthorId,
                   session,
+                  signal: abortController.signal,
                 });
-                if (abortToken.aborted) return;
+                if (isCancelled()) return;
                 pageFloors = mapNgaPostsToAiFloors(
                   pageRes.posts,
                   pageRes.attachBaseUrl,
@@ -1084,6 +1749,7 @@ export default function ThreadDetailScreen() {
                   p
                 );
               } catch {
+                if (isCancelled()) return;
                 if (byFloor.size > 0) break;
                 throw new Error(`读取第 ${p} 页楼层失败，请稍后重试`);
               }
@@ -1103,7 +1769,7 @@ export default function ThreadDetailScreen() {
             .slice(0, effectiveCap);
         }
 
-        if (abortToken.aborted) return;
+        if (isCancelled()) return;
         if (collectedFloors.length === 0) {
           collectedFloors = aiFloorsInput;
         }
@@ -1125,40 +1791,47 @@ export default function ThreadDetailScreen() {
               maxBytesPerImage: 4_500_000,
               maxTotalBytes: 10_000_000,
               timeoutMs: 10000,
+              signal: abortController.signal,
             }
           );
+          if (isCancelled()) return;
           if (fetched.images.length > 0) {
             images = fetched.images;
             imageManifestNote = `【主楼附带配图（共 ${fetched.images.length} 张）】\n${fetched.labels.map((l, i) => `图${i + 1}：${l}`).join('\n')}`;
           }
         }
-        if (abortToken.aborted) return;
+        if (isCancelled()) return;
 
         const { data, includedCount } = await summarizeThreadWithAi({
           endpoint: aiRuntime,
           communityName: 'NGA 玩家社区',
           boardName: detail.forumName || params.forumName,
-          title: detail.subject || params.subject || `帖子 #${tid}`,
+          title: detail.subject || params.subject || `帖子 #${effectiveTid}`,
           floors: collectedFloors,
           maxFloors: aiConfig.floorLimit,
           images,
           imageManifestNote,
+          signal: abortController.signal,
         });
-        if (abortToken.aborted) return;
+        if (isCancelled()) return;
         setAiSummaryData(data);
         setAiSummaryFloorCount(includedCount);
       } catch (err) {
-        if (!abortToken.aborted) {
+        if (!isCancelled()) {
           setAiSummaryError(err instanceof Error ? err.message : '生成省流总结失败，请重试');
         }
       } finally {
-        if (!abortToken.aborted) {
+        if (aiAbortControllerRef.current === abortController) {
+          aiAbortControllerRef.current = null;
+        }
+        if (!isCancelled()) {
           setAiSummaryLoading(false);
           setAiSummaryStatus(null);
         }
       }
     },
     [
+      abortAiSummary,
       aiCollectedFloors,
       aiConfig.autoVision,
       aiConfig.floorLimit,
@@ -1166,13 +1839,14 @@ export default function ThreadDetailScreen() {
       aiRuntime,
       aiSummaryLoading,
       detail,
+      effectiveTid,
       filterAuthorId,
       mapNgaPostsToAiFloors,
       onlyOp,
       params.forumName,
       params.subject,
+      parsedPostMap,
       session,
-      tid,
     ]
   );
 
@@ -1181,12 +1855,12 @@ export default function ThreadDetailScreen() {
       setAiSummaryVisible(false);
       return;
     }
-    if (aiSummaryData) {
+    if (aiSummaryData || aiSummaryLoading) {
       setAiSummaryVisible(true);
       return;
     }
     runAiSummary(false);
-  }, [aiSummaryData, aiSummaryVisible, runAiSummary]);
+  }, [aiSummaryData, aiSummaryLoading, aiSummaryVisible, runAiSummary]);
 
   const handleCopyAiSummary = useCallback(async () => {
     if (!aiSummaryData) return;
@@ -1211,12 +1885,9 @@ export default function ThreadDetailScreen() {
 
       const idx = (detail?.posts || []).findIndex((p) => p.lou === floorNum);
       if (idx >= 0) {
-        try {
-          listRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.12 });
-          showToast(floorNum === 0 ? '已定位到主楼' : `已定位到 #${floorNum}`);
-        } catch {
-          showToast(`第 #${floorNum} 楼在当前页`);
-        }
+        scrollRetryMapRef.current.clear();
+        safeScrollToIndex(idx, 0.12);
+        showToast(floorNum === 0 ? '已定位到主楼' : `已定位到 #${floorNum}`);
         return;
       }
 
@@ -1233,10 +1904,11 @@ export default function ThreadDetailScreen() {
       }
 
       pendingJumpFloorRef.current = floorNum;
+      pendingJumpPidRef.current = null;
       showToast(`正在跳转到第 ${targetPage} 页 #${floorNum}…`);
       loadThread({ targetPage, opFilter: onlyOp });
     },
-    [detail?.posts, loadThread, onlyOp, page, showToast, totalPages]
+    [detail?.posts, loadThread, onlyOp, page, safeScrollToIndex, showToast, totalPages]
   );
 
   const handleReturnToAiOrigin = useCallback(() => {
@@ -1271,22 +1943,67 @@ export default function ThreadDetailScreen() {
       setTargetPid(hr.pid);
       const idx = (detail?.posts || []).findIndex((p) => p.pid === hr.pid);
       if (idx >= 0) {
-        try {
-          listRef.current?.scrollToIndex({
-            index: idx,
-            animated: true,
-            viewPosition: 0.12,
-          });
-        } catch {
-          // Handled by onScrollToIndexFailed
-        }
+        scrollRetryMapRef.current.clear();
+        safeScrollToIndex(idx, 0.12);
         showToast(hr.lou > 0 ? `已定位到 #${hr.lou}` : '已定位到原楼');
-      } else {
-        showToast(hr.lou > 0 ? `正在跳转到 #${hr.lou}…` : '正在跳转到原楼…');
-        loadThread({ pidQuery: hr.pid });
+        return;
       }
+
+      if (hr.lou > 0) {
+        const mappedPage = floorToPageMapRef.current.get(hr.lou);
+        const estimatedPage = Math.max(
+          1,
+          Math.min(totalPages, Math.floor(hr.lou / 20) + 1)
+        );
+        const targetPage = mappedPage ?? estimatedPage;
+        pendingJumpFloorRef.current = hr.lou;
+        pendingJumpPidRef.current = hr.pid;
+        showToast(`正在跳转到第 ${targetPage} 页 #${hr.lou}…`);
+        loadThread({ targetPage, opFilter: false, authorFilterId: 0 });
+        return;
+      }
+
+      showToast('正在跳转到原楼…');
+      loadThread({ pidQuery: hr.pid });
     },
-    [detail?.posts, loadThread, showToast]
+    [detail?.posts, loadThread, safeScrollToIndex, showToast, totalPages]
+  );
+
+  const renderFloorItem = useCallback(
+    ({ item }: { item: NgaPostItem }) => {
+      const curDetail = detailRef.current;
+      const isOp = curDetail ? item.authorid === curDetail.authorid : item.lou === 0;
+      const isHighlighted = targetPid !== undefined && item.pid === targetPid;
+      return (
+        <ThreadFloorRow
+          item={item}
+          isOp={isOp}
+          isHighlighted={isHighlighted}
+          attachBaseUrl={curDetail?.attachBaseUrl}
+          parsedEntry={parsedPostMap.get(`${item.pid}_${item.lou}`)}
+          voteDelta={voteDeltas[item.pid] || 0}
+          onUserPress={openUserProfile}
+          onCopyAuthor={handleCopyAuthorId}
+          onImagePress={handleImagePress}
+          onThreadPress={handleNavigateThread}
+          onBoardPress={handleNavigateBoard}
+          onVote={handleVote}
+          onReply={handleReplyFloor}
+        />
+      );
+    },
+    [
+      targetPid,
+      parsedPostMap,
+      voteDeltas,
+      openUserProfile,
+      handleCopyAuthorId,
+      handleImagePress,
+      handleNavigateThread,
+      handleNavigateBoard,
+      handleVote,
+      handleReplyFloor,
+    ]
   );
 
   return (
@@ -1294,7 +2011,7 @@ export default function ThreadDetailScreen() {
       <CatgirlBackdrop />
       <Stack.Screen
         options={{
-          title: detail?.forumName || params.forumName || `帖子 #${tid}`,
+          title: detail?.forumName || params.forumName || `帖子 #${effectiveTid}`,
           headerRight: () => (
             <View style={styles.headerActions}>
               {aiConfig.enabled ? (
@@ -1361,8 +2078,8 @@ export default function ThreadDetailScreen() {
 
               <Pressable
                 onPress={() => {
-                  const threadUrl = `https://bbs.nga.cn/read.php?tid=${tid}${page > 1 ? `&page=${page}` : ''}`;
-                  const threadTitle = (detail?.subject || params.subject || `NGA 帖子 #${tid}`).trim();
+                  const threadUrl = `https://bbs.nga.cn/read.php?tid=${effectiveTid}${page > 1 ? `&page=${page}` : ''}`;
+                  const threadTitle = (detail?.subject || params.subject || `NGA 帖子 #${effectiveTid}`).trim();
                   Share.share({
                     title: threadTitle,
                     message: `${threadTitle}\n${threadUrl}`,
@@ -1371,7 +2088,7 @@ export default function ThreadDetailScreen() {
                 }}
                 onLongPress={() =>
                   WebBrowser.openBrowserAsync(
-                    `https://bbs.nga.cn/read.php?tid=${tid}&page=${page}`
+                    `https://bbs.nga.cn/read.php?tid=${effectiveTid}&page=${page}`
                   ).catch(() => undefined)
                 }
                 hitSlop={8}
@@ -1416,7 +2133,11 @@ export default function ThreadDetailScreen() {
               ref={listRef}
               simultaneousWith={[swipeGesture, verticalPullGesture]}
               data={detail?.posts || []}
-              keyExtractor={(item, idx) => `${item.pid}_${item.lou}_${idx}`}
+              keyExtractor={(item) => `post_${item.pid}_${item.lou}`}
+              initialNumToRender={6}
+              maxToRenderPerBatch={6}
+              windowSize={7}
+              removeClippedSubviews={Platform.OS === 'android'}
               contentContainerStyle={[
                 styles.listContent,
                 { paddingBottom: Math.max(92, insets.bottom + 76) },
@@ -1433,10 +2154,19 @@ export default function ThreadDetailScreen() {
               onScrollEndDrag={handleScrollSettle}
               onMomentumScrollEnd={handleScrollSettle}
               onScrollToIndexFailed={(info) => {
+                const postsLen = detailRef.current?.posts?.length || 0;
+                if (info.index < 0 || info.index >= postsLen) return;
+                const attempts = scrollRetryMapRef.current.get(info.index) || 0;
+                if (attempts >= 3) return;
+                scrollRetryMapRef.current.set(info.index, attempts + 1);
                 const offset = Math.max(0, info.averageItemLength * info.index);
-                listRef.current?.scrollToOffset({ offset, animated: true });
-                setTimeout(() => {
-                  listRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.12 });
+                try {
+                  listRef.current?.scrollToOffset({ offset, animated: true });
+                } catch {
+                  // ignore scroll offset failure
+                }
+                scheduleScrollTimer(() => {
+                  safeScrollToIndex(info.index, 0.12);
                 }, 180);
               }}
               ListFooterComponent={
@@ -1513,9 +2243,21 @@ export default function ThreadDetailScreen() {
                       <Pressable
                         onPress={(e) => {
                           e.stopPropagation();
+                          const prevUid = filterAuthorId;
+                          const prevName = filterAuthorName;
                           setFilterAuthorId(0);
                           setFilterAuthorName('');
-                          loadThread({ targetPage: 1, authorFilterId: 0 });
+                          floorToPageMapRef.current.clear();
+                          pendingJumpFloorRef.current = null;
+                          loadThread({
+                            targetPage: 1,
+                            opFilter: false,
+                            authorFilterId: 0,
+                            onErrorRollback: () => {
+                              setFilterAuthorId(prevUid);
+                              setFilterAuthorName(prevName);
+                            },
+                          });
                         }}
                         hitSlop={6}
                       >
@@ -1555,257 +2297,23 @@ export default function ThreadDetailScreen() {
                 detail.hotReplies &&
                 detail.hotReplies.length > 0 ? (
                   <HotRepliesCard
+                    tid={effectiveTid}
                     hotReplies={detail.hotReplies}
                     opAuthorId={detail.authorid}
                     attachBaseUrl={detail.attachBaseUrl}
                     fontScale={fontScale}
+                    voteDeltas={voteDeltas}
                     onImagePress={handleImagePress}
                     onUserPress={openUserProfile}
                     onJumpToPost={handleJumpToHotReply}
-                    onThreadPress={(nextTid, nextPid) => {
-                      router.push({
-                        pathname: '/thread/[tid]',
-                        params: {
-                          tid: String(nextTid),
-                          pid: nextPid ? String(nextPid) : '',
-                        },
-                      });
-                    }}
-                    onBoardPress={(nextFid, nextStid, label) => {
-                      router.push({
-                        pathname: '/board/[fid]',
-                        params: {
-                          fid: nextFid || '0',
-                          stid: nextStid || '',
-                          name: label || '',
-                        },
-                      });
-                    }}
+                    onThreadPress={handleNavigateThread}
+                    onBoardPress={handleNavigateBoard}
                   />
                 ) : null}
               </View>
             ) : undefined
           }
-          renderItem={({ item }) => {
-            const isOp = detail ? item.authorid === detail.authorid : item.lou === 0;
-            const isHighlighted = targetPid !== undefined && item.pid === targetPid;
-            const inlineImgs = new Set(
-              extractImagesFromBbNodes(parseBbCode(item.content, detail?.attachBaseUrl))
-            );
-            const extraImgs = item.attachs.filter(
-              (a) => a.type === 'img' && !inlineImgs.has(a.url)
-            );
-            const totalRecommend = item.recommend + (voteDeltas[item.pid] || 0);
-
-            return (
-              <View
-                style={[
-                  styles.floorCard,
-                  getCardShadow(palette, 'sm'),
-                  {
-                    backgroundColor: palette.card,
-                    borderColor: isHighlighted ? palette.accent : palette.glassBorder,
-                    borderWidth: isHighlighted ? 2 : 1,
-                  },
-                ]}
-              >
-                {/* Floor Header */}
-                <View style={styles.floorHeader}>
-                  <Pressable
-                    onPress={() => openUserProfile(item.authorid, item.author, item.avatar)}
-                    onLongPress={() => handleCopyAuthorId(item.author)}
-                    style={({ pressed }) => [
-                      { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, opacity: pressed ? 0.72 : 1 },
-                    ]}
-                  >
-                    {item.avatar ? (
-                      <ExpoImage
-                        source={{ uri: item.avatar, headers: { Referer: 'https://bbs.nga.cn/' } }}
-                        style={styles.avatar}
-                        contentFit="cover"
-                        cachePolicy="memory-disk"
-                      />
-                    ) : (
-                      <View
-                        style={[styles.avatarFallback, { backgroundColor: palette.surfaceAlt }]}
-                      >
-                        <Text style={{ color: palette.textSecondary, fontWeight: '700', fontSize: 13 }}>
-                          {item.author.slice(0, 1).toUpperCase()}
-                        </Text>
-                      </View>
-                    )}
-
-                    <View style={styles.floorAuthorBox}>
-                      <View style={styles.authorNameLine}>
-                        <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.authorName, textOutline, { color: palette.text }]} numberOfLines={1}>
-                          {item.author}
-                        </Text>
-                        {isOp ? (
-                          <View style={[styles.opBadge, { backgroundColor: palette.badgeOp }]}>
-                            <Text {...ANDROID_SAFE_TEXT_PROPS} style={styles.opBadgeText}>楼主</Text>
-                          </View>
-                        ) : null}
-                        {cleanHonorLabel(item.authorGroup) ? (
-                          <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.groupTag, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
-                            {cleanHonorLabel(item.authorGroup)}
-                          </Text>
-                        ) : null}
-                      </View>
-                      <Text style={[styles.floorSub, subtleOutline, { color: palette.textMuted }]}>
-                        {item.postdate || formatNgaTime(item.postTimestamp)}
-                        {formatClientLabel(item.fromClient)
-                          ? ` · ${formatClientLabel(item.fromClient)}`
-                          : ''}
-                      </Text>
-                    </View>
-                  </Pressable>
-
-                  <View style={[styles.louPill, { backgroundColor: palette.surfaceAlt }]}>
-                    <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.louText, { color: palette.textSecondary }]}>
-                      {item.lou === 0 ? '主楼' : `#${item.lou}`}
-                    </Text>
-                  </View>
-                </View>
-
-                {/* Floor Body */}
-                <View style={styles.floorBody}>
-                  {item.content ? (
-                    <BBCodeRenderer
-                      content={item.content}
-                      attachBaseUrl={detail?.attachBaseUrl}
-                      onImagePress={handleImagePress}
-                      onThreadPress={(nextTid, nextPid) => {
-                        router.push({
-                          pathname: '/thread/[tid]',
-                          params: {
-                            tid: String(nextTid),
-                            pid: nextPid ? String(nextPid) : '',
-                          },
-                        });
-                      }}
-                      onBoardPress={(nextFid, nextStid, label) => {
-                        router.push({
-                          pathname: '/board/[fid]',
-                          params: {
-                            fid: nextFid || '0',
-                            stid: nextStid || '',
-                            name: label || '',
-                          },
-                        });
-                      }}
-                    />
-                  ) : (
-                    <Text style={[styles.emptyContent, { color: palette.textMuted }]}>
-                      (该楼层正文为空或仅包含贴条)
-                    </Text>
-                  )}
-
-                  {/* Un-inlined Attachments */}
-                  {extraImgs.map((att, ai) => (
-                    <PostImageBlock
-                      key={`att_${item.pid}_${ai}`}
-                      url={att.url}
-                      onPress={handleImagePress}
-                    />
-                  ))}
-
-                  {/* Edit / Moderation info */}
-                  {item.alterinfo ? (
-                    <Text style={[styles.alterText, { color: palette.textMuted }]}>
-                      {item.alterinfo}
-                    </Text>
-                  ) : null}
-                </View>
-
-                {/* Floor Comments (贴条) */}
-                {item.comments.length > 0 ? (
-                  <View
-                    style={[
-                      styles.commentsBox,
-                      { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
-                    ]}
-                  >
-                    <Text style={[styles.commentsTitle, { color: palette.textSecondary }]}>
-                      贴条评论 ({item.comments.length})
-                    </Text>
-                    {item.comments.map((cm, ci) => (
-                      <View
-                        key={`cm_${cm.pid}_${ci}`}
-                        style={[styles.commentRow, { borderTopColor: palette.border }]}
-                      >
-                        <Pressable
-                          onPress={() => openUserProfile(cm.authorid, cm.author, cm.avatar)}
-                          onLongPress={() => handleCopyAuthorId(cm.author)}
-                          hitSlop={4}
-                          style={{ alignSelf: 'flex-start' }}
-                        >
-                          <Text style={[styles.commentAuthor, { color: palette.accent }]}>
-                            {cm.author} · {cm.postdate}
-                          </Text>
-                        </Pressable>
-                        <BBCodeRenderer
-                          content={cm.content}
-                          attachBaseUrl={detail?.attachBaseUrl}
-                          onImagePress={handleImagePress}
-                          onThreadPress={(nextTid, nextPid) => {
-                            router.push({
-                              pathname: '/thread/[tid]',
-                              params: {
-                                tid: String(nextTid),
-                                pid: nextPid ? String(nextPid) : '',
-                              },
-                            });
-                          }}
-                          onBoardPress={(nextFid, nextStid, label) => {
-                            router.push({
-                              pathname: '/board/[fid]',
-                              params: {
-                                fid: nextFid || '0',
-                                stid: nextStid || '',
-                                name: label || '',
-                              },
-                            });
-                          }}
-                          compact
-                        />
-                      </View>
-                    ))}
-                  </View>
-                ) : null}
-
-                {/* Floor Actions */}
-                <View style={[styles.floorFooter, { borderTopColor: palette.divider }]}>
-                  <View style={styles.voteGroup}>
-                    <Pressable
-                      onPress={() => handleVote(item, 1)}
-                      style={[styles.floorActionBtn, { backgroundColor: palette.surfaceAlt }]}
-                    >
-                      <Ionicons name="thumbs-up-outline" size={14} color={palette.textSecondary} />
-                      <Text style={[styles.floorActionText, subtleOutline, { color: palette.textSecondary }]}>
-                        {totalRecommend}
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      onPress={() => handleVote(item, -1)}
-                      style={[styles.floorActionBtn, { backgroundColor: palette.surfaceAlt }]}
-                    >
-                      <Ionicons name="thumbs-down-outline" size={14} color={palette.textMuted} />
-                    </Pressable>
-                  </View>
-
-                  <Pressable
-                    onPress={() => handleReplyFloor(item)}
-                    style={[styles.floorActionBtn, { backgroundColor: palette.accentSoft }]}
-                  >
-                    <Ionicons name="chatbox-ellipses-outline" size={14} color={palette.accent} />
-                    <Text style={[styles.floorActionText, subtleOutline, { color: palette.accent }]}>
-                      {item.lou === 0 ? '回复主题' : `回复 #${item.lou}`}
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-            );
-          }}
+          renderItem={renderFloorItem}
         />
           </Animated.View>
         </GestureDetector>
@@ -2002,65 +2510,97 @@ export default function ThreadDetailScreen() {
           </GlassSurface>
         </Pressable>
 
-        <GlassSurface
-          variant="floating"
-          borderRadius={25}
-          contentStyle={styles.floatingCapsuleInner}
-        >
-          <Pressable
-            disabled={page <= 1 || loading}
-            onPress={() => goPage(page - 1)}
-            hitSlop={6}
-            style={({ pressed }) => [
-              styles.capsuleArrowBtn,
-              {
-                backgroundColor: pressed ? palette.glassKeyPressed : 'transparent',
-                opacity: page <= 1 ? 0.28 : 1,
-              },
-            ]}
+        {isPidSingleView && effectiveTid > 0 ? (
+          <GlassSurface
+            variant="floating"
+            borderRadius={25}
+            contentStyle={styles.floatingCapsuleInner}
           >
-            <Ionicons name="chevron-back" size={18} color={palette.text} />
-          </Pressable>
-
-          <View style={[styles.capsuleDivider, { backgroundColor: palette.divider }]} />
-
-          <Pressable
-            onPress={() => setJumpModalVisible(true)}
-            style={({ pressed }) => [
-              styles.capsulePageBtn,
-              { backgroundColor: pressed ? palette.glassKeyPressed : 'transparent' },
-            ]}
+            <Pressable
+              disabled={loading || refreshing}
+              onPress={handleViewFullThread}
+              style={({ pressed }) => [
+                styles.fullThreadBtn,
+                {
+                  backgroundColor: pressed ? palette.glassKeyPressed : 'transparent',
+                  opacity: loading || refreshing ? 0.55 : 1,
+                },
+              ]}
+            >
+              {loading ? (
+                <ActivityIndicator size="small" color={palette.accent} />
+              ) : (
+                <>
+                  <Ionicons name="layers-outline" size={16} color={palette.accent} />
+                  <Text style={[styles.fullThreadBtnText, textOutline, { color: palette.accent }]}>
+                    查看完整主题
+                  </Text>
+                </>
+              )}
+            </Pressable>
+          </GlassSurface>
+        ) : (
+          <GlassSurface
+            variant="floating"
+            borderRadius={25}
+            contentStyle={styles.floatingCapsuleInner}
           >
-            {loading && detail ? (
-              <ActivityIndicator size="small" color={palette.accent} />
-            ) : (
-              <View style={styles.capsulePageRow}>
-                <Text style={[styles.capsulePageCurrent, textOutline, { color: palette.accent }]}>{page}</Text>
-                <Text style={[styles.capsulePageSep, subtleOutline, { color: palette.textMuted }]}>/</Text>
-                <Text style={[styles.capsulePageTotal, textOutline, { color: palette.textSecondary }]}>
-                  {totalPages}
-                </Text>
-              </View>
-            )}
-          </Pressable>
+            <Pressable
+              disabled={page <= 1 || loading || refreshing}
+              onPress={() => goPage(page - 1)}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.capsuleArrowBtn,
+                {
+                  backgroundColor: pressed ? palette.glassKeyPressed : 'transparent',
+                  opacity: page <= 1 || loading || refreshing ? 0.28 : 1,
+                },
+              ]}
+            >
+              <Ionicons name="chevron-back" size={18} color={palette.text} />
+            </Pressable>
 
-          <View style={[styles.capsuleDivider, { backgroundColor: palette.divider }]} />
+            <View style={[styles.capsuleDivider, { backgroundColor: palette.divider }]} />
 
-          <Pressable
-            disabled={page >= totalPages || loading}
-            onPress={() => goPage(page + 1)}
-            hitSlop={6}
-            style={({ pressed }) => [
-              styles.capsuleArrowBtn,
-              {
-                backgroundColor: pressed ? palette.glassKeyPressed : 'transparent',
-                opacity: page >= totalPages ? 0.28 : 1,
-              },
-            ]}
-          >
-            <Ionicons name="chevron-forward" size={18} color={palette.text} />
-          </Pressable>
-        </GlassSurface>
+            <Pressable
+              disabled={loading || refreshing}
+              onPress={() => setJumpModalVisible(true)}
+              style={({ pressed }) => [
+                styles.capsulePageBtn,
+                { backgroundColor: pressed ? palette.glassKeyPressed : 'transparent' },
+              ]}
+            >
+              {loading && detail ? (
+                <ActivityIndicator size="small" color={palette.accent} />
+              ) : (
+                <View style={styles.capsulePageRow}>
+                  <Text style={[styles.capsulePageCurrent, textOutline, { color: palette.accent }]}>{page}</Text>
+                  <Text style={[styles.capsulePageSep, subtleOutline, { color: palette.textMuted }]}>/</Text>
+                  <Text style={[styles.capsulePageTotal, textOutline, { color: palette.textSecondary }]}>
+                    {totalPages}
+                  </Text>
+                </View>
+              )}
+            </Pressable>
+
+            <View style={[styles.capsuleDivider, { backgroundColor: palette.divider }]} />
+
+            <Pressable
+              disabled={page >= totalPages || loading || refreshing}
+              onPress={() => goPage(page + 1)}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.capsuleArrowBtn,
+                {
+                  backgroundColor: pressed ? palette.glassKeyPressed : 'transparent',
+                  opacity: page >= totalPages || loading || refreshing ? 0.28 : 1,
+                },
+              ]}
+            >
+              <Ionicons name="chevron-forward" size={18} color={palette.text} />
+            </Pressable>
+          </GlassSurface>
+        )}
 
         <Pressable
           onPress={() => {
@@ -2143,8 +2683,8 @@ export default function ThreadDetailScreen() {
       {aiConfig.enabled ? (
         <AiThreadChatModal
           visible={aiChatVisible}
-          threadKey={String(tid)}
-          threadTitle={detail?.subject || params.subject || `帖子 #${tid}`}
+          threadKey={String(effectiveTid)}
+          threadTitle={detail?.subject || params.subject || `帖子 #${effectiveTid}`}
           boardName={detail?.forumName || params.forumName}
           floors={aiFloorsForChat}
           focusFloor={aiChatFocusFloor}
@@ -2160,10 +2700,21 @@ export default function ThreadDetailScreen() {
         visible={favorModalVisible}
         transparent
         animationType="fade"
-        onRequestClose={() => setFavorModalVisible(false)}
+        statusBarTranslucent
+        onRequestClose={() => {
+          setFavorError(null);
+          setFavorModalVisible(false);
+        }}
       >
-        <Pressable style={styles.favorBackdrop} onPress={() => setFavorModalVisible(false)}>
-          <Pressable onPress={() => undefined} style={styles.favorSheetHost}>
+        <View style={styles.favorBackdrop}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => {
+              setFavorError(null);
+              setFavorModalVisible(false);
+            }}
+          />
+          <View style={styles.favorSheetHost}>
             <GlassSurface variant="floating" borderRadius={22} contentStyle={styles.favorSheetInner}>
               <View style={styles.favorHeader}>
                 <View>
@@ -2174,10 +2725,35 @@ export default function ThreadDetailScreen() {
                     点击将本帖收藏到指定夹子
                   </Text>
                 </View>
-                <Pressable onPress={() => setFavorModalVisible(false)} hitSlop={8}>
+                <Pressable
+                  onPress={() => {
+                    setFavorError(null);
+                    setFavorModalVisible(false);
+                  }}
+                  hitSlop={8}
+                >
                   <Ionicons name="close" size={20} color={palette.textSecondary} />
                 </Pressable>
               </View>
+
+              {favorError ? (
+                <View
+                  style={[
+                    styles.favorErrorBox,
+                    {
+                      backgroundColor: palette.isDark
+                        ? 'rgba(217, 74, 74, 0.18)'
+                        : 'rgba(217, 74, 74, 0.10)',
+                      borderColor: palette.danger,
+                    },
+                  ]}
+                >
+                  <Ionicons name="alert-circle-outline" size={15} color={palette.danger} />
+                  <Text style={[styles.favorErrorText, { color: palette.danger }]}>
+                    {favorError}
+                  </Text>
+                </View>
+              ) : null}
 
               <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ gap: 8 }}>
                 {favorFolders.map((folder) => {
@@ -2218,16 +2794,19 @@ export default function ThreadDetailScreen() {
                 })}
               </ScrollView>
             </GlassSurface>
-          </Pressable>
-        </Pressable>
+          </View>
+        </View>
       </Modal>
 
       <ImageViewerModal
         visible={viewerVisible}
-        images={allPageImages}
+        images={viewerOverrideImages ?? allPageImages}
         currentIndex={viewerIndex}
         onChangeIndex={setViewerIndex}
-        onClose={() => setViewerVisible(false)}
+        onClose={() => {
+          setViewerVisible(false);
+          setViewerOverrideImages(null);
+        }}
       />
     </View>
   );
@@ -2635,5 +3214,33 @@ const styles = StyleSheet.create({
   aiReturnCloseBtn: {
     paddingHorizontal: 10,
     paddingVertical: 8,
+  },
+  fullThreadBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    height: 38,
+    paddingHorizontal: 16,
+    borderRadius: 19,
+  },
+  fullThreadBtnText: {
+    fontSize: 13.5,
+    fontWeight: '800',
+  },
+  favorErrorBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  favorErrorText: {
+    flex: 1,
+    fontSize: 12.5,
+    fontWeight: '600',
+    lineHeight: 17,
   },
 });

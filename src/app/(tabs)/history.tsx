@@ -11,6 +11,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BoardIcon } from '@/components/BoardIcon';
 import { getCardShadow } from '@/constants/ngaTheme';
@@ -21,8 +22,10 @@ import { ngaAlert } from '@/services/ngaDialog';
 
 export default function HistoryScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { history, removeHistory, clearAllHistory, palette } = useApp();
   const [filter, setFilter] = useState('');
+  const listBottomPad = 96 + Math.max(0, insets.bottom);
 
   useFocusEffect(
     useCallback(() => {
@@ -43,10 +46,10 @@ export default function HistoryScreen() {
     if (!q) return history;
     return history.filter(
       (h) =>
-        h.subject.toLowerCase().includes(q) ||
-        h.author.toLowerCase().includes(q) ||
-        h.forumName.toLowerCase().includes(q) ||
-        String(h.tid).includes(q)
+        (h.subject || '').toLowerCase().includes(q) ||
+        (h.author || '').toLowerCase().includes(q) ||
+        (h.forumName || '').toLowerCase().includes(q) ||
+        String(h.tid ?? '').includes(q)
     );
   }, [history, filter]);
 
@@ -110,7 +113,12 @@ export default function HistoryScreen() {
       <FlatList
         data={filtered}
         keyExtractor={(item) => String(item.tid)}
-        contentContainerStyle={filtered.length === 0 ? styles.emptyContainer : styles.listContent}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        contentContainerStyle={[
+          filtered.length === 0 ? styles.emptyContainer : styles.listContent,
+          { paddingBottom: listBottomPad },
+        ]}
         renderItem={({ item }) => (
           <Pressable
             onPress={() =>

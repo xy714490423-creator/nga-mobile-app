@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import { encodeGb18030 } from '../src/services/gb18030';
@@ -15,8 +19,10 @@ import { resolveNgaSmileUrl } from '../src/constants/smiles';
 import {
   bbCodeToPlainPreview,
   extractImagesFromBbNodes,
+  normalizeBbColor,
   parseBbCode,
   parseNgaInternalLink,
+  type BbNode,
 } from '../src/services/bbcodeParser';
 import {
   buildMultipartUploadBody,
@@ -36,6 +42,7 @@ import {
   parsePmDetailPayload,
   parsePmListPayload,
   parseReadHtmlThreadDetail,
+  parseSearchBoardsPayload,
   parseThreadDetailPayload,
   parseThreadListPayload,
   parseToppedTopicIds,
@@ -76,7 +83,13 @@ import {
   buildAcceleratedUrl,
   compareSemver,
   isNewerRelease,
+  isPrivateOrLocalHostname,
+  isValidApkFileName,
+  isValidHttpsUrl,
+  isValidOfficialReleaseUrl,
+  isValidSha256,
   normalizeMirrorPrefix,
+  parseGitHubReleasePayload,
   parseManifestPayload,
   pickNewestManifestCandidate,
 } from '../src/services/updater';
@@ -897,17 +910,28 @@ test('updater version comparison, manifest parser, and China mirror URL builder 
   assert.equal(buildAcceleratedUrl(ghUrl, 'custom', 'mirror.example.com'), `https://mirror.example.com/${ghUrl}`);
   assert.equal(normalizeMirrorPrefix('https://foo.bar'), 'https://foo.bar/');
 
+  const validSha = 'a'.repeat(64);
   const manifest = parseManifestPayload({
     version: 'v1.1.7',
     versionCode: 17,
     apkName: 'nga-mobile-app-v1.1.7.apk',
     apkSize: 41000000,
-    sha256: 'abcdef1234',
+    sha256: validSha,
     githubUrl: ghUrl,
   });
   assert.ok(manifest);
   assert.equal(manifest.version, '1.1.7');
-  assert.equal(manifest.sha256, 'ABCDEF1234');
+  assert.equal(manifest.sha256, validSha.toUpperCase());
+  assert.equal(
+    parseManifestPayload({
+      version: 'v1.1.7',
+      versionCode: 17,
+      apkName: 'nga-mobile-app-v1.1.7.apk',
+      sha256: 'abcdef1234',
+      githubUrl: ghUrl,
+    }),
+    null
+  );
 
   assert.equal(clampFontScale(0.5), 0.85);
   assert.equal(clampFontScale(2.0), 1.4);
@@ -973,7 +997,9 @@ test('parsePmDetailPayload reads NGA nested data[0].allmsgs, allUsers fallback, 
   assert.equal(res.participants.length, 2);
 });
 
-test('pickNewestManifestCandidate chooses highest version across concurrent updater sources', () => {
+test('pickNewestManifestCandidate enforces official authority against rogue proxy version spoofing', () => {
+  const sha118 = '1'.repeat(64);
+  const sha119 = '2'.repeat(64);
   const chosen = pickNewestManifestCandidate([
     {
       sourceLabel: 'jsDelivr 国内 CDN',
@@ -982,25 +1008,26 @@ test('pickNewestManifestCandidate chooses highest version across concurrent upda
         versionCode: 18,
         tag: 'v1.1.8',
         apkName: 'nga-mobile-app-v1.1.8.apk',
-        githubUrl: 'https://github.com/a/b/v1.1.8.apk',
+        sha256: sha118,
+        githubUrl: 'https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.1.8/nga-mobile-app-v1.1.8.apk',
       },
     },
     {
       sourceLabel: 'gh-proxy 实时节点',
       manifest: {
-        version: '1.1.9',
-        versionCode: 19,
-        tag: 'v1.1.9',
-        apkName: 'nga-mobile-app-v1.1.9.apk',
-        sha256: 'DEADBEEF',
-        githubUrl: 'https://github.com/a/b/v1.1.9.apk',
+        version: '9.9.9',
+        versionCode: 9999,
+        tag: 'v9.9.9',
+        apkName: 'nga-mobile-app-v9.9.9.apk',
+        sha256: sha119,
+        githubUrl: 'https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v9.9.9/nga-mobile-app-v9.9.9.apk',
       },
     },
   ]);
   assert.ok(chosen);
-  assert.equal(chosen.manifest.version, '1.1.9');
-  assert.equal(chosen.manifest.versionCode, 19);
-  assert.equal(chosen.sourceLabel, 'gh-proxy 实时节点');
+  assert.equal(chosen.manifest.version, '1.1.8');
+  assert.equal(chosen.manifest.versionCode, 18);
+  assert.equal(chosen.sourceLabel, 'jsDelivr 国内 CDN');
 });
 
 test('isThreadScrollAtBottom, evaluateVerticalPull, and prevPageLanding storage work cleanly', async () => {
@@ -2132,4 +2159,811 @@ test('parseToppedTopicIds & parseThreadListPayload detect multi-ID topped_topic,
   assert.equal(hotRanked.threads.some((t) => t.tid === 48028065), false);
   assert.equal(hotRanked.threads.some((t) => t.tid === 29182246), false);
   assert.equal(hotRanked.threads.some((t) => t.tid === 48143544), false);
+});
+
+function collectBbNodes(nodes: BbNode[]): BbNode[] {
+  const out: BbNode[] = [];
+  const walk = (list: BbNode[]) => {
+    for (const node of list) {
+      out.push(node);
+      if ('children' in node && Array.isArray(node.children)) {
+        walk(node.children);
+      } else if (node.type === 'list') {
+        for (const item of node.items) walk(item);
+      } else if (node.type === 'table') {
+        for (const row of node.rows) {
+          for (const cell of row) walk(cell.children);
+        }
+      }
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
+function assertNoLoneSurrogates(text: string): void {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      assert.ok(
+        next >= 0xdc00 && next <= 0xdfff,
+        `Found lone high surrogate at index ${i} in "${text}"`
+      );
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      assert.fail(`Found lone low surrogate at index ${i} in "${text}"`);
+    }
+  }
+  assert.doesNotThrow(() => encodeURIComponent(text));
+}
+
+function extractGroovyBlockBodyForTest(source: string, blockName: string): string | null {
+  const re = new RegExp(`\\b${blockName}\\s*\\{`, 'g');
+  const m = re.exec(source);
+  if (!m) return null;
+  const openBrace = m.index + m[0].length - 1;
+  let depth = 1;
+  let i = openBrace + 1;
+  while (i < source.length && depth > 0) {
+    const ch = source[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') depth -= 1;
+    i += 1;
+  }
+  return depth === 0 ? source.slice(openBrace + 1, i - 1) : null;
+}
+
+test('v1.5.0 extractApiError treats __MESSAGE[3]===200 success payloads as non-errors and extracts nested non-200 errors', () => {
+  // HTTP-style 200 success messages must NOT be misclassified as errors
+  assert.equal(
+    extractApiError({
+      data: {
+        __MESSAGE: { '0': '提示信息', '1': '发帖完毕', '3': 200, '6': 48123456 },
+      },
+    }),
+    null
+  );
+  assert.equal(
+    extractApiError({
+      data: {
+        __MESSAGE: { '0': '提示信息', '1': '操作成功', '3': '200' },
+      },
+    }),
+    null
+  );
+  assert.equal(
+    extractApiError({
+      data: {
+        __MESSAGE: { '0': '提示信息', '1': '已受理', '3': 200 },
+        tid: 48123456,
+      },
+    }),
+    null
+  );
+  assert.equal(
+    extractApiError({
+      data: {
+        __MESSAGE: { '0': '提示信息', '1': '已记录', '3': 200, '7': 89001122 },
+      },
+    }),
+    null
+  );
+
+  // Explicit failure hints must still be reported even when __MESSAGE['3'] === 200 or IDs are echoed
+  const intervalErr = extractApiError({
+    data: {
+      __MESSAGE: { '0': '提示信息', '1': '发帖间隔过短，请稍后再试', '3': 200, '6': 48123456 },
+    },
+  });
+  assert.ok(intervalErr);
+  assert.equal(intervalErr.isAuthError, false);
+  assert.ok(intervalErr.message.includes('间隔过短'));
+
+  // Non-200 __MESSAGE['3'] error codes and auth classification
+  const permErr = extractApiError({
+    data: {
+      __MESSAGE: { '0': '提示信息', '1': '你没有权限访问该版面', '3': 403 },
+    },
+  });
+  assert.ok(permErr);
+  assert.equal(permErr.code, 403);
+  assert.equal(permErr.isAuthError, false);
+  assert.equal(permErr.message, '你没有权限访问该版面');
+
+  const authMsgErr = extractApiError({
+    data: {
+      __MESSAGE: { '0': '提示信息', '1': '你必须先登录', '3': 2048 },
+    },
+  });
+  assert.ok(authMsgErr);
+  assert.equal(authMsgErr.code, 2048);
+  assert.equal(authMsgErr.isAuthError, true);
+
+  // Nested error objects, numeric error code extraction, and HTML entity decoding
+  const nestedCodeErr = extractApiError({
+    error: { '0': '39:版面不存在' },
+  });
+  assert.ok(nestedCodeErr);
+  assert.equal(nestedCodeErr.code, 39);
+  assert.equal(nestedCodeErr.isAuthError, false);
+  assert.equal(nestedCodeErr.message, '39:版面不存在');
+
+  const nestedAuthErr = extractApiError({
+    error: { '0': 14, '1': '登录已失效 &amp; 请重新登录' },
+  });
+  assert.ok(nestedAuthErr);
+  assert.equal(nestedAuthErr.code, 14);
+  assert.equal(nestedAuthErr.isAuthError, true);
+  assert.equal(nestedAuthErr.message, '登录已失效 & 请重新登录');
+
+  const topCodeErr = extractApiError({ code: 5, msg: '签名错误' });
+  assert.ok(topCodeErr);
+  assert.equal(topCodeErr.code, 5);
+  assert.equal(topCodeErr.message, '签名错误');
+
+  // Unrecognized __MESSAGE['1'] without success wording or business payload fails closed as error
+  const unknownMsgErr = extractApiError({
+    data: { __MESSAGE: { '1': '服务端返回未识别提示' } },
+  });
+  assert.ok(unknownMsgErr);
+  assert.equal(unknownMsgErr.message, '服务端返回未识别提示');
+});
+
+test('v1.5.0 parseBbCode & bbCodeToPlainPreview resist ReDoS on deeply nested and malformed inputs', () => {
+  const deepQuotes = `${'[quote]'.repeat(80)}核心正文${'[/quote]'.repeat(80)}`;
+  const unclosedBb = `${'[b][color=red][url=https://bbs.nga.cn/read.php?tid=1]'.repeat(1200)}尾部内容`;
+  const malformedHtml = `${'<span '.repeat(3000)}</span>安全尾部`;
+  const unclosedHtml = `${'<span '.repeat(3000)}未闭合尾部`;
+  const repeatedShortHeadings = `${'[h]'.repeat(3000)}普通文本`;
+  const repeatedReplyPrefixes = `${'Reply to [pid=1]Reply[/pid] Post by [uid=1]'.repeat(1500)}[/uid]`;
+
+  const start = performance.now();
+  const deepNodes = parseBbCode(deepQuotes);
+  const unclosedNodes = parseBbCode(unclosedBb);
+  const htmlNodes = parseBbCode(malformedHtml);
+  const unclosedHtmlNodes = parseBbCode(unclosedHtml);
+  const headingNodes = parseBbCode(repeatedShortHeadings);
+  const preview1 = bbCodeToPlainPreview(deepQuotes);
+  const preview2 = bbCodeToPlainPreview(repeatedReplyPrefixes);
+  const elapsedMs = performance.now() - start;
+
+  assert.ok(elapsedMs < 300, `Expected linear-time parsing (<300ms), took ${elapsedMs.toFixed(1)}ms`);
+  assert.ok(JSON.stringify(deepNodes).includes('核心正文'));
+  assert.ok(JSON.stringify(unclosedNodes).includes('尾部内容'));
+  assert.ok(JSON.stringify(htmlNodes).includes('安全尾部'));
+  assert.ok(JSON.stringify(unclosedHtmlNodes).includes('未闭合尾部'));
+  assert.ok(JSON.stringify(headingNodes).includes('普通文本'));
+  assert.equal(preview1, '');
+  assert.ok(preview2.length <= 121);
+});
+
+test('v1.5.0 parseBbCode & bbCodeToPlainPreview keep 1:1 index alignment with Turkish capital İ (U+0130)', () => {
+  const sample =
+    'İİİİstanbul ' +
+    '[code]<span class="red">exact_code</span>[/code] ' +
+    '[h]标题内容[/h] ' +
+    '[b]加粗文本[/b] ' +
+    '[table][tr][td]单元格1[/td][/tr][/table] ' +
+    '[list][*]列表项A[/list]';
+
+  const nodes = parseBbCode(sample);
+  const all = collectBbNodes(nodes);
+
+  const codeNode = all.find((n): n is Extract<BbNode, { type: 'code' }> => n.type === 'code');
+  assert.ok(codeNode);
+  assert.equal(codeNode.code, '<span class="red">exact_code</span>');
+
+  const headingNode = all.find((n): n is Extract<BbNode, { type: 'heading' }> => n.type === 'heading');
+  assert.ok(headingNode);
+  assert.equal(
+    headingNode.children.map((c) => (c.type === 'text' ? c.text : '')).join(''),
+    '标题内容'
+  );
+
+  const boldNode = all.find((n): n is Extract<BbNode, { type: 'bold' }> => n.type === 'bold');
+  assert.ok(boldNode);
+  assert.equal(
+    boldNode.children.map((c) => (c.type === 'text' ? c.text : '')).join(''),
+    '加粗文本'
+  );
+
+  const tableNode = all.find((n): n is Extract<BbNode, { type: 'table' }> => n.type === 'table');
+  assert.ok(tableNode);
+  assert.equal(
+    tableNode.rows[0]?.[0]?.children.map((c) => (c.type === 'text' ? c.text : '')).join(''),
+    '单元格1'
+  );
+
+  const listNode = all.find((n): n is Extract<BbNode, { type: 'list' }> => n.type === 'list');
+  assert.ok(listNode);
+  assert.equal(
+    listNode.items[0]?.map((c) => (c.type === 'text' ? c.text : '')).join(''),
+    '列表项A'
+  );
+
+  const preview = bbCodeToPlainPreview(
+    'İİİ前缀 [quote]被省略引用[/quote] [img]./mon_202612/06/a.jpg[/img] 正常尾文'
+  );
+  assert.equal(preview, 'İİİ前缀 [图片] 正常尾文');
+});
+
+test('v1.5.0 parseBbCode blocks placeholder/nonce spoofing and ignores reply headers inside [code]', () => {
+  const fakeTokens = '\uE000NGACODE_0\uE001 __NGA_CODE_0__ [replyheader]spoofed[/replyheader]';
+  const input = `${fakeTokens} [code]real_secret_code()[/code] <pre>[code]nested_code[/code]</pre>`;
+  const nodes = parseBbCode(input);
+  const all = collectBbNodes(nodes);
+
+  const textJoined = all
+    .filter((n): n is Extract<BbNode, { type: 'text' }> => n.type === 'text')
+    .map((n) => n.text)
+    .join('');
+  assert.ok(textJoined.includes('\uE000NGACODE_0\uE001'));
+  assert.ok(textJoined.includes('__NGA_CODE_0__'));
+  assert.ok(textJoined.includes('[replyheader]spoofed[/replyheader]'));
+  assert.equal(textJoined.includes('real_secret_code()'), false);
+
+  const codeNodes = all.filter((n): n is Extract<BbNode, { type: 'code' }> => n.type === 'code');
+  assert.ok(codeNodes.some((n) => n.code === 'real_secret_code()'));
+  assert.ok(JSON.stringify(nodes).includes('nested_code'));
+  // Ensure no internal random nonce leaked after restoring nested code blocks
+  const serializedWithoutFake = JSON.stringify(nodes).replaceAll('\uE000NGACODE_0\uE001', '');
+  assert.equal(serializedWithoutFake.includes('NGACODE_'), false);
+
+  // Reply header syntax inside [code] must remain literal code, never parsed as replyHeader
+  const codeReplyNodes = parseBbCode(
+    '[code][b]Reply to [pid=123,456,1]Reply[/pid] Post by [uid=789]Tester[/uid] (2026-12-01 12:00)[/b][/code]'
+  );
+  assert.equal(codeReplyNodes.length, 1);
+  assert.equal(codeReplyNodes[0]?.type, 'code');
+  assert.equal(
+    collectBbNodes(codeReplyNodes).some((n) => n.type === 'replyHeader'),
+    false
+  );
+});
+
+test('v1.5.0 parseBbCode blocks dangerous protocols (javascript:, data:, file:, traversal) while preserving safe links', () => {
+  const malicious = [
+    '[url=javascript:alert(1)]点击领奖[/url]',
+    '[url]javascript:alert(2)[/url]',
+    '[url=JaVaScRiPt:alert(3)]大小写绕过[/url]',
+    '[url=data:text/html,<script>alert(1)</script>]数据载荷[/url]',
+    '[url=file:///etc/passwd]本地文件[/url]',
+    '[url=/../etc/passwd]路径遍历[/url]',
+    '[url=/%2e%2e/secret]编码遍历[/url]',
+    '<a href="javascript:void(0)">HTML链接</a>',
+    '[img]javascript:alert(1)[/img]',
+    '[img]data:image/svg+xml;base64,PHN2Zz4=[/img]',
+    '[img]file:///sdcard/secret.png[/img]',
+    '[flash]javascript:alert(1)[/flash]',
+  ].join(' ');
+
+  const maliciousNodes = collectBbNodes(parseBbCode(malicious));
+  assert.equal(
+    maliciousNodes.some((n) => n.type === 'url'),
+    false,
+    'Dangerous protocols must never produce clickable url nodes'
+  );
+  assert.equal(
+    maliciousNodes.some((n) => n.type === 'img'),
+    false,
+    'Dangerous protocols must never produce img nodes'
+  );
+  const plainText = maliciousNodes
+    .filter((n): n is Extract<BbNode, { type: 'text' }> => n.type === 'text')
+    .map((n) => n.text)
+    .join(' ');
+  assert.ok(plainText.includes('点击领奖'));
+  assert.ok(plainText.includes('HTML链接'));
+
+  // Legitimate HTTPS & safe relative NGA links continue to render as url nodes
+  const safeNodes = collectBbNodes(
+    parseBbCode('[url=https://bbs.nga.cn/read.php?tid=48000001]官方贴[/url] [url=/read.php?tid=48000002]相对贴[/url]')
+  ).filter((n): n is Extract<BbNode, { type: 'url' }> => n.type === 'url');
+  assert.equal(safeNodes.length, 2);
+  assert.equal(safeNodes[0].href, 'https://bbs.nga.cn/read.php?tid=48000001');
+  assert.equal(safeNodes[1].href, '/read.php?tid=48000002');
+});
+
+test('v1.5.0 bbCodeToPlainPreview truncates surrogate-pair Emoji cleanly without lone surrogates', () => {
+  const emojiText = '测试😀😁😂😃😄😅😆';
+
+  const cut3 = bbCodeToPlainPreview(emojiText, 3);
+  assertNoLoneSurrogates(cut3);
+  assert.equal(cut3, '测试😀…');
+  assert.equal(Array.from(cut3).length, 4);
+
+  const cut5 = bbCodeToPlainPreview(emojiText, 5);
+  assertNoLoneSurrogates(cut5);
+  assert.equal(cut5, '测试😀😁😂…');
+  assert.equal(Array.from(cut5).length, 6);
+
+  const pureEmojiCut = bbCodeToPlainPreview('🚀🎉🔥🌟✨', 2);
+  assertNoLoneSurrogates(pureEmojiCut);
+  assert.equal(pureEmojiCut, '🚀🎉…');
+
+  const untouched = bbCodeToPlainPreview('😀😁', 5);
+  assertNoLoneSurrogates(untouched);
+  assert.equal(untouched, '😀😁');
+});
+
+test('v1.5.0 smiles.ts and normalizeBbColor block prototype-chain pollution lookups', () => {
+  const protoPayloads = [
+    'toString',
+    '__proto__',
+    'constructor',
+    'valueOf',
+    'hasOwnProperty',
+    '0:toString',
+    'ac:toString',
+    'ac:__proto__',
+    'ac:constructor',
+    'ac:valueOf',
+    '__proto__:toString',
+    'constructor:prototype',
+  ];
+  for (const code of protoPayloads) {
+    assert.equal(resolveNgaSmileUrl(code), null, `Expected null smile for "${code}"`);
+  }
+
+  const nodes = collectBbNodes(
+    parseBbCode('[s:toString][s:__proto__][s:ac:toString][s:ac:constructor][s:__proto__:foo]')
+  );
+  assert.equal(
+    nodes.some((n) => n.type === 'smile'),
+    false
+  );
+
+  assert.equal(normalizeBbColor('toString'), '#C0392B');
+  assert.equal(normalizeBbColor('__proto__'), '#C0392B');
+  assert.equal(normalizeBbColor('constructor'), '#C0392B');
+});
+
+test('v1.5.0 decodeNgaBuffer honors explicit UTF-8 Content-Type and decodes GB18030 without mojibake', () => {
+  // Explicit UTF-8 header must stay UTF-8 even if payload mentions "encode":"gbk"
+  const utf8Text = '{"data":{"title":"艾泽拉斯议事厅 😀 简体中文"},"encode":"gbk"}';
+  const utf8Bytes = Buffer.from(utf8Text, 'utf8');
+  const utf8Ab = utf8Bytes.buffer.slice(utf8Bytes.byteOffset, utf8Bytes.byteOffset + utf8Bytes.byteLength);
+  assert.equal(decodeNgaBuffer(utf8Ab, 'application/json; charset=UTF-8'), utf8Text);
+  assert.equal(decodeNgaBuffer(utf8Ab, 'text/javascript; charset="utf-8"'), utf8Text);
+  // Without Content-Type, valid UTF-8 stays UTF-8
+  assert.equal(decodeNgaBuffer(utf8Ab, null), utf8Text);
+
+  // Explicit GB18030 / GBK header and headerless GB18030 fallback decode cleanly without U+FFFD
+  const gbText = 'window.script_muti_get_var_store={"data":{"msg":"编码校验：无乱码测试！"},"encode":"gbk"};';
+  const gbBytes = encodeGb18030(gbText);
+  const gbAb = new Uint8Array(gbBytes).buffer;
+  const decodedExplicit = decodeNgaBuffer(gbAb, 'text/javascript; charset=GB18030');
+  assert.equal(decodedExplicit, gbText);
+  assert.equal(decodedExplicit.includes('\uFFFD'), false);
+
+  const decodedAuto = decodeNgaBuffer(gbAb, '');
+  assert.equal(decodedAuto, gbText);
+  assert.equal(decodedAuto.includes('\uFFFD'), false);
+});
+
+test('v1.5.0 parseSearchBoardsPayload shapes and computeHasMorePages boundary conditions', () => {
+  // 1. Flat numeric-keyed dictionary
+  const flatBoards = parseSearchBoardsPayload({
+    data: {
+      '0': { fid: 7, name: '艾泽拉斯议事厅 &amp; 综合' },
+      '1': { fid: 854, name: '鸣潮', info: '开放世界 &amp; 攻略' },
+      '2': { fid: 999, name: '' }, // invalid empty name filtered
+    },
+  });
+  assert.equal(flatBoards.length, 2);
+  assert.equal(flatBoards[0].fid, '7');
+  assert.equal(flatBoards[0].name, '艾泽拉斯议事厅 & 综合');
+  assert.equal(flatBoards[1].info, '开放世界 & 攻略');
+
+  // 2. Nested array under data['0'] including stid-only collection board
+  const nestedBoards = parseSearchBoardsPayload({
+    data: {
+      '0': [
+        { fid: 7, name: '议事厅' },
+        { stid: 39827852, name: '考研讨论' },
+      ],
+    },
+  });
+  assert.equal(nestedBoards.length, 2);
+  assert.equal(nestedBoards[1].fid, '0');
+  assert.equal(nestedBoards[1].stid, '39827852');
+
+  // 3. data.__F single board object
+  const singleF = parseSearchBoardsPayload({
+    data: { __F: { fid: -7, name: '网事杂谈' } },
+  });
+  assert.equal(singleF.length, 1);
+  assert.equal(singleF[0].fid, '-7');
+  assert.equal(singleF[0].name, '网事杂谈');
+
+  // computeHasMorePages boundaries:
+  // Omitted cross-page total on page 2+ (totalRows === receivedCount <= perPage)
+  assert.equal(computeHasMorePages(35, 35, 2, 35), true);
+  assert.equal(computeHasMorePages(18, 35, 2, 18), true);
+  assert.equal(computeHasMorePages(5, 35, 2, 5), false);
+  // Unknown / negative totalRows
+  assert.equal(computeHasMorePages(20, 35, 1, 0), true);
+  assert.equal(computeHasMorePages(20, 35, 2, -1), true);
+  assert.equal(computeHasMorePages(5, 35, 2, 0), false);
+  // Exact boundary with known totalRows
+  assert.equal(computeHasMorePages(35, 35, 2, 70), false);
+  assert.equal(computeHasMorePages(35, 35, 2, 71), true);
+  // Zero newly deduplicated items halts pagination
+  assert.equal(computeHasMorePages(35, 35, 2, 500, 0), false);
+});
+
+test('v1.5.0 updater enforces strict official 2-segment release URLs, 64-hex SHA-256, and official authority', () => {
+  const validUrl =
+    'https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.5.0/nga-mobile-app-v1.5.0.apk';
+  assert.equal(isValidOfficialReleaseUrl(validUrl), true);
+  assert.equal(isValidApkFileName('nga-mobile-app-v1.5.0.apk'), true);
+
+  // Reject query, hash, traversal, extra/missing path segments, third-party domains, http, port, userinfo, non-apk
+  const rejectedUrls = [
+    `${validUrl}?download=1`,
+    `${validUrl}#latest`,
+    'https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.5.0/../v1.4.0/app.apk',
+    'https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.5.0/%2e%2e/app.apk',
+    'https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.5.0/sub/app.apk',
+    'https://github.com/xy714490423-creator/nga-mobile-app/releases/download/nga-mobile-app-v1.5.0.apk',
+    'https://evil.example.com/xy714490423-creator/nga-mobile-app/releases/download/v1.5.0/app.apk',
+    'https://github.com/other-owner/nga-mobile-app/releases/download/v1.5.0/app.apk',
+    'http://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.5.0/app.apk',
+    'https://github.com:8443/xy714490423-creator/nga-mobile-app/releases/download/v1.5.0/app.apk',
+    'https://user:pass@github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.5.0/app.apk',
+    'https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v1.5.0/app.zip',
+  ];
+  for (const badUrl of rejectedUrls) {
+    assert.equal(isValidOfficialReleaseUrl(badUrl), false, `Should reject release URL: ${badUrl}`);
+    assert.equal(buildAcceleratedUrl(badUrl, 'ghproxy_org'), '');
+  }
+
+  // Mirror prefix & private/local host validation
+  assert.equal(normalizeMirrorPrefix('http://mirror.example.com'), '');
+  assert.equal(normalizeMirrorPrefix('javascript:alert(1)'), '');
+  assert.equal(normalizeMirrorPrefix('https://127.0.0.1/'), '');
+  assert.equal(normalizeMirrorPrefix('https://192.168.1.10/'), '');
+  assert.equal(normalizeMirrorPrefix('https://mirror.example.com/?a=1'), '');
+  assert.equal(normalizeMirrorPrefix('https://fc-mirror.example.com'), 'https://fc-mirror.example.com/');
+  assert.equal(isPrivateOrLocalHostname('fc-mirror.example.com'), false);
+  assert.equal(isPrivateOrLocalHostname('198.18.0.1'), false);
+  assert.equal(isPrivateOrLocalHostname('::ffff:127.0.0.1'), true);
+  assert.equal(isPrivateOrLocalHostname('2130706433'), true);
+  assert.equal(isValidHttpsUrl('https://cdn.example.com/app.apk'), true);
+  assert.equal(isValidHttpsUrl('http://cdn.example.com/app.apk'), false);
+
+  // Strict 64-hex SHA-256 validation
+  const shaOfficial = 'a'.repeat(64);
+  const shaRogue = 'b'.repeat(64);
+  assert.equal(isValidSha256(shaOfficial), true);
+  assert.equal(isValidSha256(''), false);
+  assert.equal(isValidSha256(undefined), false);
+  assert.equal(isValidSha256('a'.repeat(63)), false);
+  assert.equal(isValidSha256('a'.repeat(65)), false);
+  assert.equal(isValidSha256('g'.repeat(64)), false);
+
+  assert.equal(
+    parseManifestPayload({
+      version: '1.5.0',
+      versionCode: 25,
+      apkName: 'nga-mobile-app-v1.5.0.apk',
+      sha256: 'not-a-valid-sha',
+      githubUrl: validUrl,
+    }),
+    null
+  );
+
+  // Mirror-only candidate missing SHA-256 must be rejected (returns null)
+  assert.equal(
+    pickNewestManifestCandidate([
+      {
+        sourceLabel: '自定义镜像',
+        sourceKind: 'custom_mirror',
+        trust: 'mirror',
+        manifest: {
+          version: '1.5.0',
+          versionCode: 25,
+          tag: 'v1.5.0',
+          apkName: 'nga-mobile-app-v1.5.0.apk',
+          githubUrl: validUrl,
+        },
+      },
+    ]),
+    null
+  );
+
+  // Official release payload parses anchored SHA-256 and rejects drafts
+  const ghParsed = parseGitHubReleasePayload({
+    tag_name: 'v1.5.0',
+    draft: false,
+    body: `更新日志\n\nSHA-256: \`${shaOfficial}\``,
+    assets: [{ name: 'nga-mobile-app-v1.5.0.apk', size: 42000000, browser_download_url: validUrl }],
+  });
+  assert.ok(ghParsed);
+  assert.equal(ghParsed.sha256, shaOfficial.toUpperCase());
+  assert.equal(
+    parseGitHubReleasePayload({
+      tag_name: 'v1.5.0',
+      draft: true,
+      assets: [{ name: 'nga-mobile-app-v1.5.0.apk', browser_download_url: validUrl }],
+    }),
+    null
+  );
+
+  // Rogue mirror spoofing higher version 9.9.9 must NEVER hijack official source (even when official lacks SHA-256)
+  const rogueUrl =
+    'https://github.com/xy714490423-creator/nga-mobile-app/releases/download/v9.9.9/nga-mobile-app-v9.9.9.apk';
+  const officialBeatsRogue = pickNewestManifestCandidate([
+    {
+      sourceLabel: 'GitHub 官方 Raw',
+      sourceKind: 'github_raw',
+      trust: 'official',
+      manifest: {
+        version: '1.5.0',
+        versionCode: 25,
+        tag: 'v1.5.0',
+        apkName: 'nga-mobile-app-v1.5.0.apk',
+        sha256: shaOfficial.toUpperCase(),
+        githubUrl: validUrl,
+      },
+    },
+    {
+      sourceLabel: '恶意加速代理',
+      sourceKind: 'custom_mirror',
+      trust: 'mirror',
+      manifest: {
+        version: '9.9.9',
+        versionCode: 9999,
+        tag: 'v9.9.9',
+        apkName: 'nga-mobile-app-v9.9.9.apk',
+        sha256: shaRogue.toUpperCase(),
+        githubUrl: rogueUrl,
+      },
+    },
+  ]);
+  assert.ok(officialBeatsRogue);
+  assert.equal(officialBeatsRogue.manifest.version, '1.5.0');
+  assert.equal(officialBeatsRogue.manifest.sha256, shaOfficial.toUpperCase());
+
+  // Even when official source lacks SHA-256, rogue mirror 9.9.9 still cannot hijack official 1.5.0;
+  // only >=2 mirrors matching official version+URL+SHA-256 may enrich official's missing SHA-256
+  const officialNoShaEnriched = pickNewestManifestCandidate([
+    {
+      sourceLabel: 'GitHub 官方 API',
+      sourceKind: 'github_api',
+      trust: 'official',
+      manifest: {
+        version: '1.5.0',
+        versionCode: 0,
+        tag: 'v1.5.0',
+        apkName: 'nga-mobile-app-v1.5.0.apk',
+        githubUrl: validUrl,
+      },
+    },
+    {
+      sourceLabel: '恶意加速代理',
+      sourceKind: 'custom_mirror',
+      trust: 'mirror',
+      manifest: {
+        version: '9.9.9',
+        versionCode: 9999,
+        tag: 'v9.9.9',
+        apkName: 'nga-mobile-app-v9.9.9.apk',
+        sha256: shaRogue.toUpperCase(),
+        githubUrl: rogueUrl,
+      },
+    },
+    {
+      sourceLabel: 'gh-proxy 实时节点',
+      sourceKind: 'mirror',
+      trust: 'mirror',
+      manifest: {
+        version: '1.5.0',
+        versionCode: 25,
+        tag: 'v1.5.0',
+        apkName: 'nga-mobile-app-v1.5.0.apk',
+        sha256: shaOfficial.toUpperCase(),
+        githubUrl: validUrl,
+      },
+    },
+    {
+      sourceLabel: '香港实时加速节点',
+      sourceKind: 'mirror',
+      trust: 'mirror',
+      manifest: {
+        version: '1.5.0',
+        versionCode: 25,
+        tag: 'v1.5.0',
+        apkName: 'nga-mobile-app-v1.5.0.apk',
+        sha256: shaOfficial.toUpperCase(),
+        githubUrl: validUrl,
+      },
+    },
+  ]);
+  assert.ok(officialNoShaEnriched);
+  assert.equal(officialNoShaEnriched.manifest.version, '1.5.0');
+  assert.equal(officialNoShaEnriched.manifest.versionCode, 25);
+  assert.equal(officialNoShaEnriched.manifest.sha256, shaOfficial.toUpperCase());
+
+  // When official sources are unreachable, mirror consensus quorum still defeats a lone rogue high-version mirror
+  const quorumWinner = pickNewestManifestCandidate([
+    {
+      sourceLabel: 'gh-proxy 实时节点',
+      sourceKind: 'mirror',
+      trust: 'mirror',
+      manifest: {
+        version: '1.5.0',
+        versionCode: 25,
+        tag: 'v1.5.0',
+        apkName: 'nga-mobile-app-v1.5.0.apk',
+        sha256: shaOfficial.toUpperCase(),
+        githubUrl: validUrl,
+      },
+    },
+    {
+      sourceLabel: '香港实时加速节点',
+      sourceKind: 'mirror',
+      trust: 'mirror',
+      manifest: {
+        version: '1.5.0',
+        versionCode: 25,
+        tag: 'v1.5.0',
+        apkName: 'nga-mobile-app-v1.5.0.apk',
+        sha256: shaOfficial.toUpperCase(),
+        githubUrl: validUrl,
+      },
+    },
+    {
+      sourceLabel: '恶意节点',
+      sourceKind: 'custom_mirror',
+      trust: 'mirror',
+      manifest: {
+        version: '9.9.9',
+        versionCode: 9999,
+        tag: 'v9.9.9',
+        apkName: 'nga-mobile-app-v9.9.9.apk',
+        sha256: shaRogue.toUpperCase(),
+        githubUrl: rogueUrl,
+      },
+    },
+  ]);
+  assert.ok(quorumWinner);
+  assert.equal(quorumWinner.manifest.version, '1.5.0');
+
+  // SemVer 2.0.0 pre-release precedence
+  assert.equal(compareSemver('1.5.0', '1.5.0-beta.1'), 1);
+  assert.equal(compareSemver('1.5.0-beta.2', '1.5.0-beta.1'), 1);
+});
+
+test('v1.5.0 scripts/configure-android-signing.js configures release signing without touching debug and writes strict network security config', () => {
+  const candidateScriptPaths = [
+    path.resolve(__dirname, '..', '..', 'scripts', 'configure-android-signing.js'),
+    path.resolve(__dirname, '..', 'scripts', 'configure-android-signing.js'),
+  ];
+  const scriptPath = candidateScriptPaths.find((p) => fs.existsSync(p));
+  assert.ok(scriptPath, `Expected configure-android-signing.js in ${candidateScriptPaths.join(', ')}`);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nga-signing-regression-'));
+  try {
+    const appDir = path.join(tmpDir, 'android', 'app');
+    const mainDir = path.join(appDir, 'src', 'main');
+    fs.mkdirSync(mainDir, { recursive: true });
+
+    const gradlePath = path.join(appDir, 'build.gradle');
+    const manifestPath = path.join(mainDir, 'AndroidManifest.xml');
+
+    // Typical Expo prebuild build.gradle (plus comment/string decoys containing braces & "release {")
+    const prebuildGradle = `
+apply plugin: "com.android.application"
+
+// Decoy comment: release { signingConfig signingConfigs.debug }
+android {
+    compileSdk 35
+    defaultConfig {
+        applicationId "com.nga.mobileapp"
+        resValue "string", "decoy", "release { signingConfig signingConfigs.debug }"
+    }
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
+        release {
+            // Expo prebuild defaults release to signingConfigs.debug
+            signingConfig signingConfigs.debug
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
+        }
+    }
+}
+`;
+    const prebuildManifest = `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application
+    android:name=".MainApplication"
+    android:label="@string/app_name"
+    android:allowBackup="true"
+    android:usesCleartextTraffic="true">
+    <activity android:name=".MainActivity" android:exported="true" />
+  </application>
+</manifest>
+`;
+
+    fs.writeFileSync(gradlePath, prebuildGradle, 'utf8');
+    fs.writeFileSync(manifestPath, prebuildManifest, 'utf8');
+
+    const mockEnv = {
+      ...process.env,
+      ANDROID_KEYSTORE_PASSWORD: 'mock-store-password',
+      ANDROID_KEY_ALIAS: 'mock-release-alias',
+      ANDROID_KEY_PASSWORD: 'mock-key-password',
+    };
+
+    // Execute once and re-run a second time to verify idempotency
+    execFileSync(process.execPath, [scriptPath], {
+      cwd: tmpDir,
+      env: mockEnv,
+      encoding: 'utf8',
+    });
+    execFileSync(process.execPath, [scriptPath], {
+      cwd: tmpDir,
+      env: mockEnv,
+      encoding: 'utf8',
+    });
+
+    const updatedGradle = fs.readFileSync(gradlePath, 'utf8');
+    const androidBody = extractGroovyBlockBodyForTest(updatedGradle, 'android');
+    assert.ok(androidBody, 'Expected android block');
+
+    const signingConfigsBody = extractGroovyBlockBodyForTest(androidBody, 'signingConfigs');
+    assert.ok(signingConfigsBody, 'Expected signingConfigs block');
+    const signingReleaseBody = extractGroovyBlockBodyForTest(signingConfigsBody, 'release');
+    assert.ok(signingReleaseBody, 'Expected signingConfigs.release block');
+    assert.ok(signingReleaseBody.includes('storeFile file("release.keystore")'));
+    assert.ok(signingReleaseBody.includes('ANDROID_KEYSTORE_PASSWORD'));
+    assert.ok(signingReleaseBody.includes('ANDROID_KEY_ALIAS'));
+    assert.ok(signingReleaseBody.includes('ANDROID_KEY_PASSWORD'));
+
+    const buildTypesBody = extractGroovyBlockBodyForTest(androidBody, 'buildTypes');
+    assert.ok(buildTypesBody, 'Expected buildTypes block');
+
+    const buildDebugBody = extractGroovyBlockBodyForTest(buildTypesBody, 'debug');
+    assert.ok(buildDebugBody, 'Expected buildTypes.debug block');
+    assert.match(buildDebugBody, /signingConfig\s+signingConfigs\.debug\b/);
+    assert.doesNotMatch(buildDebugBody, /signingConfig\s+signingConfigs\.release\b/);
+
+    const buildReleaseBody = extractGroovyBlockBodyForTest(buildTypesBody, 'release');
+    assert.ok(buildReleaseBody, 'Expected buildTypes.release block');
+    assert.match(buildReleaseBody, /signingConfig\s+signingConfigs\.release\b/);
+    assert.doesNotMatch(buildReleaseBody, /signingConfig\s+signingConfigs\.debug\b/);
+
+    // Verify generated network_security_config.xml
+    const netSecPath = path.join(mainDir, 'res', 'xml', 'network_security_config.xml');
+    assert.equal(fs.existsSync(netSecPath), true, 'Expected network_security_config.xml to be created');
+    const netSecXml = fs.readFileSync(netSecPath, 'utf8');
+    assert.ok(netSecXml.includes('<base-config cleartextTrafficPermitted="false" />'));
+    assert.ok(netSecXml.includes('<domain-config cleartextTrafficPermitted="true">'));
+    for (const loopbackHost of ['localhost', '127.0.0.1', '::1', '10.0.2.2']) {
+      assert.ok(
+        netSecXml.includes(`<domain includeSubdomains="false">${loopbackHost}</domain>`),
+        `Expected loopback allowlist entry for ${loopbackHost}`
+      );
+    }
+
+    // Verify AndroidManifest.xml security attributes
+    const updatedManifest = fs.readFileSync(manifestPath, 'utf8');
+    assert.ok(updatedManifest.includes('android:allowBackup="false"'));
+    assert.ok(updatedManifest.includes('android:networkSecurityConfig="@xml/network_security_config"'));
+    assert.equal(/android:usesCleartextTraffic\s*=\s*"true"/i.test(updatedManifest), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

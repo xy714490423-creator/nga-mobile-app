@@ -16,7 +16,7 @@ interface BoardIconProps {
   tilePadding?: number;
 }
 
-export function BoardIcon({
+export const BoardIcon = React.memo(function BoardIcon({
   fid,
   stid,
   icon,
@@ -31,12 +31,18 @@ export function BoardIcon({
     [fid, stid, icon]
   );
   const candidatesKey = candidates.join('|');
-  const [attemptIdx, setAttemptIdx] = useState(0);
+  const [attemptState, setAttemptState] = useState<{ key: string; idx: number }>({
+    key: candidatesKey,
+    idx: 0,
+  });
 
   useEffect(() => {
-    setAttemptIdx(0);
+    setAttemptState((prev) =>
+      prev.key === candidatesKey ? prev : { key: candidatesKey, idx: 0 }
+    );
   }, [candidatesKey]);
 
+  const attemptIdx = attemptState.key === candidatesKey ? attemptState.idx : 0;
   const activeUri = candidates[attemptIdx];
   const radius = variant === 'circle' ? size / 2 : borderRadius;
   const imgSize = variant === 'tile' ? Math.max(16, size - tilePadding * 2) : size;
@@ -97,7 +103,11 @@ export function BoardIcon({
           cachePolicy="memory-disk"
           transition={120}
           onError={() => {
-            setAttemptIdx((prev) => prev + 1);
+            setAttemptState((prev) => {
+              const current = prev.key === candidatesKey ? prev.idx : 0;
+              const nextIdx = current + 1 < candidates.length ? current + 1 : candidates.length;
+              return { key: candidatesKey, idx: nextIdx };
+            });
           }}
         />
       ) : (
@@ -109,7 +119,7 @@ export function BoardIcon({
       )}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   wrap: {

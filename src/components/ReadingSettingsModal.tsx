@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Modal,
   PanResponder,
@@ -22,13 +22,19 @@ import {
 } from '../constants/ngaTheme';
 import { ANDROID_SAFE_TEXT_PROPS } from '../constants/textSafety';
 import { useApp } from '../context/AppContext';
-import { getSystemBrightness } from '../../modules/nga-native-tools';
+import {
+  getSystemBrightness,
+  setAppBrightness as setNativeAppBrightness,
+} from '../../modules/nga-native-tools';
 import { GlassSurface } from './GlassSurface';
 
 interface ReadingSettingsModalProps {
   visible: boolean;
   onClose: () => void;
 }
+
+const BRIGHTNESS_SYNC_DEBOUNCE_MS = 220;
+const NATIVE_PREVIEW_THROTTLE_MS = 32;
 
 export function ReadingSettingsModal({ visible, onClose }: ReadingSettingsModalProps) {
   const insets = useSafeAreaInsets();
@@ -46,39 +52,141 @@ export function ReadingSettingsModal({ visible, onClose }: ReadingSettingsModalP
 
   const [systemBrightnessHint, setSystemBrightnessHint] = useState(0.5);
   const [liveBrightness, setLiveBrightness] = useState<number>(appBrightness ?? 0.5);
+  const [localCustomBrightness, setLocalCustomBrightness] = useState<boolean>(
+    appBrightness !== null
+  );
+
+  const isDraggingRef = useRef(false);
+  const userInteractedRef = useRef(false);
+  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingBrightnessRef = useRef<number | null>(null);
+  const lastNativePreviewAtRef = useRef(0);
+  const setAppBrightnessRef = useRef(setAppBrightness);
+  setAppBrightnessRef.current = setAppBrightness;
+
+  const flushPendingBrightness = useCallback(() => {
+    if (syncTimerRef.current) {
+      clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    if (pendingBrightnessRef.current !== null) {
+      const target = pendingBrightnessRef.current;
+      pendingBrightnessRef.current = null;
+      setAppBrightnessRef.current(target).catch(() => undefined);
+    }
+  }, []);
 
   useEffect(() => {
-    if (!visible) return;
+    return () => {
+      flushPendingBrightness();
+    };
+  }, [flushPendingBrightness]);
+
+  useEffect(() => {
+    if (!visible) {
+      flushPendingBrightness();
+      userInteractedRef.current = false;
+      isDraggingRef.current = false;
+      return;
+    }
+    let cancelled = false;
     if (appBrightness !== null) {
-      setLiveBrightness(appBrightness);
+      if (!isDraggingRef.current && pendingBrightnessRef.current === null) {
+        setLiveBrightness(appBrightness);
+        setLocalCustomBrightness(true);
+      }
     } else {
+      if (!userInteractedRef.current && !isDraggingRef.current) {
+        setLocalCustomBrightness(false);
+      }
       getSystemBrightness()
         .then((val) => {
+          if (cancelled || userInteractedRef.current || isDraggingRef.current) return;
           setSystemBrightnessHint(val);
           setLiveBrightness(val);
         })
         .catch(() => undefined);
     }
-  }, [visible, appBrightness]);
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, appBrightness, flushPendingBrightness]);
 
-  const followSystem = appBrightness === null;
-  const displayBrightness = followSystem ? liveBrightness : appBrightness;
+  const followSystem = !localCustomBrightness;
+  const displayBrightness = liveBrightness;
 
-  const handleBrightnessChange = (next: number) => {
+  const scheduleContextBrightnessSync = useCallback((safe: number) => {
+    pendingBrightnessRef.current = safe;
+    if (syncTimerRef.current) {
+      clearTimeout(syncTimerRef.current);
+    }
+    syncTimerRef.current = setTimeout(() => {
+      syncTimerRef.current = null;
+      const target = pendingBrightnessRef.current;
+      pendingBrightnessRef.current = null;
+      if (target !== null) {
+        setAppBrightnessRef.current(target).catch(() => undefined);
+      }
+    }, BRIGHTNESS_SYNC_DEBOUNCE_MS);
+  }, []);
+
+  const handleBrightnessDrag = useCallback(
+    (next: number) => {
+      const safe = clampAppBrightness(next);
+      isDraggingRef.current = true;
+      userInteractedRef.current = true;
+      setLocalCustomBrightness(true);
+      setLiveBrightness(safe);
+
+      // Apply smooth native window brightness preview without 60Hz root AppContext re-renders
+      const now = Date.now();
+      if (now - lastNativePreviewAtRef.current >= NATIVE_PREVIEW_THROTTLE_MS) {
+        lastNativePreviewAtRef.current = now;
+        setNativeAppBrightness(safe).catch(() => undefined);
+      }
+      scheduleContextBrightnessSync(safe);
+    },
+    [scheduleContextBrightnessSync]
+  );
+
+  const handleBrightnessCommit = useCallback((next: number) => {
     const safe = clampAppBrightness(next);
+    isDraggingRef.current = false;
+    userInteractedRef.current = true;
+    setLocalCustomBrightness(true);
     setLiveBrightness(safe);
-    setAppBrightness(safe).catch(() => undefined);
-  };
+    if (syncTimerRef.current) {
+      clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    pendingBrightnessRef.current = null;
+    setAppBrightnessRef.current(safe).catch(() => undefined);
+  }, []);
 
   const handleToggleFollowSystem = (nextFollow: boolean) => {
+    userInteractedRef.current = true;
+    isDraggingRef.current = false;
+    if (syncTimerRef.current) {
+      clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    pendingBrightnessRef.current = null;
+
     if (nextFollow) {
+      setLocalCustomBrightness(false);
       setAppBrightness(null).catch(() => undefined);
     } else {
       const target = clampAppBrightness(liveBrightness || systemBrightnessHint || 0.5);
+      setLocalCustomBrightness(true);
       setLiveBrightness(target);
       setAppBrightness(target).catch(() => undefined);
     }
   };
+
+  const handleRequestClose = useCallback(() => {
+    flushPendingBrightness();
+    onClose();
+  }, [flushPendingBrightness, onClose]);
 
   return (
     <Modal
@@ -86,13 +194,11 @@ export function ReadingSettingsModal({ visible, onClose }: ReadingSettingsModalP
       transparent
       animationType="slide"
       statusBarTranslucent
-      onRequestClose={onClose}
+      onRequestClose={handleRequestClose}
     >
-      <Pressable style={styles.backdrop} onPress={onClose}>
-        <Pressable
-          onPress={() => undefined}
-          style={[styles.sheetHost, { paddingBottom: Math.max(16, insets.bottom + 10) }]}
-        >
+      <View style={styles.backdrop}>
+        <Pressable style={StyleSheet.absoluteFill} onPress={handleRequestClose} />
+        <View style={[styles.sheetHost, { paddingBottom: Math.max(16, insets.bottom + 10) }]}>
           <GlassSurface variant="floating" borderRadius={26} contentStyle={styles.sheetInner}>
             {/* Header */}
             <View style={styles.headerRow}>
@@ -109,7 +215,7 @@ export function ReadingSettingsModal({ visible, onClose }: ReadingSettingsModalP
                   </Text>
                 </View>
               </View>
-              <Pressable onPress={onClose} hitSlop={10} style={styles.closeBtn}>
+              <Pressable onPress={handleRequestClose} hitSlop={10} style={styles.closeBtn}>
                 <Ionicons name="close" size={20} color={palette.textSecondary} />
               </Pressable>
             </View>
@@ -195,7 +301,8 @@ export function ReadingSettingsModal({ visible, onClose }: ReadingSettingsModalP
               <BrightnessSlider
                 value={displayBrightness}
                 dimmed={followSystem}
-                onChange={handleBrightnessChange}
+                onDragChange={handleBrightnessDrag}
+                onCommit={handleBrightnessCommit}
               />
 
               <View style={styles.hintRow}>
@@ -265,8 +372,8 @@ export function ReadingSettingsModal({ visible, onClose }: ReadingSettingsModalP
               </View>
             </View>
           </GlassSurface>
-        </Pressable>
-      </Pressable>
+        </View>
+      </View>
     </Modal>
   );
 }
@@ -274,34 +381,44 @@ export function ReadingSettingsModal({ visible, onClose }: ReadingSettingsModalP
 function BrightnessSlider({
   value,
   dimmed,
-  onChange,
+  onDragChange,
+  onCommit,
 }: {
   value: number;
   dimmed: boolean;
-  onChange: (next: number) => void;
+  onDragChange: (next: number) => void;
+  onCommit: (next: number) => void;
 }) {
   const { palette } = useApp();
   const trackRef = useRef<React.ComponentRef<typeof View> | null>(null);
-  const trackMetricsRef = useRef<{ pageX: number; width: number }>({ pageX: 0, width: 220 });
-  const onChangeRef = useRef(onChange);
-  onChangeRef.current = onChange;
+  const trackMetricsRef = useRef<{ pageX: number; width: number; measured: boolean }>({
+    pageX: 0,
+    width: 0,
+    measured: false,
+  });
+  const lastValRef = useRef(value);
+  lastValRef.current = value;
+  const onDragChangeRef = useRef(onDragChange);
+  onDragChangeRef.current = onDragChange;
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
 
-  const measureTrack = (cb?: () => void) => {
+  const measureTrack = useCallback((cb?: () => void) => {
     trackRef.current?.measureInWindow((x, _y, width) => {
-      if (width > 10) {
-        trackMetricsRef.current = { pageX: x, width };
+      if (Number.isFinite(x) && Number.isFinite(width) && width > 10) {
+        trackMetricsRef.current = { pageX: x, width, measured: true };
       }
       cb?.();
     });
-  };
+  }, []);
 
-  const updateFromPageX = (pageX: number) => {
-    const { pageX: startX, width } = trackMetricsRef.current;
-    if (width <= 0) return;
+  const computeBrightnessFromPageX = useCallback((pageX: number): number | null => {
+    const { pageX: startX, width, measured } = trackMetricsRef.current;
+    if (!measured || width <= 10) return null;
     const ratio = Math.max(0, Math.min(1, (pageX - startX) / width));
     const next = MIN_APP_BRIGHTNESS + ratio * (MAX_APP_BRIGHTNESS - MIN_APP_BRIGHTNESS);
-    onChangeRef.current(clampAppBrightness(next));
-  };
+    return clampAppBrightness(next);
+  }, []);
 
   const panResponder = useRef(
     PanResponder.create({
@@ -310,10 +427,44 @@ function BrightnessSlider({
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: (e) => {
         const px = e.nativeEvent.pageX;
-        measureTrack(() => updateFromPageX(px));
+        const locX = e.nativeEvent.locationX;
+        const m = trackMetricsRef.current;
+        // Derive track origin synchronously on first touch if measureInWindow hasn't landed yet
+        if (!m.measured && m.width > 10 && Number.isFinite(px) && Number.isFinite(locX)) {
+          trackMetricsRef.current = {
+            pageX: px - locX,
+            width: m.width,
+            measured: true,
+          };
+        }
+        const immediate = computeBrightnessFromPageX(px);
+        if (immediate !== null) {
+          lastValRef.current = immediate;
+          onDragChangeRef.current(immediate);
+        } else {
+          measureTrack(() => {
+            const val = computeBrightnessFromPageX(px);
+            if (val !== null) {
+              lastValRef.current = val;
+              onDragChangeRef.current(val);
+            }
+          });
+        }
       },
       onPanResponderMove: (e) => {
-        updateFromPageX(e.nativeEvent.pageX);
+        const val = computeBrightnessFromPageX(e.nativeEvent.pageX);
+        if (val !== null) {
+          lastValRef.current = val;
+          onDragChangeRef.current(val);
+        }
+      },
+      onPanResponderRelease: (e) => {
+        const val = computeBrightnessFromPageX(e.nativeEvent.pageX) ?? lastValRef.current;
+        lastValRef.current = val;
+        onCommitRef.current(val);
+      },
+      onPanResponderTerminate: () => {
+        onCommitRef.current(lastValRef.current);
       },
     })
   ).current;
@@ -326,7 +477,7 @@ function BrightnessSlider({
   return (
     <View style={[styles.sliderRow, dimmed ? { opacity: 0.72 } : null]}>
       <Pressable
-        onPress={() => onChange(clampAppBrightness(value - 0.08))}
+        onPress={() => onCommit(clampAppBrightness(value - 0.08))}
         hitSlop={8}
         style={[
           styles.stepBtn,
@@ -340,7 +491,14 @@ function BrightnessSlider({
         ref={trackRef}
         collapsable={false}
         style={styles.trackTouchArea}
-        onLayout={() => measureTrack()}
+        onLayout={(e) => {
+          const layoutW = e.nativeEvent.layout.width;
+          if (layoutW > 10) {
+            trackMetricsRef.current.width = layoutW;
+          }
+          measureTrack();
+          requestAnimationFrame(() => measureTrack());
+        }}
         {...panResponder.panHandlers}
       >
         <View pointerEvents="none" style={[styles.track, { backgroundColor: palette.surfaceAlt }]}>
@@ -369,7 +527,7 @@ function BrightnessSlider({
       </View>
 
       <Pressable
-        onPress={() => onChange(clampAppBrightness(value + 0.08))}
+        onPress={() => onCommit(clampAppBrightness(value + 0.08))}
         hitSlop={8}
         style={[
           styles.stepBtn,

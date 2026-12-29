@@ -1,8 +1,8 @@
 import { Ionicons } from '@expo/vector-icons';
 import { BlurTargetView, BlurView } from 'expo-blur';
 import { Tabs } from 'expo-router';
-import React, { useEffect, useRef, useState } from 'react';
-import { Animated, Pressable, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Animated, Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
@@ -29,9 +29,13 @@ function LiquidGlassTabBar({
   state,
   descriptors,
   navigateToTab,
+  navigateToTabRef,
   insets: tabInsets,
   blurTargetRef,
-}: CustomTabBarProps & { blurTargetRef: React.RefObject<React.ComponentRef<typeof View> | null> }) {
+}: CustomTabBarProps & {
+  blurTargetRef: React.RefObject<React.ComponentRef<typeof View> | null>;
+  navigateToTabRef: React.RefObject<CustomTabBarProps['navigateToTab'] | null>;
+}) {
   const { palette, isDark, unreadNotiCount } = useApp();
   const safeInsets = useSafeAreaInsets();
   const bottomOffset = Math.max(10, Math.max(tabInsets.bottom, safeInsets.bottom) + 6);
@@ -158,7 +162,8 @@ function LiquidGlassTabBar({
 
             const onPress = () => {
               if (!focused) {
-                navigateToTab(route.key);
+                const navFn = navigateToTabRef.current ?? navigateToTab;
+                navFn(route.key);
               }
             };
 
@@ -216,20 +221,71 @@ function LiquidGlassTabBar({
 function TabBarBridge({
   barProps,
   onSync,
+  navigateToTabRef,
 }: {
   barProps: CustomTabBarProps;
-  onSync: (p: CustomTabBarProps) => void;
+  onSync: (p: CustomTabBarProps, sig: string) => void;
+  navigateToTabRef: React.RefObject<CustomTabBarProps['navigateToTab'] | null>;
 }) {
+  const latestPropsRef = useRef(barProps);
+  latestPropsRef.current = barProps;
+
+  const routeKeysSig = barProps.state.routes.map((r) => r.key).join('|');
+  const routeNamesSig = barProps.state.routes.map((r) => r.name).join('|');
+  const titlesSig = barProps.state.routes
+    .map((r) => String(barProps.descriptors[r.key]?.options?.title ?? ''))
+    .join('|');
+  const syncSig = `${barProps.state.index}#${routeKeysSig}#${routeNamesSig}#${titlesSig}#${barProps.insets.bottom}`;
+
   useEffect(() => {
-    onSync(barProps);
-  }, [barProps, onSync]);
+    navigateToTabRef.current = latestPropsRef.current.navigateToTab;
+  });
+
+  useEffect(() => {
+    onSync(latestPropsRef.current, syncSig);
+  }, [syncSig, onSync]);
+
   return null;
 }
 
 export default function TabsLayout() {
   const { palette } = useApp();
   const blurTargetRef = useRef<React.ComponentRef<typeof View> | null>(null);
+  const navigateToTabRef = useRef<CustomTabBarProps['navigateToTab'] | null>(null);
+  const lastBarSigRef = useRef<string>('');
   const [barProps, setBarProps] = useState<CustomTabBarProps | null>(null);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+
+  const handleSyncBarProps = useCallback((nextProps: CustomTabBarProps, sig: string) => {
+    if (lastBarSigRef.current === sig) return;
+    lastBarSigRef.current = sig;
+    setBarProps(nextProps);
+  }, []);
+
+  const renderTabBar = useCallback(
+    (props: CustomTabBarProps) => (
+      <TabBarBridge
+        barProps={props}
+        onSync={handleSyncBarProps}
+        navigateToTabRef={navigateToTabRef}
+      />
+    ),
+    [handleSyncBarProps]
+  );
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const showSub = Keyboard.addListener('keyboardDidShow', () => {
+      setKeyboardVisible(true);
+    });
+    const hideSub = Keyboard.addListener('keyboardDidHide', () => {
+      setKeyboardVisible(false);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   return (
     <View style={{ flex: 1 }}>
@@ -237,7 +293,7 @@ export default function TabsLayout() {
       <BlurTargetView ref={blurTargetRef} style={{ flex: 1 }}>
         <CatgirlBackdrop />
         <Tabs
-          tabBar={(props) => <TabBarBridge barProps={props} onSync={setBarProps} />}
+          tabBar={renderTabBar}
           screenOptions={{
             animation: 'shift',
             sceneStyle: { backgroundColor: 'transparent' },
@@ -293,7 +349,13 @@ export default function TabsLayout() {
       </BlurTargetView>
 
       {/* Sibling Floating Gaussian-Blur Liquid Glass Dock */}
-      {barProps ? <LiquidGlassTabBar {...barProps} blurTargetRef={blurTargetRef} /> : null}
+      {barProps && !keyboardVisible ? (
+        <LiquidGlassTabBar
+          {...barProps}
+          blurTargetRef={blurTargetRef}
+          navigateToTabRef={navigateToTabRef}
+        />
+      ) : null}
     </View>
   );
 }

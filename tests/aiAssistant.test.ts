@@ -1,17 +1,22 @@
 import assert from 'node:assert/strict';
+import Module from 'node:module';
 import test from 'node:test';
 
 import {
   AI_PROVIDERS,
   clampAiFloorLimit,
+  createProfileSlotKey,
   DEFAULT_AI_PROFILES,
   getActiveRoute,
   getProviderById,
+  isModelVisionCapable,
   makeSlotKey,
+  resolveProfileSlotKey,
   resolveSlotModelValue,
   stripLegacyBuiltInProfiles,
 } from '../src/constants/aiProviders';
 import {
+  AiRequestError,
   buildAnthropicMessagesUrl,
   buildGoogleGenerateUrl,
   buildOpenAiChatUrl,
@@ -23,11 +28,14 @@ import {
   fetchProviderModels,
   findMentionedAuthorsInQuestion,
   formatFriendlyAiHttpError,
+  normalizeChatHistory,
   normalizeOpenAiBaseUrl,
   parseThreadSummaryJson,
   polishReplyWithAi,
+  redactSensitiveText,
   selectThreadImageCandidates,
   stripHtmlTags,
+  stripThinkTags,
   summarizeThreadWithAi,
   testAiConnection,
 } from '../src/services/aiAssistant';
@@ -366,4 +374,529 @@ test('selectThreadImageCandidates prioritizes mentioned floors and authors up to
   assert.equal(capturedBody.max_tokens, 4096);
   const sysMsg = String((capturedBody.messages as Array<{ content: string }>)?.[0]?.content || '');
   assert.ok(sysMsg.includes('严格使用简体中文'));
+});
+
+type AiStorageModule = typeof import('../src/services/aiStorage');
+
+async function loadAiStorageModuleInNode(): Promise<AiStorageModule> {
+  const modInternals = Module as unknown as {
+    _load: (request: string, parent: NodeModule | null, isMain: boolean) => unknown;
+  };
+  const originalLoad = modInternals._load;
+  const memoryStore = new Map<string, string>();
+  const asyncStorageStub = {
+    getItem: async (k: string) => memoryStore.get(k) ?? null,
+    setItem: async (k: string, v: string) => {
+      memoryStore.set(k, v);
+    },
+    removeItem: async (k: string) => {
+      memoryStore.delete(k);
+    },
+  };
+
+  modInternals._load = function patchedLoad(
+    request: string,
+    parent: NodeModule | null,
+    isMain: boolean
+  ): unknown {
+    if (request === 'expo-modules-core') {
+      return { requireOptionalNativeModule: () => null };
+    }
+    if (request === '@react-native-async-storage/async-storage') {
+      return { __esModule: true, default: asyncStorageStub };
+    }
+    if (request === 'react') {
+      return {
+        useEffect: () => undefined,
+        useState: <T>(initial: T) => [initial, () => undefined] as const,
+      };
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    return await import('../src/services/aiStorage');
+  } finally {
+    modInternals._load = originalLoad;
+  }
+}
+
+test('v1.5.0 Google Gemini requests emit Proto3 uppercase thinkingLevel LOW and sensible reasoning budgets', async () => {
+  const capturedBodies: Record<string, Record<string, unknown>> = {};
+
+  for (const model of ['gemini-3.6-flash', 'gemini-4-hydrogen', 'gemini-2.5-flash', 'gemini-2.5-pro']) {
+    const res = await testAiConnection({
+      protocol: 'google',
+      baseUrl: 'https://generativelanguage.googleapis.com',
+      apiKey: 'AIzaTestKey123456',
+      model,
+      fetchImpl: (async (_u: string | URL | Request, init?: RequestInit) => {
+        capturedBodies[model] = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'OK' }] } }],
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch,
+    });
+    assert.equal(res.ok, true);
+  }
+
+  const g36Gen = capturedBodies['gemini-3.6-flash'].generationConfig as Record<string, unknown>;
+  assert.deepEqual(g36Gen.thinkingConfig, { thinkingLevel: 'LOW' });
+  assert.equal(g36Gen.maxOutputTokens, 512);
+
+  const g4Gen = capturedBodies['gemini-4-hydrogen'].generationConfig as Record<string, unknown>;
+  assert.deepEqual(g4Gen.thinkingConfig, { thinkingLevel: 'LOW' });
+  assert.equal(g4Gen.maxOutputTokens, 512);
+
+  const g25FlashGen = capturedBodies['gemini-2.5-flash'].generationConfig as Record<string, unknown>;
+  assert.deepEqual(g25FlashGen.thinkingConfig, { thinkingBudget: 0 });
+  assert.equal(g25FlashGen.maxOutputTokens, 512);
+
+  const g25ProGen = capturedBodies['gemini-2.5-pro'].generationConfig as Record<string, unknown>;
+  assert.deepEqual(g25ProGen.thinkingConfig, { thinkingBudget: 128 });
+  assert.equal(g25ProGen.maxOutputTokens, 512);
+
+  // Fallback when a Gemini model rejects thinkingConfig with HTTP 400
+  let geminiAttempts = 0;
+  const fallbackRes = await testAiConnection({
+    protocol: 'google',
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    apiKey: 'AIzaTestKey123456',
+    model: 'gemini-3.6-flash',
+    fetchImpl: (async (_u: string | URL | Request, init?: RequestInit) => {
+      geminiAttempts += 1;
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        generationConfig?: Record<string, unknown>;
+      };
+      if (geminiAttempts === 1) {
+        assert.deepEqual(body.generationConfig?.thinkingConfig, { thinkingLevel: 'LOW' });
+        return new Response(
+          JSON.stringify({ error: { message: 'thinkingConfig is not supported for this variant' } }),
+          { status: 400 }
+        );
+      }
+      assert.equal(body.generationConfig?.thinkingConfig, undefined);
+      assert.ok(Number(body.generationConfig?.maxOutputTokens) >= 512);
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: 'OK' }] } }] }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(geminiAttempts, 2);
+  assert.equal(fallbackRes.ok, true);
+
+  // OpenAI reasoning vs non-reasoning connection test budgets
+  let reasoningBody: Record<string, unknown> = {};
+  await testAiConnection({
+    protocol: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-test123456',
+    model: 'o4-mini',
+    fetchImpl: (async (_u: string | URL | Request, init?: RequestInit) => {
+      reasoningBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(reasoningBody.max_completion_tokens, 512);
+  assert.equal(reasoningBody.reasoning_effort, 'low');
+  assert.equal(reasoningBody.max_tokens, undefined);
+
+  let nonReasoningBody: Record<string, unknown> = {};
+  await testAiConnection({
+    protocol: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-test123456',
+    model: 'gpt-4o-mini',
+    fetchImpl: (async (_u: string | URL | Request, init?: RequestInit) => {
+      nonReasoningBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(nonReasoningBody.max_tokens, 128);
+  assert.equal(nonReasoningBody.max_completion_tokens, undefined);
+});
+
+test('v1.5.0 stripThinkTags strips balanced <think>, leading orphan </think>, and unclosed trailing <think> without losing body text', async () => {
+  assert.equal(
+    stripThinkTags('<think>先分析问题\n列出依据</think>\n最终结论：双塔风冷够用。'),
+    '最终结论：双塔风冷够用。'
+  );
+  assert.equal(
+    stripThinkTags('<THINK mode="fast">隐藏1</THINK>前半段<think>隐藏2</think>后半段'),
+    '前半段后半段'
+  );
+  // Pre-filled <think> template produces a leading orphan </think>
+  assert.equal(
+    stripThinkTags('首先检查楼层数据...\n确认无误。</think>\n\n最终结论：选方案 A 即可。'),
+    '最终结论：选方案 A 即可。'
+  );
+  assert.equal(
+    stripThinkTags('阶段1</think>阶段2</think>真正保留的正文'),
+    '真正保留的正文'
+  );
+  // Unclosed trailing <think>
+  assert.equal(
+    stripThinkTags('已经生成的正文内容<think>半截被截断的思考'),
+    '已经生成的正文内容'
+  );
+  assert.equal(stripThinkTags('没有任何标签的普通正文'), '没有任何标签的普通正文');
+
+  // End-to-end callAiChat strips leading orphan </think> cleanly
+  const chatRes = await callAiChat({
+    protocol: 'openai',
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-test123456',
+    model: 'deepseek-r1',
+    messages: [{ role: 'user', content: '总结一下' }],
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '内部推理过程...</think>\n核心回复正文' } }],
+        }),
+        { status: 200 }
+      )) as typeof fetch,
+  });
+  assert.equal(chatRes.text, '核心回复正文');
+
+  // Pure think-only output must throw AiRequestError rather than leaking internal thoughts
+  await assert.rejects(
+    () =>
+      callAiChat({
+        protocol: 'openai',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test123456',
+        model: 'deepseek-r1',
+        messages: [{ role: 'user', content: '总结一下' }],
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: '<think>一直在思考但没写正文</think>' } }],
+            }),
+            { status: 200 }
+          )) as typeof fetch,
+      }),
+    (err: unknown) => err instanceof AiRequestError && err.message.includes('思考过程')
+  );
+});
+
+test('v1.5.0 redactSensitiveText masks Cookie, Bearer tokens, API keys, query params, and URL userinfo', async () => {
+  const cookieSecret = 'ngaCid+abc/12345=';
+  const encodedCookieSecret = encodeURIComponent(cookieSecret);
+  const rawLog = [
+    `Cookie: ngaPassportUid=61363705; ngaPassportCid=${cookieSecret}; enc=${encodedCookieSecret}`,
+    'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.supersecret.signature',
+    'OpenAI: sk-proj-AbCdEf1234567890',
+    'Anthropic: sk-ant-api03-SecretToken98765',
+    'DashScope: sk-sp-998877665544',
+    'OpenRouter: sk-or-v1-aabbccddeeff1122',
+    'Google: AIzaSyD1234567890AbCdEfGh',
+    'Query: https://api.example.com/v1?key=qSecret1&api_key=qSecret2&token=qSecret3&access_token=qSecret4&secret=qSecret5',
+    'Userinfo: https://alice:hunter2@proxy.example.com/v1',
+  ].join('\n');
+
+  const redacted = redactSensitiveText(rawLog, [cookieSecret]);
+  for (const leak of [
+    cookieSecret,
+    encodedCookieSecret,
+    'eyJhbGciOiJIUzI1NiJ9',
+    'sk-proj-AbCdEf1234567890',
+    'sk-ant-api03-SecretToken98765',
+    'sk-sp-998877665544',
+    'sk-or-v1-aabbccddeeff1122',
+    'AIzaSyD1234567890AbCdEfGh',
+    'qSecret1',
+    'qSecret2',
+    'qSecret3',
+    'qSecret4',
+    'qSecret5',
+    'alice:hunter2',
+  ]) {
+    assert.equal(redacted.includes(leak), false, `Expected secret "${leak}" to be redacted`);
+  }
+  assert.ok(redacted.includes('Bearer ***REDACTED***'));
+  assert.ok(redacted.includes('https://***REDACTED***@proxy.example.com/v1'));
+
+  // Upstream HTTP errors echoing secrets must be redacted before surfacing in AiRequestError
+  const secretKey = 'sk-proj-RealUserSecretKey999';
+  const friendlyErr = formatFriendlyAiHttpError(401, `Invalid Authorization: Bearer ${secretKey}`, [
+    secretKey,
+  ]);
+  assert.equal(friendlyErr.message.includes(secretKey), false);
+  assert.ok(friendlyErr.message.includes('***REDACTED***'));
+
+  await assert.rejects(
+    () =>
+      callAiChat({
+        protocol: 'openai',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: secretKey,
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hi' }],
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              error: { message: `Rejected key ${secretKey} on https://u:p@api.example.com?key=abc999` },
+            }),
+            { status: 401 }
+          )) as typeof fetch,
+      }),
+    (err: unknown) =>
+      err instanceof AiRequestError &&
+      err.isAuthError === true &&
+      !err.message.includes(secretKey) &&
+      !err.message.includes('u:p@') &&
+      !err.message.includes('abc999')
+  );
+});
+
+test('v1.5.0 AI host & URL validation handles colon ports, loopback/RFC1918/IPv6 boundaries, and rejects public HTTP or non-HTTP schemes', async () => {
+  // 1. Allowed loopback & private LAN HTTP endpoints with colon ports (and scheme-less host:port)
+  const allowedLocalEndpoints: Array<{ baseUrl: string; expectedPrefix: string }> = [
+    { baseUrl: 'http://localhost:11434', expectedPrefix: 'http://localhost:11434/v1/chat/completions' },
+    { baseUrl: 'localhost:11434', expectedPrefix: 'http://localhost:11434/v1/chat/completions' },
+    { baseUrl: 'http://127.0.0.1:8080', expectedPrefix: 'http://127.0.0.1:8080/v1/chat/completions' },
+    { baseUrl: 'http://[::1]:11434', expectedPrefix: 'http://[::1]:11434/v1/chat/completions' },
+    { baseUrl: '[::1]:11434', expectedPrefix: 'http://[::1]:11434/v1/chat/completions' },
+    { baseUrl: 'http://10.0.0.5:8000', expectedPrefix: 'http://10.0.0.5:8000/v1/chat/completions' },
+    { baseUrl: 'http://172.16.0.1:8080', expectedPrefix: 'http://172.16.0.1:8080/v1/chat/completions' },
+    { baseUrl: 'http://172.31.255.254:8080', expectedPrefix: 'http://172.31.255.254:8080/v1/chat/completions' },
+    { baseUrl: 'http://192.168.1.50:11434', expectedPrefix: 'http://192.168.1.50:11434/v1/chat/completions' },
+    { baseUrl: 'http://mac-studio.local:11434', expectedPrefix: 'http://mac-studio.local:11434/v1/chat/completions' },
+    { baseUrl: 'http://[fd12:3456::1]:8080', expectedPrefix: 'http://[fd12:3456::1]:8080/v1/chat/completions' },
+    // Scheme-less public host with explicit colon port upgrades to https:// (not misclassified as non-http scheme)
+    { baseUrl: 'api.example.com:8443/v1', expectedPrefix: 'https://api.example.com:8443/v1/chat/completions' },
+    // Accidentally pasted userinfo/query/hash is stripped before hitting fetchImpl
+    {
+      baseUrl: 'https://user:pass@api.example.com/v1?key=leak123#frag',
+      expectedPrefix: 'https://api.example.com/v1/chat/completions',
+    },
+  ];
+
+  for (const tc of allowedLocalEndpoints) {
+    let seenUrl = '';
+    const res = await callAiChat({
+      protocol: 'openai',
+      baseUrl: tc.baseUrl,
+      apiKey: '',
+      keyOptional: true,
+      model: 'qwen2.5:7b',
+      messages: [{ role: 'user', content: 'ping' }],
+      fetchImpl: (async (url: string | URL | Request) => {
+        seenUrl = String(url);
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'pong' } }] }),
+          { status: 200 }
+        );
+      }) as typeof fetch,
+    });
+    assert.equal(seenUrl, tc.expectedPrefix, `Unexpected URL for input "${tc.baseUrl}"`);
+    assert.equal(res.text, 'pong');
+  }
+
+  // 2. Rejected public HTTP hosts, out-of-range RFC1918 neighbors, fc/fd/fe80 public hostnames, and non-HTTP schemes
+  const rejectedUrls = [
+    'http://api.example.com/v1',
+    'http://172.15.255.255:8080',
+    'http://172.32.0.1:8080',
+    'http://192.169.1.1:8080',
+    'http://8.8.8.8:8080',
+    'http://fc-gateway.example.com/v1',
+    'http://fd-proxy.example.com/v1',
+    'http://fe80-cdn.example.com/v1',
+    'javascript:alert(1)',
+    'file:///etc/passwd',
+    'data:text/plain,hello',
+    'ftp://127.0.0.1/v1',
+  ];
+
+  for (const badUrl of rejectedUrls) {
+    let fetchCalled = false;
+    await assert.rejects(
+      () =>
+        callAiChat({
+          protocol: 'openai',
+          baseUrl: badUrl,
+          apiKey: 'sk-test123456',
+          model: 'gpt-4o-mini',
+          messages: [{ role: 'user', content: 'ping' }],
+          fetchImpl: (async () => {
+            fetchCalled = true;
+            return new Response('{}', { status: 200 });
+          }) as typeof fetch,
+        }),
+      (err: unknown) => err instanceof AiRequestError,
+      `Expected URL "${badUrl}" to be rejected`
+    );
+    assert.equal(fetchCalled, false, `fetchImpl must NOT be invoked for rejected URL "${badUrl}"`);
+  }
+
+  // Also verify normalizeChatHistory merges consecutive same-role messages and starts with user
+  const normalizedHist = normalizeChatHistory([
+    { role: 'assistant', content: '前导助手消息应被丢弃' },
+    { role: 'user', content: '问题1' },
+    { role: 'user', content: '补充问题1' },
+    { role: 'assistant', content: '回答1' },
+  ]);
+  assert.equal(normalizedHist.length, 2);
+  assert.equal(normalizedHist[0].role, 'user');
+  assert.equal(normalizedHist[0].content, '问题1\n\n补充问题1');
+  assert.equal(normalizedHist[1].role, 'assistant');
+});
+
+test('v1.5.0 applyProfileToConfig & updateActiveSlotInConfig isolate saved profile slots without cross-contamination', async () => {
+  const {
+    applyProfileToConfig,
+    createDefaultAiConfig,
+    isSafeRemoteImageUrl,
+    mergeHydratedConfig,
+    resolveEffectiveAiRuntime,
+    updateActiveSlotInConfig,
+  } = await loadAiStorageModuleInNode();
+
+  const slotA = createProfileSlotKey('openai_custom', undefined, 'prof_a');
+  const slotB = createProfileSlotKey('openai_custom', undefined, 'prof_b');
+  assert.notEqual(slotA, slotB);
+  assert.equal(
+    resolveProfileSlotKey({ id: 'prof_a', providerId: 'openai_custom', keySlotId: slotA }),
+    slotA
+  );
+
+  let cfg = createDefaultAiConfig();
+  cfg = {
+    ...cfg,
+    activeProviderId: 'openai_custom',
+    slots: {
+      ...cfg.slots,
+      openai_custom: {
+        apiKey: 'sk-shared-base-key',
+        customUrl: 'https://base.example.com/v1',
+        model: 'base-model',
+        recentModels: ['base-model'],
+        fetchedModels: [],
+      },
+      [slotA]: {
+        apiKey: 'sk-initial-a',
+        customUrl: 'https://a.example.com/v1',
+        model: 'model-a',
+        recentModels: [],
+        fetchedModels: [],
+      },
+      [slotB]: {
+        apiKey: 'sk-initial-b',
+        customUrl: 'https://b.example.com/v1',
+        model: 'model-b',
+        recentModels: [],
+        fetchedModels: [],
+      },
+    },
+    profiles: [
+      {
+        id: 'prof_a',
+        name: '公司代理 A',
+        providerId: 'openai_custom',
+        keySlotId: slotA,
+        model: 'model-a',
+        customUrl: 'https://a.example.com/v1',
+      },
+      {
+        id: 'prof_b',
+        name: '本地代理 B',
+        providerId: 'openai_custom',
+        keySlotId: slotB,
+        model: 'model-b',
+        customUrl: 'https://b.example.com/v1',
+      },
+      // Legacy profile without explicit keySlotId must get an isolated slot on activation
+      {
+        id: 'prof_legacy',
+        name: '旧版预设 C',
+        providerId: 'openai_custom',
+        model: 'model-legacy',
+        customUrl: 'https://legacy.example.com/v1',
+      },
+    ],
+  };
+
+  // Switch to Profile A and mutate its key/url/model via updateActiveSlotInConfig
+  cfg = applyProfileToConfig(cfg, 'prof_a');
+  cfg = updateActiveSlotInConfig(cfg, {
+    apiKey: 'sk-updated-a',
+    customUrl: 'https://a-new.example.com/v1',
+    model: 'model-a-v2',
+  });
+
+  // Switch to Profile B and mutate its key/url/model independently
+  cfg = applyProfileToConfig(cfg, 'prof_b');
+  cfg = updateActiveSlotInConfig(cfg, {
+    apiKey: 'sk-updated-b',
+    customUrl: 'https://b-new.example.com/v1',
+    model: 'model-b-v2',
+  });
+
+  const runtimeB = resolveEffectiveAiRuntime(cfg);
+  assert.equal(runtimeB.slotKey, slotB);
+  assert.equal(runtimeB.apiKey, 'sk-updated-b');
+  assert.equal(runtimeB.baseUrl, 'https://b-new.example.com/v1');
+  assert.equal(runtimeB.model, 'model-b-v2');
+
+  // Switch back to Profile A -> zero leakage from Profile B
+  cfg = applyProfileToConfig(cfg, 'prof_a');
+  const runtimeA = resolveEffectiveAiRuntime(cfg);
+  assert.equal(runtimeA.slotKey, slotA);
+  assert.equal(runtimeA.apiKey, 'sk-updated-a');
+  assert.equal(runtimeA.baseUrl, 'https://a-new.example.com/v1');
+  assert.equal(runtimeA.model, 'model-a-v2');
+
+  // Provider base slot must remain completely untouched
+  assert.equal(cfg.slots.openai_custom.apiKey, 'sk-shared-base-key');
+  assert.equal(cfg.slots.openai_custom.customUrl, 'https://base.example.com/v1');
+  assert.equal(cfg.slots.openai_custom.model, 'base-model');
+
+  // Activating legacy profile materializes an isolated slot and editing it does NOT overwrite base slot
+  cfg = applyProfileToConfig(cfg, 'prof_legacy');
+  const legacyRuntimeBefore = resolveEffectiveAiRuntime(cfg);
+  assert.ok(legacyRuntimeBefore.slotKey.includes('::profile::prof_legacy'));
+  assert.equal(legacyRuntimeBefore.apiKey, 'sk-shared-base-key');
+  cfg = updateActiveSlotInConfig(cfg, { apiKey: 'sk-legacy-only', model: 'model-legacy-2' });
+  assert.equal(resolveEffectiveAiRuntime(cfg).apiKey, 'sk-legacy-only');
+  assert.equal(cfg.slots.openai_custom.apiKey, 'sk-shared-base-key');
+  assert.equal(cfg.slots[slotA].apiKey, 'sk-updated-a');
+  assert.equal(cfg.slots[slotB].apiKey, 'sk-updated-b');
+
+  // mergeHydratedConfig also assigns distinct isolated keySlotIds to legacy profiles sharing a provider
+  const hydrated = mergeHydratedConfig({
+    activeProviderId: 'volcengine',
+    slots: { 'volcengine::plan': { apiKey: 'sk-volc-base', model: 'doubao-1-5-pro-32k' } },
+    profiles: [
+      { id: 'v1', name: '火山1', providerId: 'volcengine', routeId: 'plan', model: 'm1' },
+      { id: 'v2', name: '火山2', providerId: 'volcengine', routeId: 'plan', model: 'm2' },
+    ],
+  });
+  assert.ok(hydrated.profiles[0].keySlotId && hydrated.profiles[1].keySlotId);
+  assert.notEqual(hydrated.profiles[0].keySlotId, hydrated.profiles[1].keySlotId);
+  assert.equal(hydrated.slots[hydrated.profiles[0].keySlotId!].apiKey, 'sk-volc-base');
+  assert.equal(hydrated.slots[hydrated.profiles[1].keySlotId!].apiKey, 'sk-volc-base');
+
+  // Verify SSRF image guard & model-level vision guard
+  assert.equal(isSafeRemoteImageUrl('https://img.nga.cn/attachments/mon_202612/06/a.jpg'), true);
+  assert.equal(isSafeRemoteImageUrl('http://127.0.0.1/a.png'), false);
+  assert.equal(isSafeRemoteImageUrl('http://169.254.169.254/latest/meta-data'), false);
+  assert.equal(isSafeRemoteImageUrl('http://[::ffff:127.0.0.1]/a.png'), false);
+  assert.equal(isSafeRemoteImageUrl('http://router/a.png'), false);
+  assert.equal(isSafeRemoteImageUrl('https://user:pass@img.nga.cn/a.png'), false);
+
+  assert.equal(isModelVisionCapable('google_ai_studio', 'gemini-3.6-flash'), true);
+  assert.equal(isModelVisionCapable('qwen', 'qwen-plus'), false);
+  assert.equal(isModelVisionCapable('qwen', 'qwen-vl-max'), true);
+  assert.equal(isModelVisionCapable('deepseek', 'deepseek-chat'), false);
 });

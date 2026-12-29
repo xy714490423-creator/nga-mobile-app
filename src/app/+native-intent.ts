@@ -1,41 +1,53 @@
 import {
   markAndCheckDuplicateNgaRoute,
   resolveIncomingNgaTarget,
+  sanitizeInternalNgaRoute,
 } from '@/services/deepLinkState';
 
-const INTERNAL_ROUTE_PREFIXES = [
-  '/(tabs)',
-  '/thread/',
-  '/board/',
-  '/pm/',
-  '/user/',
-  '/compose',
-  '/login',
-];
+const INTERNAL_ROUTE_PREFIXES = ['/thread/', '/board/'] as const;
 
 export function redirectSystemPath({
   path,
+  initial,
 }: {
   path: string;
   initial: boolean;
-}): string {
+}): string | null {
   try {
     const raw = (path || '').trim();
-    if (!raw || raw === '/') return '/';
+    if (!raw || raw === '/' || /^ngamobileapp:\/{2,3}$/i.test(raw)) {
+      return '/';
+    }
 
-    if (INTERNAL_ROUTE_PREFIXES.some((prefix) => raw.startsWith(prefix))) {
-      markAndCheckDuplicateNgaRoute(raw);
-      return raw;
+    const normalizedPrefix = raw
+      .replace(/^ngamobileapp:\/\/\/+/i, '/')
+      .replace(/^ngamobileapp:\/\/(?=(?:thread|board)\/)/i, '/');
+
+    if (INTERNAL_ROUTE_PREFIXES.some((prefix) => normalizedPrefix.startsWith(prefix))) {
+      const safeRoute = sanitizeInternalNgaRoute(raw);
+      if (!safeRoute) {
+        return initial ? '/' : null;
+      }
+      if (markAndCheckDuplicateNgaRoute(safeRoute)) {
+        return null;
+      }
+      return safeRoute;
     }
 
     const resolved = resolveIncomingNgaTarget(raw);
     if (resolved) {
-      markAndCheckDuplicateNgaRoute(resolved.route);
-      return resolved.route;
+      const safeRoute = sanitizeInternalNgaRoute(resolved.route);
+      if (!safeRoute) {
+        return initial ? '/' : null;
+      }
+      if (markAndCheckDuplicateNgaRoute(safeRoute)) {
+        return null;
+      }
+      return safeRoute;
     }
 
-    return '/';
+    return initial ? '/' : null;
   } catch {
-    return '/';
+    return initial ? '/' : null;
   }
 }

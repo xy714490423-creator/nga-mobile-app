@@ -1,5 +1,5 @@
 import { resolveNgaSmileUrl } from '../constants/smiles';
-import { resolveImageUrl, unescapeNgaHtml } from './ngaJson';
+import { isSafeHttpUrl, resolveImageUrl, unescapeNgaHtml } from './ngaJson';
 
 export interface BbTableCell {
   colspan: number;
@@ -40,6 +40,41 @@ export type BbNode =
   | { type: 'table'; rows: BbTableCell[][] };
 
 const MAX_DEPTH = 10;
+const MAX_PARSE_STEPS = 200_000;
+
+interface ParseBudget {
+  steps: number;
+  maxSteps: number;
+}
+
+const SUPPORTED_PAIR_TAGS = new Set([
+  'b',
+  'i',
+  'u',
+  'del',
+  's',
+  'color',
+  'size',
+  'align',
+  'heading',
+  'quote',
+  'collapse',
+  'img',
+  'url',
+  'tid',
+  'pid',
+  'uid',
+  'code',
+  'list',
+  'table',
+  'flash',
+]);
+
+const NESTABLE_TAG_PATTERN =
+  'b|i|u|del|s|color|size|align|heading|quote|collapse|img|url|tid|pid|uid|list|table|flash';
+
+const REPLY_HEADER_RE =
+  /\[b\]Reply to \[pid=(\d+)(?:,(\d+))?(?:,\d+)?\](?:Reply|Topic)\[\/pid\] Post by \[uid=(-?\d+)\]([^\[]*?)\[\/uid\](?:\s*\(([^)]+)\))?\[\/b\]\n*/iy;
 
 const SAFE_COLOR_MAP: Record<string, string> = {
   skyblue: '#3498DB',
@@ -71,42 +106,145 @@ const SAFE_COLOR_MAP: Record<string, string> = {
 
 export function normalizeBbColor(raw: string): string {
   const c = raw.trim().toLowerCase().replace(/['"]/g, '');
-  if (/^#[0-9a-f]{3,6}$/i.test(c)) return c;
-  return SAFE_COLOR_MAP[c] || '#C0392B';
+  if (/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(c)) return c;
+  return Object.prototype.hasOwnProperty.call(SAFE_COLOR_MAP, c) ? SAFE_COLOR_MAP[c] : '#C0392B';
 }
 
 function normalizeTextChunk(raw: string): string {
   return unescapeNgaHtml(raw);
 }
 
-function findClosingTag(input: string, tagName: string, fromIdx: number): { closeStart: number; closeEnd: number } | null {
-  const openRe = new RegExp(`\\[${tagName}(?:=[^\\]]*)?\\]`, 'gi');
-  const closeRe = new RegExp(`\\[\\/${tagName}\\]`, 'gi');
-  let depth = 1;
-  let pos = fromIdx;
+/**
+ * Lowercase ASCII A-Z -> a-z only, guaranteeing `out.length === input.length`
+ * so indices found in the lowercased string map 1:1 to `input` (immune to
+ * Unicode case expansions such as Turkish U+0130 'İ' -> 'i\u0307').
+ */
+function toAsciiLower(input: string): string {
+  return input.replace(/[A-Z]+/g, (seg) => seg.toLowerCase());
+}
 
-  while (pos < input.length) {
+function hasUnsafeRelativePath(raw: string): boolean {
+  if (/\\|%5c|%2f|%2e%2e|\.%2e|%2e\./i.test(raw)) return true;
+  let decoded = raw;
+  for (let i = 0; i < 2; i++) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      break;
+    }
+    if (/\\|%5c|%2f|%2e%2e|\.%2e|%2e\./i.test(decoded)) return true;
+  }
+  if (decoded.startsWith('//')) return true;
+  const pathPart = decoded.split(/[?#]/)[0];
+  return (
+    /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(pathPart) ||
+    /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(decoded)
+  );
+}
+
+function sanitizeBbLinkHref(rawHref: string): string | null {
+  const trimmed = unescapeNgaHtml(rawHref).trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (trimmed.startsWith('//')) {
+    const upgraded = `https:${trimmed}`;
+    return isSafeHttpUrl(upgraded) ? upgraded : null;
+  }
+  if (trimmed.startsWith('/') || /^(?:read|thread|forum|nuke)\.php\?/i.test(trimmed)) {
+    const normalizedRel = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+    if (hasUnsafeRelativePath(normalizedRel)) return null;
+    return normalizedRel;
+  }
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  const normalized = trimmed.replace(
+    /^(https?):\/\//i,
+    (_, proto: string) => `${proto.toLowerCase()}://`
+  );
+  return isSafeHttpUrl(normalized) ? normalized : null;
+}
+
+interface CloseSpan {
+  closeStart: number;
+  closeEnd: number;
+}
+
+/**
+ * Find non-nested [code]...[/code] ranges in linear O(N) time so tags inside code blocks
+ * do not interfere with outer tag matching or table/list splitting.
+ */
+function findCodeRanges(textLower: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  if (!textLower.includes('[code')) return ranges;
+
+  const openRe = /\[code(?:=[^\]]*)?\]/g;
+  let pos = 0;
+  while (pos < textLower.length) {
     openRe.lastIndex = pos;
-    closeRe.lastIndex = pos;
-    const nextOpen = openRe.exec(input);
-    const nextClose = closeRe.exec(input);
+    const m = openRe.exec(textLower);
+    if (!m) break;
+    const afterOpen = m.index + m[0].length;
+    const closeIdx = textLower.indexOf('[/code]', afterOpen);
+    if (closeIdx === -1) break;
+    const closeEnd = closeIdx + '[/code]'.length;
+    ranges.push([m.index, closeEnd]);
+    pos = closeEnd;
+  }
+  return ranges;
+}
 
-    if (!nextClose) return null;
-    if (nextOpen && nextOpen.index < nextClose.index) {
-      depth += 1;
-      pos = nextOpen.index + nextOpen[0].length;
-    } else {
-      depth -= 1;
-      if (depth === 0) {
-        return {
-          closeStart: nextClose.index,
-          closeEnd: nextClose.index + nextClose[0].length,
-        };
+/**
+ * Pre-index matching closing tags for all nestable BBCode tags in a single O(N) stack pass,
+ * completely eliminating O(N^2) backtracking on large unclosed tag sequences.
+ */
+function buildTagCloseIndex(
+  text: string,
+  textLower: string,
+  codeRanges: Array<[number, number]>,
+  budget: ParseBudget
+): Map<number, CloseSpan> {
+  const closeMap = new Map<number, CloseSpan>();
+  const stacks = new Map<string, number[]>();
+  const tagRe = new RegExp(
+    `\\[(?:\\/(${NESTABLE_TAG_PATTERN})|(${NESTABLE_TAG_PATTERN})(?:=[^\\]]*)?)\\]`,
+    'gi'
+  );
+
+  let codeIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(text)) !== null) {
+    budget.steps += 1;
+    if (budget.steps > budget.maxSteps) break;
+
+    const start = m.index;
+    while (codeIdx < codeRanges.length && codeRanges[codeIdx][1] <= start) {
+      codeIdx += 1;
+    }
+    if (codeIdx < codeRanges.length && start >= codeRanges[codeIdx][0]) {
+      tagRe.lastIndex = codeRanges[codeIdx][1];
+      continue;
+    }
+
+    if (m[1]) {
+      const closeTag = m[1].toLowerCase();
+      const stack = stacks.get(closeTag);
+      if (stack && stack.length > 0) {
+        const openEnd = stack.pop()!;
+        closeMap.set(openEnd, { closeStart: start, closeEnd: start + m[0].length });
       }
-      pos = nextClose.index + nextClose[0].length;
+    } else if (m[2]) {
+      const openTag = m[2].toLowerCase();
+      let stack = stacks.get(openTag);
+      if (!stack) {
+        stack = [];
+        stacks.set(openTag, stack);
+      }
+      stack.push(start + m[0].length);
     }
   }
-  return null;
+
+  void textLower;
+  return closeMap;
 }
 
 export type NgaInternalLink =
@@ -192,122 +330,438 @@ function convertHtmlListsToBbCode(input: string): string {
   return out;
 }
 
-function normalizeNgaHtmlToBbCode(input: string): string {
-  // Protect [code]...[/code] blocks so literal HTML pasted inside code stays untouched
-  const codeBlocks: string[] = [];
-  let text = input.replace(/\[code(?:=[^\]]*)?\][\s\S]*?\[\/code\]/gi, (match) => {
+/**
+ * Linear O(N) stack-based HTML paired tag rewriter.
+ * Avoids catastrophic backtracking on unclosed or deeply nested HTML tags.
+ */
+function replaceHtmlPairsLinear(
+  input: string,
+  tagPattern: string,
+  format: (attrs: string, inner: string, tagName: string) => string
+): string {
+  const lastGt = input.lastIndexOf('>');
+  if (lastGt === -1 || !input.includes('</')) return input;
+  const scanTarget = input.slice(0, lastGt + 1);
+  const trailing = input.slice(lastGt + 1);
+
+  const closeCheck = new RegExp(`<\\/(?:${tagPattern})\\s*>`, 'i');
+  if (!closeCheck.test(scanTarget)) return input;
+
+  // Disjoint \s+ and [^>\s] prevents quadratic NFA backtracking on unclosed tags with spaces.
+  const tokenRe = new RegExp(`<(\\/)?(${tagPattern})(?:\\s+([^>\\s][^>]*)?)?>`, 'gi');
+  const stack: Array<{ tag: string; attrs: string; outStart: number; contentStart: number }> = [];
+  let out = '';
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = tokenRe.exec(scanTarget)) !== null) {
+    out += scanTarget.slice(lastIdx, m.index);
+    lastIdx = tokenRe.lastIndex;
+    const isClose = Boolean(m[1]);
+    const tag = m[2].toLowerCase();
+    const attrs = m[3] || '';
+
+    if (!isClose) {
+      if (m[0].endsWith('/>')) continue;
+      const outStart = out.length;
+      out += m[0];
+      stack.push({ tag, attrs, outStart, contentStart: out.length });
+    } else {
+      let matchIdx = -1;
+      for (let k = stack.length - 1; k >= 0; k--) {
+        if (stack[k].tag === tag) {
+          matchIdx = k;
+          break;
+        }
+      }
+      if (matchIdx === -1) {
+        out += m[0];
+        continue;
+      }
+      const entry = stack[matchIdx];
+      stack.length = matchIdx;
+      const inner = out.slice(entry.contentStart);
+      out = out.slice(0, entry.outStart) + format(entry.attrs, inner, tag);
+    }
+  }
+
+  out += scanTarget.slice(lastIdx) + trailing;
+  return out;
+}
+
+/**
+ * Protect non-nested [code]...[/code] blocks using a linear scan and collision-proof nonce.
+ */
+function protectBbCodeBlocks(
+  input: string,
+  nonce: string,
+  codeBlocks: string[]
+): string {
+  const lower = toAsciiLower(input);
+  if (!lower.includes('[code')) return input;
+
+  const openRe = /\[code(?:=[^\]]*)?\]/gi;
+  let out = '';
+  let pos = 0;
+  let m: RegExpExecArray | null;
+  while ((m = openRe.exec(input)) !== null) {
+    const afterOpen = m.index + m[0].length;
+    const closeIdx = lower.indexOf('[/code]', afterOpen);
+    if (closeIdx === -1) break;
+    const closeEnd = closeIdx + '[/code]'.length;
+    out += input.slice(pos, m.index);
     const idx = codeBlocks.length;
-    codeBlocks.push(match);
-    return `__NGA_CODE_SLOT_${idx}__`;
-  });
+    codeBlocks.push(input.slice(m.index, closeEnd));
+    out += `${nonce}${idx}${nonce}`;
+    pos = closeEnd;
+    openRe.lastIndex = pos;
+  }
+  out += input.slice(pos);
+  return out;
+}
+
+/**
+ * Protect non-nested HTML <pre>...</pre> or <code>...</code> blocks before HTML tag conversion
+ * so literal HTML inside code blocks stays intact.
+ */
+function protectHtmlCodeTag(
+  input: string,
+  tagName: 'pre' | 'code',
+  nonce: string,
+  codeBlocks: string[],
+  wrapNewlines: boolean
+): string {
+  const lower = toAsciiLower(input);
+  const closeToken = `</${tagName}>`;
+  if (!lower.includes(`<${tagName}`) || !lower.includes(closeToken)) return input;
+
+  const openRe = new RegExp(`<${tagName}\\b[^>]*>`, 'gi');
+  let out = '';
+  let pos = 0;
+  let m: RegExpExecArray | null;
+  while ((m = openRe.exec(input)) !== null) {
+    const afterOpen = m.index + m[0].length;
+    const closeIdx = lower.indexOf(closeToken, afterOpen);
+    if (closeIdx === -1) break;
+    const closeEnd = closeIdx + closeToken.length;
+    const inner = input.slice(afterOpen, closeIdx);
+    out += input.slice(pos, m.index);
+    const idx = codeBlocks.length;
+    codeBlocks.push(wrapNewlines ? `\n[code]${inner}[/code]\n` : `[code]${inner}[/code]`);
+    out += `${nonce}${idx}${nonce}`;
+    pos = closeEnd;
+    openRe.lastIndex = pos;
+  }
+  out += input.slice(pos);
+  return out;
+}
+
+/**
+ * Linear O(N) rewriter for single-line [h]...[/h] headings (eliminates ReDoS on repeated unclosed [h]).
+ */
+function replaceShortHeadingTagsLinear(input: string): string {
+  const lower = toAsciiLower(input);
+  if (!lower.includes('[h]') || !lower.includes('[/h]')) return input;
+
+  let out = '';
+  let pos = 0;
+  while (pos < input.length) {
+    const openIdx = lower.indexOf('[h]', pos);
+    if (openIdx === -1) {
+      out += input.slice(pos);
+      break;
+    }
+    const afterOpen = openIdx + 3;
+    const closeIdx = lower.indexOf('[/h]', afterOpen);
+    if (closeIdx === -1) {
+      out += input.slice(pos);
+      break;
+    }
+    const nlIdx = input.indexOf('\n', afterOpen);
+    if (nlIdx !== -1 && nlIdx < closeIdx) {
+      // No [/h] exists on this line before the newline; skip past newline in O(1)
+      out += input.slice(pos, nlIdx + 1);
+      pos = nlIdx + 1;
+      continue;
+    }
+    out += input.slice(pos, openIdx);
+    const trimmed = input.slice(afterOpen, closeIdx).trim();
+    if (trimmed) {
+      out += `[heading]${trimmed}[/heading]`;
+    }
+    pos = closeIdx + 4;
+  }
+  return out;
+}
+
+function normalizeNgaHtmlToBbCode(input: string): string {
+  // Generate a collision-proof nonce guaranteed not to occur anywhere in input
+  let nonce = `\uE000NGACODE_${Math.random().toString(36).slice(2, 10)}\uE001`;
+  while (input.includes(nonce)) {
+    nonce = `\uE000NGACODE_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}\uE001`;
+  }
+
+  // Protect [code], <pre>, and <code> upfront so literal HTML inside them is never mangled
+  const codeBlocks: string[] = [];
+  let text = input.replace(/\r\n/g, '\n');
+  text = protectBbCodeBlocks(text, nonce, codeBlocks);
+  text = protectHtmlCodeTag(text, 'pre', nonce, codeBlocks, true);
+  text = protectHtmlCodeTag(text, 'code', nonce, codeBlocks, false);
 
   text = convertHtmlListsToBbCode(text);
 
   text = text
-    .replace(/\r\n/g, '\n')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<hr\b[^>]*\/?>/gi, '\n[hr]\n')
     // Strip table structural wrappers that NGA app_api emits around rows
-    .replace(/<\/?(?:tbody|thead|tfoot)\b[^>]*>/gi, '')
-    .replace(/<colgroup\b[^>]*>[\s\S]*?<\/colgroup>/gi, '')
-    // Convert HTML <table>/<tr>/<td>/<th> emitted by app_api.php back to BBCode
+    .replace(/<\/?(?:tbody|thead|tfoot)\b[^>]*>/gi, '');
+
+  text = replaceHtmlPairsLinear(text, 'colgroup', () => '');
+
+  // Convert HTML <table>/<tr>/<td>/<th> emitted by app_api.php back to BBCode
+  text = text
     .replace(/<table\b[^>]*>/gi, '[table]')
-    .replace(/<\/table>/gi, '[/table]')
+    .replace(/<\/table\s*>/gi, '[/table]')
     .replace(/<tr\b[^>]*>/gi, '[tr]')
-    .replace(/<\/tr>/gi, '[/tr]')
+    .replace(/<\/tr\s*>/gi, '[/tr]')
     .replace(/<(?:td|th)\b([^>]*)>/gi, (_, attrs: string) => {
-      const colM = attrs.match(/colspan\s*=\s*["']?(\d+)["']?/i);
-      const wM = attrs.match(/width\s*[:=]\s*["']?(\d+)%?["']?/i);
+      const colM = attrs.match(/(?:^|\s)colspan\s*=\s*["']?(\d+)["']?/i);
+      const wM = attrs.match(/(?:^|[\s;"'])width\s*[:=]\s*["']?(\d+)%?["']?(?=[\s;"']|$)/i);
       if (colM && wM) return `[td colspan=${colM[1]} width=${wM[1]}]`;
       if (colM) return `[td colspan=${colM[1]}]`;
       if (wM) return `[td${wM[1]}]`;
       return '[td]';
     })
-    .replace(/<\/(?:td|th)>/gi, '[/td]')
-    // Convert headings (<h4 class='subtitle'>...</h4>), stripping empty heading tags
-    .replace(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/gi, (_, inner: string) => {
-      const trimmed = inner.trim();
-      return trimmed ? `\n[heading]${trimmed}[/heading]\n` : '';
-    })
-    // Convert basic inline formatting, quotes, code blocks & links
-    .replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, '\n[quote]$1[/quote]\n')
-    .replace(/<center\b[^>]*>([\s\S]*?)<\/center>/gi, '\n[align=center]$1[/align]\n')
-    .replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, '\n[code]$1[/code]\n')
-    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, '[code]$1[/code]')
-    .replace(/<(?:b|strong)\b[^>]*>([\s\S]*?)<\/(?:b|strong)>/gi, '[b]$1[/b]')
-    .replace(/<(?:i|em)\b[^>]*>([\s\S]*?)<\/(?:i|em)>/gi, '[i]$1[/i]')
-    .replace(/<u\b[^>]*>([\s\S]*?)<\/u>/gi, '[u]$1[/u]')
-    .replace(/<(?:del|s)\b[^>]*>([\s\S]*?)<\/(?:del|s)>/gi, '[del]$1[/del]')
-    .replace(/<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, '[url=$1]$2[/url]')
-    .replace(/<img\b[^>]+src\s*=\s*["']([^"']+)["'][^>]*\/?>/gi, '[img]$1[/img]')
-    .replace(/<font\b[^>]*color\s*=\s*["']?([^"'\s>]+)["']?[^>]*>([\s\S]*?)<\/font>/gi, '[color=$1]$2[/color]')
-    .replace(/<\/?font\b[^>]*>/gi, '');
+    .replace(/<\/(?:td|th)\s*>/gi, '[/td]')
+    .replace(/<img\b([^>]*)>/gi, (full, attrs: string) => {
+      const srcM = attrs.match(/(?:^|\s)src\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+      const src = srcM?.[1] || srcM?.[2];
+      return src ? `[img]${src}[/img]` : full;
+    });
 
-  // Iteratively convert innermost <span> tags (handles nested <span class="limegreen"> / style="color:...")
-  for (let pass = 0; pass < 6; pass++) {
-    let changed = false;
-    text = text.replace(
-      /<span\b([^>]*)>((?:(?!<span\b)[\s\S])*?)<\/span>/gi,
-      (_, attrs: string, inner: string) => {
-        changed = true;
-        const classM = attrs.match(/class\s*=\s*["']([^"']+)["']/i);
-        if (classM) {
-          const tokens = classM[1].toLowerCase().split(/\s+/);
-          const colorToken = tokens.find((t) => Boolean(SAFE_COLOR_MAP[t]));
-          if (colorToken) {
-            return `[color=${colorToken}]${inner}[/color]`;
-          }
-        }
-        const styleColorM = attrs.match(/style\s*=\s*["'][^"']*color\s*:\s*([^;"'\s]+)/i);
-        if (styleColorM) {
-          return `[color=${styleColorM[1]}]${inner}[/color]`;
-        }
-        const styleSizeM = attrs.match(/style\s*=\s*["'][^"']*font-size\s*:\s*(\d+)%/i);
-        if (styleSizeM) {
-          return `[size=${styleSizeM[1]}%]${inner}[/size]`;
-        }
-        return inner;
+  // Linear stack-based conversions for paired HTML tags (ReDoS-safe)
+  text = replaceHtmlPairsLinear(text, 'h[1-6]', (_, inner) => {
+    const trimmed = inner.trim();
+    return trimmed ? `\n[heading]${trimmed}[/heading]\n` : '';
+  });
+  text = replaceHtmlPairsLinear(text, 'blockquote', (_, inner) => `\n[quote]${inner}[/quote]\n`);
+  text = replaceHtmlPairsLinear(text, 'center', (_, inner) => `\n[align=center]${inner}[/align]\n`);
+  text = replaceHtmlPairsLinear(text, 'b|strong', (_, inner) => `[b]${inner}[/b]`);
+  text = replaceHtmlPairsLinear(text, 'i|em', (_, inner) => `[i]${inner}[/i]`);
+  text = replaceHtmlPairsLinear(text, 'u', (_, inner) => `[u]${inner}[/u]`);
+  text = replaceHtmlPairsLinear(text, 'del|s', (_, inner) => `[del]${inner}[/del]`);
+  text = replaceHtmlPairsLinear(text, 'a', (attrs, inner) => {
+    const hrefM = attrs.match(/(?:^|\s)href\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+    const href = hrefM?.[1] || hrefM?.[2];
+    return href ? `[url=${href}]${inner}[/url]` : inner;
+  });
+  text = replaceHtmlPairsLinear(text, 'font', (attrs, inner) => {
+    const colorM = attrs.match(/(?:^|\s)color\s*=\s*["']?([^"'\s>]+)["']?/i);
+    return colorM?.[1] ? `[color=${colorM[1]}]${inner}[/color]` : inner;
+  });
+  text = replaceHtmlPairsLinear(text, 'span', (attrs, inner) => {
+    const classM = attrs.match(/(?:^|\s)class\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+    const classVal = classM?.[1] || classM?.[2];
+    if (classVal) {
+      const tokens = classVal.toLowerCase().split(/\s+/);
+      const colorToken = tokens.find((t) =>
+        Object.prototype.hasOwnProperty.call(SAFE_COLOR_MAP, t)
+      );
+      if (colorToken) {
+        return `[color=${colorToken}]${inner}[/color]`;
       }
-    );
-    if (!changed) break;
-  }
+    }
+    const styleM = attrs.match(/(?:^|\s)style\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+    const styleVal = styleM?.[1] || styleM?.[2];
+    if (styleVal) {
+      const styleColorM = styleVal.match(/(?:^|;|\s)color\s*:\s*([^;"'\s]+)/i);
+      if (styleColorM?.[1]) {
+        return `[color=${styleColorM[1]}]${inner}[/color]`;
+      }
+      const styleSizeM = styleVal.match(/(?:^|;|\s)font-size\s*:\s*(\d+)%/i);
+      if (styleSizeM?.[1]) {
+        return `[size=${styleSizeM[1]}%]${inner}[/size]`;
+      }
+    }
+    return inner;
+  });
 
   // Strip stray block/inline wrapper tags emitted by app_api.php
-  text = text
-    .replace(/<\/?(?:div|p|span|sub|sup|dl|dt|dd)\b[^>]*>/gi, '')
-    .replace(/\[h\]([\s\S]*?)\[\/h\]/gi, (_, inner: string) => {
-      const trimmed = inner.trim();
-      return trimmed ? `[heading]${trimmed}[/heading]` : '';
-    })
-    .replace(/^====+\s*$/gm, '[hr]')
-    .replace(/^===(.+?)===\s*$/gm, '[heading]$1[/heading]');
+  text = replaceShortHeadingTagsLinear(
+    text.replace(/<\/?(?:font|div|p|span|sub|sup|dl|dt|dd)\b[^>]*>/gi, '')
+  )
+    .replace(/^====+[ \t]*$/gm, '[hr]')
+    .replace(/^===([^\n=][^\n]*?)===[ \t]*$/gm, '[heading]$1[/heading]');
 
-  // Restore protected [code] blocks
+  // Restore protected code blocks iteratively (up to 4 passes) so nested code wrappers
+  // like <pre>[code]...[/code]</pre> never leak raw nonce placeholders.
   if (codeBlocks.length > 0) {
-    text = text.replace(/__NGA_CODE_SLOT_(\d+)__/g, (_, idx) => codeBlocks[Number(idx)] ?? '');
+    for (let pass = 0; pass < 4 && text.includes(nonce); pass++) {
+      const parts = text.split(nonce);
+      if (parts.length <= 1) break;
+      let restored = parts[0];
+      for (let i = 1; i < parts.length; i += 2) {
+        const idx = Number(parts[i]);
+        restored += Number.isInteger(idx) && idx >= 0 && idx < codeBlocks.length ? codeBlocks[idx] : '';
+        if (i + 1 < parts.length) {
+          restored += parts[i + 1];
+        }
+      }
+      text = restored;
+    }
   }
   return text;
 }
 
-export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', depth = 0): BbNode[] {
+/**
+ * Split a [list]...[/list] body on top-level [*] markers only, preserving nested [list]
+ * blocks and skipping [code]...[/code] content.
+ */
+function splitTopLevelListItems(inner: string): string[] {
+  const lower = toAsciiLower(inner);
+  const codeRanges = findCodeRanges(lower);
+  const tokenRe = /\[(\/)?list(?:=[^\]]*)?\]|\[\*\]/gi;
+
+  const items: string[] = [];
+  let listDepth = 0;
+  let segStart = 0;
+  let codeIdx = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = tokenRe.exec(inner)) !== null) {
+    const pos = m.index;
+    while (codeIdx < codeRanges.length && codeRanges[codeIdx][1] <= pos) {
+      codeIdx += 1;
+    }
+    if (codeIdx < codeRanges.length && pos >= codeRanges[codeIdx][0]) {
+      tokenRe.lastIndex = codeRanges[codeIdx][1];
+      continue;
+    }
+
+    const tok = m[0];
+    if (tok === '[*]') {
+      if (listDepth === 0) {
+        const chunk = inner.slice(segStart, pos).trim();
+        if (chunk) items.push(chunk);
+        segStart = pos + tok.length;
+      }
+    } else if (m[1]) {
+      if (listDepth > 0) listDepth -= 1;
+    } else {
+      listDepth += 1;
+    }
+  }
+
+  const tail = inner.slice(segStart).trim();
+  if (tail) items.push(tail);
+  return items;
+}
+
+/**
+ * Extract top-level [tr]...[/tr] or [td...]...[/td] blocks while properly tracking nested
+ * [table] and same-tag depth and skipping [code]...[/code] blocks.
+ */
+function extractTopLevelTableBlocks(
+  inner: string,
+  tagName: 'tr' | 'td'
+): Array<{ attr: string; body: string }> {
+  const lower = toAsciiLower(inner);
+  const codeRanges = findCodeRanges(lower);
+  const tokenRe =
+    tagName === 'tr'
+      ? /\[(\/)?(table|tr)(?:(?=\])|([^\]]*))\]/gi
+      : /\[(\/)?(table|td)(?:(?=\])|([^\]]*))\]/gi;
+
+  const results: Array<{ attr: string; body: string }> = [];
+  let tableDepth = 0;
+  let targetDepth = 0;
+  let openAttr = '';
+  let bodyStart = -1;
+  let codeIdx = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = tokenRe.exec(inner)) !== null) {
+    const pos = m.index;
+    while (codeIdx < codeRanges.length && codeRanges[codeIdx][1] <= pos) {
+      codeIdx += 1;
+    }
+    if (codeIdx < codeRanges.length && pos >= codeRanges[codeIdx][0]) {
+      tokenRe.lastIndex = codeRanges[codeIdx][1];
+      continue;
+    }
+
+    const isClose = Boolean(m[1]);
+    const name = m[2].toLowerCase();
+    const attr = m[3] || '';
+
+    // Ensure tag name boundary (avoid matching e.g. [transparent] as [tr] or [tdfoo] as [td])
+    if (isClose) {
+      if (attr.trim() !== '') continue;
+    } else if (attr) {
+      const firstCh = attr[0];
+      if (name === 'td') {
+        if (!/[\s=\d]/.test(firstCh)) continue;
+      } else if (!/[\s=]/.test(firstCh)) {
+        continue;
+      }
+    }
+
+    if (name === 'table') {
+      if (!isClose) tableDepth += 1;
+      else if (tableDepth > 0) tableDepth -= 1;
+      continue;
+    }
+
+    // Only match top-level rows/cells belonging to the current table (tableDepth === 0)
+    if (tableDepth > 0) continue;
+
+    if (!isClose) {
+      if (targetDepth === 0) {
+        openAttr = attr;
+        bodyStart = pos + m[0].length;
+      }
+      targetDepth += 1;
+    } else if (targetDepth > 0) {
+      targetDepth -= 1;
+      if (targetDepth === 0 && bodyStart !== -1) {
+        results.push({
+          attr: openAttr,
+          body: inner.slice(bodyStart, pos),
+        });
+        bodyStart = -1;
+      }
+    }
+  }
+
+  return results;
+}
+
+function parseBbCodeInternal(
+  raw: string,
+  attachBase: string,
+  depth: number,
+  budget: ParseBudget
+): BbNode[] {
   if (!raw) return [];
-  if (depth >= MAX_DEPTH) {
+  if (depth >= MAX_DEPTH || budget.steps >= budget.maxSteps) {
     return [{ type: 'text', text: normalizeTextChunk(raw) }];
   }
 
-  let text = depth === 0 ? normalizeNgaHtmlToBbCode(raw) : raw.replace(/\r\n/g, '\n');
-
-  // Normalize NGA reply prefix: [b]Reply to [pid=123,456,1]Reply[/pid] Post by [uid=789]Name[/uid] (2026-12-01 12:00)[/b]
-  text = text.replace(
-    /\[b\]Reply to \[pid=(\d+)(?:,(\d+))?(?:,\d+)?\](?:Reply|Topic)\[\/pid\] Post by \[uid=(-?\d+)\]([^\[]*?)\[\/uid\](?:\s*\(([^)]+)\))?\[\/b\]\n*/gi,
-    (_, pid, tid, uid, author, time) =>
-      `[__reply_hdr pid=${pid} tid=${tid || ''} uid=${uid} time=${encodeURIComponent(time || '')}]${encodeURIComponent(author)}[/__reply_hdr]`
-  );
+  const text = depth === 0 ? normalizeNgaHtmlToBbCode(raw) : raw.replace(/\r\n/g, '\n');
+  const textLower = toAsciiLower(text);
+  const codeRanges = findCodeRanges(textLower);
+  const closeIndex = buildTagCloseIndex(text, textLower, codeRanges, budget);
 
   const nodes: BbNode[] = [];
   let cursor = 0;
 
   while (cursor < text.length) {
+    budget.steps += 1;
+    if (budget.steps > budget.maxSteps) {
+      pushTextWithBreaks(nodes, text.slice(cursor));
+      break;
+    }
+
     const openIdx = text.indexOf('[', cursor);
     if (openIdx === -1) {
       pushTextWithBreaks(nodes, text.slice(cursor));
@@ -333,9 +787,9 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
       continue;
     }
 
-    // Smile tag: [s:ac:blink] or [s:1]
+    // Smile tag: [s:ac:blink], [s:a2:那个&hellip;], or [s:1]
     if (/^s:/i.test(tagContent)) {
-      const code = tagContent.slice(2);
+      const code = unescapeNgaHtml(tagContent.slice(2));
       const smile = resolveNgaSmileUrl(code);
       if (smile) {
         nodes.push({
@@ -351,31 +805,28 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
       continue;
     }
 
-    // Match opening tag name + optional =attr
-    const tagMatch = tagContent.match(/^([a-zA-Z0-9_]+)(?:=([\s\S]*))?$/);
-    // Special internal reply header tag
-    if (tagContent.startsWith('__reply_hdr ')) {
-      const endTag = '[/__reply_hdr]';
-      const endIdx = text.indexOf(endTag, closeBracket + 1);
-      if (endIdx !== -1) {
-        const innerAuthor = decodeURIComponent(text.slice(closeBracket + 1, endIdx));
-        const pidM = tagContent.match(/pid=(\d+)/);
-        const tidM = tagContent.match(/tid=(\d*)/);
-        const uidM = tagContent.match(/uid=(-?\d+)/);
-        const timeM = tagContent.match(/time=([^\]\s]*)/);
+    // Lexer-stage NGA reply header recognition:
+    // [b]Reply to [pid=123,456,1]Reply[/pid] Post by [uid=789]Name[/uid] (2026-12-01 12:00)[/b]
+    // Parsed directly without synthetic pseudo-tags (unspoofable, URIError-free, skips [code]).
+    if (tagContent.toLowerCase() === 'b') {
+      REPLY_HEADER_RE.lastIndex = openIdx;
+      const hdrMatch = REPLY_HEADER_RE.exec(text);
+      if (hdrMatch) {
         nodes.push({
           type: 'replyHeader',
-          pid: pidM ? Number(pidM[1]) : undefined,
-          tid: tidM && tidM[1] ? Number(tidM[1]) : undefined,
-          uid: uidM ? Number(uidM[1]) : undefined,
-          author: normalizeTextChunk(innerAuthor),
-          time: timeM && timeM[1] ? decodeURIComponent(timeM[1]) : undefined,
+          pid: Number(hdrMatch[1]),
+          tid: hdrMatch[2] ? Number(hdrMatch[2]) : undefined,
+          uid: Number(hdrMatch[3]),
+          author: normalizeTextChunk(hdrMatch[4] || ''),
+          time: hdrMatch[5] ? normalizeTextChunk(hdrMatch[5]) : undefined,
         });
-        cursor = endIdx + endTag.length;
+        cursor = REPLY_HEADER_RE.lastIndex;
         continue;
       }
     }
 
+    // Match opening tag name + optional =attr
+    const tagMatch = tagContent.match(/^([a-zA-Z0-9_]+)(?:=([\s\S]*))?$/);
     if (!tagMatch) {
       nodes.push({ type: 'text', text: '[' });
       cursor = openIdx + 1;
@@ -385,36 +836,23 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
     const rawTagName = tagMatch[1].toLowerCase();
     const attr = tagMatch[2];
 
-    const supported = new Set([
-      'b',
-      'i',
-      'u',
-      'del',
-      's',
-      'color',
-      'size',
-      'align',
-      'heading',
-      'quote',
-      'collapse',
-      'img',
-      'url',
-      'tid',
-      'pid',
-      'uid',
-      'code',
-      'list',
-      'table',
-      'flash',
-    ]);
-
-    if (!supported.has(rawTagName)) {
+    if (!SUPPORTED_PAIR_TAGS.has(rawTagName)) {
       nodes.push({ type: 'text', text: text.slice(openIdx, closeBracket + 1) });
       cursor = closeBracket + 1;
       continue;
     }
 
-    const closing = findClosingTag(text, rawTagName, closeBracket + 1);
+    let closing: CloseSpan | undefined;
+    if (rawTagName === 'code') {
+      // [code] is non-nested: match the first literal [/code]
+      const closeStart = textLower.indexOf('[/code]', closeBracket + 1);
+      if (closeStart !== -1) {
+        closing = { closeStart, closeEnd: closeStart + '[/code]'.length };
+      }
+    } else {
+      closing = closeIndex.get(closeBracket + 1);
+    }
+
     if (!closing) {
       nodes.push({ type: 'text', text: text.slice(openIdx, closeBracket + 1) });
       cursor = closeBracket + 1;
@@ -426,23 +864,35 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
 
     switch (rawTagName) {
       case 'b':
-        nodes.push({ type: 'bold', children: parseBbCode(inner, attachBase, depth + 1) });
+        nodes.push({
+          type: 'bold',
+          children: parseBbCodeInternal(inner, attachBase, depth + 1, budget),
+        });
         break;
       case 'i':
-        nodes.push({ type: 'italic', children: parseBbCode(inner, attachBase, depth + 1) });
+        nodes.push({
+          type: 'italic',
+          children: parseBbCodeInternal(inner, attachBase, depth + 1, budget),
+        });
         break;
       case 'u':
-        nodes.push({ type: 'underline', children: parseBbCode(inner, attachBase, depth + 1) });
+        nodes.push({
+          type: 'underline',
+          children: parseBbCodeInternal(inner, attachBase, depth + 1, budget),
+        });
         break;
       case 'del':
       case 's':
-        nodes.push({ type: 'del', children: parseBbCode(inner, attachBase, depth + 1) });
+        nodes.push({
+          type: 'del',
+          children: parseBbCodeInternal(inner, attachBase, depth + 1, budget),
+        });
         break;
       case 'color':
         nodes.push({
           type: 'color',
           color: normalizeBbColor(attr || ''),
-          children: parseBbCode(inner, attachBase, depth + 1),
+          children: parseBbCodeInternal(inner, attachBase, depth + 1, budget),
         });
         break;
       case 'size': {
@@ -455,7 +905,7 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
         nodes.push({
           type: 'size',
           scale,
-          children: parseBbCode(inner, attachBase, depth + 1),
+          children: parseBbCodeInternal(inner, attachBase, depth + 1, budget),
         });
         break;
       }
@@ -465,16 +915,22 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
         nodes.push({
           type: 'align',
           align,
-          children: parseBbCode(inner, attachBase, depth + 1),
+          children: parseBbCodeInternal(inner, attachBase, depth + 1, budget),
         });
         break;
       }
       case 'heading':
-        nodes.push({ type: 'heading', children: parseBbCode(inner, attachBase, depth + 1) });
+        nodes.push({
+          type: 'heading',
+          children: parseBbCodeInternal(inner, attachBase, depth + 1, budget),
+        });
         break;
       case 'quote': {
         const cleanedInner = inner.replace(/^\n+|\n+$/g, '');
-        nodes.push({ type: 'quote', children: parseBbCode(cleanedInner, attachBase, depth + 1) });
+        nodes.push({
+          type: 'quote',
+          children: parseBbCodeInternal(cleanedInner, attachBase, depth + 1, budget),
+        });
         break;
       }
       case 'collapse': {
@@ -483,7 +939,7 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
         nodes.push({
           type: 'collapse',
           title,
-          children: parseBbCode(cleanedInner, attachBase, depth + 1),
+          children: parseBbCodeInternal(cleanedInner, attachBase, depth + 1, budget),
         });
         break;
       }
@@ -491,15 +947,23 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
         const resolved = resolveImageUrl(inner, attachBase);
         if (resolved) {
           nodes.push({ type: 'img', url: resolved });
+        } else if (inner.trim()) {
+          nodes.push({ type: 'text', text: normalizeTextChunk(inner.trim()) });
         }
         break;
       }
       case 'url': {
-        const href = unescapeNgaHtml((attr || inner).trim());
-        const children = attr
-          ? parseBbCode(inner, attachBase, depth + 1)
-          : [{ type: 'text', text: href } as BbNode];
-        nodes.push({ type: 'url', href, children });
+        const safeHref = sanitizeBbLinkHref(attr || inner);
+        if (safeHref) {
+          const children = attr
+            ? parseBbCodeInternal(inner, attachBase, depth + 1, budget)
+            : [{ type: 'text', text: safeHref } as BbNode];
+          nodes.push({ type: 'url', href: safeHref, children });
+        } else if (attr) {
+          nodes.push(...parseBbCodeInternal(inner, attachBase, depth + 1, budget));
+        } else if (inner.trim()) {
+          nodes.push({ type: 'text', text: normalizeTextChunk(inner.trim()) });
+        }
         break;
       }
       case 'tid': {
@@ -544,37 +1008,33 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
         nodes.push({ type: 'code', code: normalizeTextChunk(inner.replace(/^\n+|\n+$/g, '')) });
         break;
       case 'list': {
-        const rawItems = inner
-          .split(/\[\*\]/g)
-          .map((x) => x.trim())
-          .filter(Boolean);
+        const rawItems = splitTopLevelListItems(inner);
         nodes.push({
           type: 'list',
-          items: rawItems.map((item) => parseBbCode(item, attachBase, depth + 1)),
+          items: rawItems.map((item) => parseBbCodeInternal(item, attachBase, depth + 1, budget)),
         });
         break;
       }
       case 'table': {
         const rows: BbTableCell[][] = [];
-        const trRe = /\[tr[^\]]*\]([\s\S]*?)\[\/tr\]/gi;
-        let trMatch: RegExpExecArray | null;
-        while ((trMatch = trRe.exec(inner)) !== null) {
-          const rowInner = trMatch[1];
+        const trBlocks = extractTopLevelTableBlocks(inner, 'tr');
+        for (const tr of trBlocks) {
           const cells: BbTableCell[] = [];
-          const tdRe = /\[td([^\]]*)\]([\s\S]*?)\[\/td\]/gi;
-          let tdMatch: RegExpExecArray | null;
-          while ((tdMatch = tdRe.exec(rowInner)) !== null) {
-            const tdAttr = (tdMatch[1] || '').trim();
-            const cellBody = tdMatch[2].replace(/^\n+|\n+$/g, '');
-            const colspanM = tdAttr.match(/colspan\s*=\s*(\d+)/i);
+          const tdBlocks = extractTopLevelTableBlocks(tr.body, 'td');
+          for (const td of tdBlocks) {
+            const tdAttr = td.attr.trim();
+            const cellBody = td.body.replace(/^\n+|\n+$/g, '');
+            const colspanM = tdAttr.match(/(?:^|\s)colspan\s*=\s*(\d+)/i);
             const widthM =
-              tdAttr.match(/width\s*=\s*(\d+)/i) || tdAttr.match(/^=?(\d{1,3})$/);
+              tdAttr.match(/(?:^|\s)width\s*=\s*(\d+)/i) || tdAttr.match(/^=?(\d{1,3})$/);
             const colspan = colspanM ? Math.max(1, Math.min(8, Number(colspanM[1]) || 1)) : 1;
-            const widthWeight = widthM ? Math.max(5, Math.min(100, Number(widthM[1]) || 0)) : undefined;
+            const widthWeight = widthM
+              ? Math.max(5, Math.min(100, Number(widthM[1]) || 0))
+              : undefined;
             cells.push({
               colspan,
               widthWeight,
-              children: parseBbCode(cellBody, attachBase, depth + 1),
+              children: parseBbCodeInternal(cellBody, attachBase, depth + 1, budget),
             });
           }
           if (cells.length > 0) {
@@ -584,23 +1044,36 @@ export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', 
         if (rows.length > 0) {
           nodes.push({ type: 'table', rows });
         } else {
-          nodes.push(...parseBbCode(inner, attachBase, depth + 1));
+          nodes.push(...parseBbCodeInternal(inner, attachBase, depth + 1, budget));
         }
         break;
       }
       case 'flash': {
-        const href = unescapeNgaHtml(inner.trim());
-        nodes.push({
-          type: 'url',
-          href,
-          children: [{ type: 'text', text: `[多媒体链接] ${href}` }],
-        });
+        const safeHref = sanitizeBbLinkHref(inner);
+        if (safeHref) {
+          nodes.push({
+            type: 'url',
+            href: safeHref,
+            children: [{ type: 'text', text: `[多媒体链接] ${safeHref}` }],
+          });
+        } else if (inner.trim()) {
+          nodes.push({ type: 'text', text: normalizeTextChunk(inner.trim()) });
+        }
         break;
       }
     }
   }
 
   return nodes;
+}
+
+export function parseBbCode(raw: string, attachBase = 'img.nga.cn/attachments', depth = 0): BbNode[] {
+  if (!raw) return [];
+  const budget: ParseBudget = {
+    steps: 0,
+    maxSteps: Math.min(MAX_PARSE_STEPS, Math.max(20_000, raw.length * 8)),
+  };
+  return parseBbCodeInternal(raw, attachBase, depth, budget);
 }
 
 function pushTextWithBreaks(nodes: BbNode[], chunk: string) {
@@ -630,18 +1103,232 @@ export function extractImagesFromBbNodes(nodes: BbNode[]): string[] {
   return urls;
 }
 
+function stripNestedBbBlock(input: string, tagName: string): string {
+  const lower = toAsciiLower(input);
+  if (!lower.includes(`[${tagName}`)) return input;
+  const tokenRe = new RegExp(`\\[(\\/)?${tagName}(?:=[^\\]]*)?\\]`, 'gi');
+  let depth = 0;
+  let outerStart = -1;
+  let out = '';
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = tokenRe.exec(input)) !== null) {
+    if (!m[1]) {
+      if (depth === 0) {
+        out += input.slice(lastIdx, m.index);
+        outerStart = m.index;
+      }
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      if (depth === 0) {
+        lastIdx = tokenRe.lastIndex;
+        outerStart = -1;
+      }
+    }
+  }
+
+  if (depth === 0) {
+    out += input.slice(lastIdx);
+  } else if (outerStart !== -1) {
+    // Unclosed tag: keep remaining content so text is not swallowed
+    out += input.slice(outerStart);
+  }
+  return out;
+}
+
+function replaceImgBlocksLinear(input: string): string {
+  const lower = toAsciiLower(input);
+  if (!lower.includes('[img]')) return input;
+  let out = '';
+  let pos = 0;
+  while (pos < input.length) {
+    const start = lower.indexOf('[img]', pos);
+    if (start === -1) {
+      out += input.slice(pos);
+      break;
+    }
+    const end = lower.indexOf('[/img]', start + 5);
+    if (end === -1) {
+      out += input.slice(pos);
+      break;
+    }
+    out += input.slice(pos, start) + '[图片]';
+    pos = end + 6;
+  }
+  return out;
+}
+
+/**
+ * Linear O(N) removal of NGA reply headers for plain-text preview (eliminates ReDoS).
+ */
+function stripReplyHeadersLinear(input: string): string {
+  let text = input;
+
+  // Pass 1: [b]Reply to [pid=...]Reply|Topic[/pid]...[/b]
+  const lower1 = toAsciiLower(text);
+  const boldPrefix = '[b]reply to [pid=';
+  if (lower1.includes(boldPrefix) && lower1.includes('[/b]')) {
+    let out = '';
+    let pos = 0;
+    while (pos < text.length) {
+      const start = lower1.indexOf(boldPrefix, pos);
+      if (start === -1) {
+        out += text.slice(pos);
+        break;
+      }
+      const pidClose = text.indexOf(']', start + boldPrefix.length);
+      if (pidClose === -1) {
+        out += text.slice(pos);
+        break;
+      }
+      if (pidClose === start + boldPrefix.length) {
+        out += text.slice(pos, pidClose + 1);
+        pos = pidClose + 1;
+        continue;
+      }
+      const afterBracket = pidClose + 1;
+      if (
+        !lower1.startsWith('reply[/pid]', afterBracket) &&
+        !lower1.startsWith('topic[/pid]', afterBracket)
+      ) {
+        out += text.slice(pos, afterBracket);
+        pos = afterBracket;
+        continue;
+      }
+      const afterPid = afterBracket + 11;
+      const closeB = lower1.indexOf('[/b]', afterPid);
+      if (closeB === -1) {
+        out += text.slice(pos);
+        break;
+      }
+      out += text.slice(pos, start);
+      pos = closeB + 4;
+    }
+    text = out;
+  }
+
+  // Pass 2: bare Reply to [pid=...]Reply|Topic[/pid] Post by [uid=...]...[/uid] (...)
+  const lower2 = toAsciiLower(text);
+  const barePrefix = 'reply to [pid=';
+  if (lower2.includes(barePrefix)) {
+    let out = '';
+    let pos = 0;
+    while (pos < text.length) {
+      const start = lower2.indexOf(barePrefix, pos);
+      if (start === -1) {
+        out += text.slice(pos);
+        break;
+      }
+      const pidClose = text.indexOf(']', start + barePrefix.length);
+      if (pidClose === -1) {
+        out += text.slice(pos);
+        break;
+      }
+      if (pidClose === start + barePrefix.length) {
+        out += text.slice(pos, pidClose + 1);
+        pos = pidClose + 1;
+        continue;
+      }
+      const afterBracket = pidClose + 1;
+      if (
+        !lower2.startsWith('reply[/pid]', afterBracket) &&
+        !lower2.startsWith('topic[/pid]', afterBracket)
+      ) {
+        out += text.slice(pos, afterBracket);
+        pos = afterBracket;
+        continue;
+      }
+      const afterPid = afterBracket + 11;
+      const postByPrefix = ' post by [uid=';
+      if (!lower2.startsWith(postByPrefix, afterPid)) {
+        out += text.slice(pos, afterPid);
+        pos = afterPid;
+        continue;
+      }
+      const uidValStart = afterPid + postByPrefix.length;
+      const uidClose = text.indexOf(']', uidValStart);
+      if (uidClose === -1) {
+        out += text.slice(pos);
+        break;
+      }
+      const uidVal = text.slice(uidValStart, uidClose);
+      if (!/^-?\d+$/.test(uidVal)) {
+        out += text.slice(pos, uidClose + 1);
+        pos = uidClose + 1;
+        continue;
+      }
+      const afterUidOpen = uidClose + 1;
+      // Scan forward to the very first '[' so the loop stays strictly O(N) even with
+      // repeated unclosed Reply-to prefixes before a trailing [/uid].
+      const firstBracket = text.indexOf('[', afterUidOpen);
+      if (firstBracket === -1) {
+        out += text.slice(pos);
+        break;
+      }
+      if (!lower2.startsWith('[/uid]', firstBracket)) {
+        out += text.slice(pos, firstBracket);
+        pos = firstBracket;
+        continue;
+      }
+      let endPos = firstBracket + 6;
+      // Optional trailing timestamp in parentheses on the same line: " (2026-12-04 14:01)"
+      let scan = endPos;
+      while (scan < text.length && (text[scan] === ' ' || text[scan] === '\t')) {
+        scan += 1;
+      }
+      if (scan < text.length && text[scan] === '(') {
+        const parenClose = text.indexOf(')', scan + 1);
+        const nlInParen = text.indexOf('\n', scan + 1);
+        if (
+          parenClose !== -1 &&
+          parenClose > scan + 1 &&
+          (nlInParen === -1 || nlInParen > parenClose)
+        ) {
+          endPos = parenClose + 1;
+        }
+      }
+      out += text.slice(pos, start);
+      pos = endPos;
+    }
+    text = out;
+  }
+
+  return text;
+}
+
+function truncateByCodePoints(text: string, maxLen: number): string {
+  if (maxLen <= 0) return '';
+  if (text.length <= maxLen) return text;
+  const chars = Array.from(text);
+  if (chars.length <= maxLen) return text;
+  return chars.slice(0, maxLen).join('') + '…';
+}
+
 export function bbCodeToPlainPreview(raw: string, maxLen = 120): string {
-  const cleaned = unescapeNgaHtml(raw)
-    .replace(/<br\s*\/?>/gi, ' ')
-    .replace(/<[^>]+>/g, '')
-    .replace(/\[quote\][\s\S]*?\[\/quote\]/gi, '')
-    .replace(/\[b\]Reply to \[pid=[^\]]+\](?:Reply|Topic)\[\/pid\][\s\S]*?\[\/b\]/gi, '')
-    .replace(/Reply to \[pid=[^\]]+\](?:Reply|Topic)\[\/pid\] Post by \[uid=-?\d+\][^\[]*\[\/uid\](?:\s*\([^)]+\))?/gi, '')
+  if (!raw) return '';
+  // Strip real HTML tags BEFORE entity decoding so escaped angle brackets like
+  // "Array&lt;string&gt;" and raw comparisons like "DPS < 5万 且 装等 > 620" stay intact.
+  let withoutHtml = raw;
+  const lastGt = raw.lastIndexOf('>');
+  if (lastGt !== -1) {
+    const head = raw.slice(0, lastGt + 1);
+    const tail = raw.slice(lastGt + 1);
+    withoutHtml =
+      head
+        .replace(/<br\s*\/?>/gi, ' ')
+        .replace(/<\/?(?:p|div|li|tr|h[1-6]|blockquote|hr)(?:\s[^>]*|\/)?>/gi, ' ')
+        .replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^>]*|\/)?>/g, '') + tail;
+  }
+
+  const withoutQuotes = stripNestedBbBlock(withoutHtml, 'quote');
+  const withoutImages = replaceImgBlocksLinear(withoutQuotes);
+  const withoutReplyHeaders = stripReplyHeadersLinear(withoutImages);
+  const stripped = withoutReplyHeaders
     .replace(/\[s:([^\]]+)\]/gi, '[$1]')
-    .replace(/\[img\][\s\S]*?\[\/img\]/gi, '[图片]')
-    .replace(/\[\/?[a-zA-Z0-9_]+(?:=[^\]]*)?\]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (cleaned.length <= maxLen) return cleaned;
-  return cleaned.slice(0, maxLen) + '…';
+    .replace(/\[\/?[a-zA-Z0-9_]+(?:=[^\]]*)?\]/g, '');
+
+  const cleaned = unescapeNgaHtml(stripped).replace(/\s+/g, ' ').trim();
+  return truncateByCodePoints(cleaned, maxLen);
 }

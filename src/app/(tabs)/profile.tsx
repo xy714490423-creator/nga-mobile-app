@@ -3,7 +3,7 @@ import { File, Paths } from 'expo-file-system';
 import { Image as ExpoImage } from 'expo-image';
 import * as ImagePicker from 'expo-image-picker';
 import { useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   LayoutAnimation,
@@ -17,6 +17,7 @@ import {
   UIManager,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -43,8 +44,15 @@ import type { UpdateCheckResult } from '@/services/updater';
 import type { ThemePreference } from '@/types/nga';
 import { ngaAlert } from '@/services/ngaDialog';
 
+const CUSTOM_WALLPAPER_FILENAME_RE = /^nga_custom_bg_\d+\.jpg$/;
+
+function normalizeDirUri(uri: string): string {
+  return uri.replace(/\/+$/, '');
+}
+
 export default function ProfileScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const {
     session,
     profile,
@@ -72,11 +80,66 @@ export default function ProfileScreen() {
   } = useApp();
 
   const [pickingWallpaper, setPickingWallpaper] = useState(false);
+  const pickingWallpaperRef = useRef(false);
+  const mountedRef = useRef(true);
   const [themeExpanded, setThemeExpanded] = useState(false);
   const [updateModalVisible, setUpdateModalVisible] = useState(false);
   const [latestUpdateInfo, setLatestUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [previewOpacity, setPreviewOpacity] = useState(cardOpacity);
+  const opacitySyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingOpacityRef = useRef<number | null>(null);
+  const setCardOpacityRef = useRef(setCardOpacity);
+  setCardOpacityRef.current = setCardOpacity;
   const localVersionInfo = getLocalAppVersionInfo();
   const { config: aiConfig, runtime: aiRuntime } = useAiConfig();
+
+  useEffect(() => {
+    setPreviewOpacity(cardOpacity);
+  }, [cardOpacity]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (opacitySyncTimerRef.current) {
+        clearTimeout(opacitySyncTimerRef.current);
+        opacitySyncTimerRef.current = null;
+      }
+      if (pendingOpacityRef.current !== null) {
+        const finalVal = pendingOpacityRef.current;
+        pendingOpacityRef.current = null;
+        setCardOpacityRef.current(finalVal).catch(() => undefined);
+      }
+    };
+  }, []);
+
+  const handleOpacityPreview = useCallback((next: number) => {
+    const safe = clampCardOpacity(next);
+    setPreviewOpacity(safe);
+    pendingOpacityRef.current = safe;
+    if (opacitySyncTimerRef.current) {
+      clearTimeout(opacitySyncTimerRef.current);
+    }
+    opacitySyncTimerRef.current = setTimeout(() => {
+      opacitySyncTimerRef.current = null;
+      const target = pendingOpacityRef.current;
+      pendingOpacityRef.current = null;
+      if (target !== null) {
+        setCardOpacityRef.current(target).catch(() => undefined);
+      }
+    }, 90);
+  }, []);
+
+  const handleOpacityCommit = useCallback((next: number) => {
+    const safe = clampCardOpacity(next);
+    if (opacitySyncTimerRef.current) {
+      clearTimeout(opacitySyncTimerRef.current);
+      opacitySyncTimerRef.current = null;
+    }
+    pendingOpacityRef.current = null;
+    setPreviewOpacity(safe);
+    setCardOpacityRef.current(safe).catch(() => undefined);
+  }, []);
 
   const toggleThemeSection = () => {
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
@@ -91,13 +154,17 @@ export default function ProfileScreen() {
         '潮牌街头';
 
   const handlePickCustomWallpaper = async () => {
+    if (pickingWallpaperRef.current) return;
+    pickingWallpaperRef.current = true;
+    const prevCustomUri =
+      backgroundPref.kind === 'custom' ? backgroundPref.uri : null;
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!perm.granted) {
         ngaAlert('需要相册权限', '请在系统设置中允许访问相册以选择自定义背景图片。');
         return;
       }
-      setPickingWallpaper(true);
+      if (mountedRef.current) setPickingWallpaper(true);
       const res = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
         allowsEditing: true,
@@ -107,19 +174,45 @@ export default function ProfileScreen() {
       if (res.canceled || !res.assets?.[0]?.uri) return;
 
       let finalUri = res.assets[0].uri;
+      let copiedNewFile = false;
       try {
         const src = new File(finalUri);
         const dest = new File(Paths.document, `nga_custom_bg_${Date.now()}.jpg`);
-        src.copy(dest);
-        finalUri = dest.uri;
+        await Promise.resolve(src.copy(dest));
+        if (dest.exists) {
+          finalUri = dest.uri;
+          copiedNewFile = true;
+        }
       } catch {
         // Fallback to original URI if copy fails on current platform
       }
       await setBackgroundPref({ kind: 'custom', uri: finalUri });
+
+      // Remove previous copied custom wallpaper file to prevent app document storage leaks
+      if (copiedNewFile && prevCustomUri && prevCustomUri !== finalUri) {
+        try {
+          const oldFile = new File(prevCustomUri);
+          const docDirUri = normalizeDirUri(Paths.document.uri);
+          const oldParentUri = normalizeDirUri(oldFile.parentDirectory.uri);
+          const isOwnedCustomBg =
+            Boolean(docDirUri) &&
+            oldParentUri === docDirUri &&
+            CUSTOM_WALLPAPER_FILENAME_RE.test(oldFile.name) &&
+            oldFile.uri !== finalUri;
+          if (isOwnedCustomBg && oldFile.exists) {
+            oldFile.delete();
+          }
+        } catch {
+          // ignore cleanup failure if old file was already removed or URI is invalid
+        }
+      }
     } catch (err) {
-      ngaAlert('设置背景失败', err instanceof Error ? err.message : '请稍后重试');
+      if (mountedRef.current) {
+        ngaAlert('设置背景失败', err instanceof Error ? err.message : '请稍后重试');
+      }
     } finally {
-      setPickingWallpaper(false);
+      pickingWallpaperRef.current = false;
+      if (mountedRef.current) setPickingWallpaper(false);
     }
   };
 
@@ -177,7 +270,9 @@ export default function ProfileScreen() {
     }
   };
 
-  const copperTotal = checkInStat?.moneyCopper ?? profile?.money ?? 0;
+  const rawCopper = Number(checkInStat?.moneyCopper ?? profile?.money ?? 0);
+  const isNegativeCopper = Number.isFinite(rawCopper) && rawCopper < 0;
+  const copperTotal = Number.isFinite(rawCopper) ? Math.abs(Math.trunc(rawCopper)) : 0;
   const goldCoins = Math.floor(copperTotal / 10000);
   const silverCoins = Math.floor((copperTotal % 10000) / 100);
   const copperCoins = copperTotal % 100;
@@ -196,7 +291,10 @@ export default function ProfileScreen() {
   return (
     <ScrollView
       style={[styles.container, { backgroundColor: palette.background }]}
-      contentContainerStyle={styles.content}
+      contentContainerStyle={[
+        styles.content,
+        { paddingBottom: 96 + Math.max(0, insets.bottom) },
+      ]}
     >
       {/* Account Card */}
       <View
@@ -380,6 +478,9 @@ export default function ProfileScreen() {
                   : '完成每日签到以解锁各分区发帖与回复权限'}
               </Text>
               <View style={styles.coinRow}>
+                {isNegativeCopper ? (
+                  <Text style={[styles.coinNum, subtleOutline, { color: palette.danger }]}>-</Text>
+                ) : null}
                 <View style={styles.coinItem}>
                   <Text style={[styles.coinNum, subtleOutline, { color: palette.text }]}>{goldCoins}</Text>
                   <View style={[styles.coinDot, { backgroundColor: '#F59E0B' }]} />
@@ -491,7 +592,7 @@ export default function ProfileScreen() {
                 主题、壁纸与字体
               </Text>
               <Text style={[styles.collapsibleSummary, subtleOutline, { color: palette.textMuted }]} numberOfLines={1}>
-                当前：{currentWallpaperLabel} · {Math.round(cardOpacity * 100)}% · {getFontScaleLabel(fontScale)}字号
+                当前：{currentWallpaperLabel} · {Math.round(previewOpacity * 100)}% · {getFontScaleLabel(fontScale)}字号
               </Text>
             </View>
           </View>
@@ -627,7 +728,11 @@ export default function ProfileScreen() {
             })}
 
             {backgroundPref.kind === 'custom' ? (
-              <Pressable onPress={handlePickCustomWallpaper} style={styles.wallpaperItem}>
+              <Pressable
+                disabled={pickingWallpaper}
+                onPress={handlePickCustomWallpaper}
+                style={[styles.wallpaperItem, pickingWallpaper && { opacity: 0.6 }]}
+              >
                 <View
                   style={[
                     styles.wallpaperThumbWrap,
@@ -716,10 +821,10 @@ export default function ProfileScreen() {
             </Text>
             <View style={styles.opacityValueRow}>
               <Text style={[styles.opacityPct, textOutline, { color: palette.accent }]}>
-                {Math.round(cardOpacity * 100)}%
+                {Math.round(previewOpacity * 100)}%
               </Text>
-              {Math.abs(cardOpacity - DEFAULT_CARD_OPACITY) > 0.01 ? (
-                <Pressable onPress={() => setCardOpacity(DEFAULT_CARD_OPACITY)} hitSlop={6}>
+              {Math.abs(previewOpacity - DEFAULT_CARD_OPACITY) > 0.01 ? (
+                <Pressable onPress={() => handleOpacityCommit(DEFAULT_CARD_OPACITY)} hitSlop={6}>
                   <Text style={[styles.resetLink, subtleOutline, { color: palette.textMuted }]}>
                     重置
                   </Text>
@@ -729,10 +834,9 @@ export default function ProfileScreen() {
           </View>
 
           <GlassOpacitySlider
-            value={cardOpacity}
-            onChange={(next) => {
-              setCardOpacity(next);
-            }}
+            value={previewOpacity}
+            onPreview={handleOpacityPreview}
+            onCommit={handleOpacityCommit}
           />
 
           <View style={styles.sliderHintRow}>
@@ -865,16 +969,22 @@ export default function ProfileScreen() {
 
 function GlassOpacitySlider({
   value,
-  onChange,
+  onPreview,
+  onCommit,
 }: {
   value: number;
-  onChange: (next: number) => void;
+  onPreview: (next: number) => void;
+  onCommit: (next: number) => void;
 }) {
   const { palette } = useApp();
   const trackRef = useRef<React.ComponentRef<typeof View> | null>(null);
   const trackMetricsRef = useRef<{ pageX: number; width: number }>({ pageX: 0, width: 0 });
-  const onChangeRef = useRef(onChange);
-  onChangeRef.current = onChange;
+  const latestValueRef = useRef(value);
+  latestValueRef.current = value;
+  const onPreviewRef = useRef(onPreview);
+  onPreviewRef.current = onPreview;
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
 
   const measureTrack = useCallback((cb?: () => void) => {
     trackRef.current?.measureInWindow((x: number, _y: number, width: number) => {
@@ -885,14 +995,24 @@ function GlassOpacitySlider({
     });
   }, []);
 
-  const updateFromPageX = useCallback((pageX: number) => {
+  const computeFromPageX = useCallback((pageX: number): number | null => {
     const { pageX: trackLeft, width } = trackMetricsRef.current;
-    if (width <= 0) return;
+    if (width <= 0) return null;
     const clampedX = Math.max(trackLeft, Math.min(trackLeft + width, pageX));
     const ratio = (clampedX - trackLeft) / width;
     const raw = MIN_CARD_OPACITY + ratio * (MAX_CARD_OPACITY - MIN_CARD_OPACITY);
-    onChangeRef.current(clampCardOpacity(raw));
+    return clampCardOpacity(raw);
   }, []);
+
+  const updateFromPageX = useCallback(
+    (pageX: number) => {
+      const next = computeFromPageX(pageX);
+      if (next === null) return;
+      latestValueRef.current = next;
+      onPreviewRef.current(next);
+    },
+    [computeFromPageX]
+  );
 
   const panResponder = useRef(
     PanResponder.create({
@@ -906,6 +1026,12 @@ function GlassOpacitySlider({
       onPanResponderMove: (e) => {
         updateFromPageX(e.nativeEvent.pageX);
       },
+      onPanResponderRelease: () => {
+        onCommitRef.current(latestValueRef.current);
+      },
+      onPanResponderTerminate: () => {
+        onCommitRef.current(latestValueRef.current);
+      },
     })
   ).current;
 
@@ -917,7 +1043,7 @@ function GlassOpacitySlider({
   return (
     <View style={styles.sliderRow}>
       <Pressable
-        onPress={() => onChange(clampCardOpacity(value - 0.05))}
+        onPress={() => onCommit(clampCardOpacity(value - 0.05))}
         hitSlop={8}
         style={[
           styles.sliderStepBtn,
@@ -960,7 +1086,7 @@ function GlassOpacitySlider({
       </View>
 
       <Pressable
-        onPress={() => onChange(clampCardOpacity(value + 0.05))}
+        onPress={() => onCommit(clampCardOpacity(value + 0.05))}
         hitSlop={8}
         style={[
           styles.sliderStepBtn,

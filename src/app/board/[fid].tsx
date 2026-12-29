@@ -16,6 +16,7 @@ import {
   FlatList as GHFlatList,
   RefreshControl as GHRefreshControl,
 } from 'react-native-gesture-handler';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { BoardIcon } from '@/components/BoardIcon';
 import { CatgirlBackdrop } from '@/components/CatgirlBackdrop';
@@ -42,6 +43,7 @@ const HOT_DAYS_OPTIONS: Array<{ days: NgaHotDays; label: string }> = [
 export default function BoardScreen() {
   const params = useLocalSearchParams<{ fid: string; stid?: string; name?: string }>();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const {
     session,
     palette,
@@ -81,10 +83,13 @@ export default function BoardScreen() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [pinning, setPinning] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorIsAppend, setErrorIsAppend] = useState(false);
   const listRef = useRef<React.ComponentRef<typeof GHFlatList<NgaThreadItem>>>(null);
   const loadingMoreRef = useRef(false);
+  const refreshingRef = useRef(false);
+  const pinningRef = useRef(false);
   const loadedTidsRef = useRef<Set<number>>(new Set());
   const hotAllThreadsRef = useRef<NgaThreadItem[]>([]);
   const hotLoadedKeyRef = useRef<string | null>(null);
@@ -137,7 +142,7 @@ export default function BoardScreen() {
         .catch(() => undefined)
         .finally(() => {
           activeThumbWorkersRef.current = Math.max(0, activeThumbWorkersRef.current - 1);
-          if (mountedRef.current && thumbEpochRef.current === epoch) {
+          if (mountedRef.current && thumbQueueRef.current.length > 0) {
             pumpThumbQueue();
           }
         });
@@ -327,14 +332,14 @@ export default function BoardScreen() {
       qOverride?: string,
       isRefresh = false
     ) => {
-      if (append && loadingMoreRef.current) return;
+      if (append && (loadingMoreRef.current || refreshingRef.current)) return;
       const q = qOverride !== undefined ? qOverride : activeQuery;
 
       if (filterMode === 'hot') {
         const cacheKey = `${fid}:${hotDays}:${session?.uid || ''}`;
         // Local pagination from cached hot list without re-requesting the server
         if (append) {
-          if (hotLoadedKeyRef.current !== cacheKey) return;
+          if (hotLoadedKeyRef.current !== cacheKey || refreshingRef.current) return;
           loadingMoreRef.current = true;
           const filtered = filterHotThreads(hotAllThreadsRef.current, q);
           const start = (targetPage - 1) * HOT_PAGE_SIZE;
@@ -378,6 +383,8 @@ export default function BoardScreen() {
         }
 
         const reqId = ++requestEpochRef.current;
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
         if (!isRefresh) setLoading(true);
         setErrorMsg(null);
         setErrorIsAppend(false);
@@ -389,7 +396,7 @@ export default function BoardScreen() {
             session,
             forceRefresh: isRefresh,
           });
-          if (reqId !== requestEpochRef.current) return;
+          if (!mountedRef.current || reqId !== requestEpochRef.current) return;
 
           if (res.forumName && res.forumName !== '版面主题' && res.forumName !== '版面热帖') {
             setBoardName(res.forumName);
@@ -427,7 +434,7 @@ export default function BoardScreen() {
             listRef.current?.scrollToOffset({ offset: 0, animated: false });
           }
         } catch (err) {
-          if (reqId !== requestEpochRef.current) return;
+          if (!mountedRef.current || reqId !== requestEpochRef.current) return;
           if (!isRefresh) {
             setThreads([]);
             setHasMore(false);
@@ -436,7 +443,7 @@ export default function BoardScreen() {
           setErrorIsAppend(false);
           setErrorMsg(err instanceof Error ? err.message : '加载版面热帖失败');
         } finally {
-          if (reqId === requestEpochRef.current) {
+          if (mountedRef.current && reqId === requestEpochRef.current) {
             setLoading(false);
             loadingMoreRef.current = false;
             setLoadingMore(false);
@@ -446,8 +453,11 @@ export default function BoardScreen() {
       }
 
       const reqId = append ? requestEpochRef.current : ++requestEpochRef.current;
-      if (targetPage === 1 && !append && !isRefresh) setLoading(true);
-      else if (append) {
+      if (!append) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+        if (targetPage === 1 && !isRefresh) setLoading(true);
+      } else {
         loadingMoreRef.current = true;
         setLoadingMore(true);
       }
@@ -464,7 +474,13 @@ export default function BoardScreen() {
           key: q || undefined,
           session,
         });
-        if (reqId !== requestEpochRef.current) return;
+        if (
+          !mountedRef.current ||
+          reqId !== requestEpochRef.current ||
+          (append && refreshingRef.current)
+        ) {
+          return;
+        }
 
         const fallbackName = params.name || (stid ? `合集 ${stid}` : `版面 ${fid}`);
         const resolvedName =
@@ -479,13 +495,15 @@ export default function BoardScreen() {
             name: resolvedName,
           }).catch(() => undefined);
         }
-        setSubForums(res.subForums);
-        // Apply NGA server default checkmarks only if user hasn't customized this board yet
-        if (!subFilterCustomizedRef.current && res.subForums.length > 0) {
-          const defaultHidden = res.subForums
-            .filter((sf) => sf.defaultSelected === false)
-            .map((sf) => sf.key);
-          setHiddenSubKeys(new Set(defaultHidden));
+        if (res.subForums.length > 0) {
+          setSubForums(res.subForums);
+          // Apply NGA server default checkmarks only if user hasn't customized this board yet
+          if (!subFilterCustomizedRef.current) {
+            const defaultHidden = res.subForums
+              .filter((sf) => sf.defaultSelected === false)
+              .map((sf) => sf.key);
+            setHiddenSubKeys(new Set(defaultHidden));
+          }
         }
 
         let addedUniqueCount: number | undefined;
@@ -493,12 +511,18 @@ export default function BoardScreen() {
           thumbEpochRef.current += 1;
           thumbQueueRef.current = [];
           thumbAttemptedRef.current = new Set();
-          loadedTidsRef.current = new Set(res.threads.map((x) => x.tid));
-          setThreads(res.threads);
+          const seen = new Set<number>();
+          const uniqueFirst = res.threads.filter((x) => {
+            if (seen.has(x.tid)) return false;
+            seen.add(x.tid);
+            return true;
+          });
+          loadedTidsRef.current = seen;
+          setThreads(uniqueFirst);
           // Immediately kick off lazy thumbnails for the top visible items on login-gated boards
-          const hasAnyApiThumb = res.threads.some((x) => (x.previewImages?.length || 0) > 0);
+          const hasAnyApiThumb = uniqueFirst.some((x) => (x.previewImages?.length || 0) > 0);
           if (!hasAnyApiThumb) {
-            enqueueLazyThumbnailsRef.current(res.threads.slice(0, 10));
+            enqueueLazyThumbnailsRef.current(uniqueFirst.slice(0, 10));
           }
         } else {
           const seen = loadedTidsRef.current;
@@ -523,7 +547,13 @@ export default function BoardScreen() {
           listRef.current?.scrollToOffset({ offset: 0, animated: false });
         }
       } catch (err) {
-        if (reqId !== requestEpochRef.current) return;
+        if (
+          !mountedRef.current ||
+          reqId !== requestEpochRef.current ||
+          (append && refreshingRef.current)
+        ) {
+          return;
+        }
         if (!append && !isRefresh) {
           setThreads([]);
           setHasMore(false);
@@ -532,7 +562,7 @@ export default function BoardScreen() {
         setErrorIsAppend(append);
         setErrorMsg(err instanceof Error ? err.message : '加载版面失败');
       } finally {
-        if (reqId === requestEpochRef.current) {
+        if (mountedRef.current && reqId === requestEpochRef.current) {
           setLoading(false);
           loadingMoreRef.current = false;
           setLoadingMore(false);
@@ -558,6 +588,18 @@ export default function BoardScreen() {
     if (activeBoardKey !== boardFilterKey) return;
     loadThreads(1, false);
   }, [activeBoardKey, boardFilterKey, loadThreads]);
+
+  const handleRefresh = useCallback(async () => {
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
+    if (mountedRef.current) setRefreshing(true);
+    try {
+      await loadThreads(1, false, undefined, true);
+    } finally {
+      refreshingRef.current = false;
+      if (mountedRef.current) setRefreshing(false);
+    }
+  }, [loadThreads]);
 
   useFocusEffect(
     useCallback(() => {
@@ -678,7 +720,12 @@ export default function BoardScreen() {
   };
 
   const resetListForFilterSwitch = () => {
+    requestEpochRef.current += 1;
+    thumbEpochRef.current += 1;
+    thumbQueueRef.current = [];
+    thumbAttemptedRef.current = new Set();
     loadingMoreRef.current = false;
+    loadedTidsRef.current = new Set();
     setLoadingMore(false);
     setThreads([]);
     setHasMore(false);
@@ -771,16 +818,31 @@ export default function BoardScreen() {
           headerRight: () => (
             <View style={styles.headerRight}>
               <Pressable
+                disabled={pinning}
                 onPress={() => {
+                  if (pinningRef.current) return;
+                  pinningRef.current = true;
+                  setPinning(true);
                   togglePinBoard({
                     fid: fid || '0',
                     stid: stid || undefined,
                     name: boardName,
-                  }).catch((err) => {
-                    ngaAlert('操作失败', err instanceof Error ? err.message : '更新收藏版面失败');
-                  });
+                  })
+                    .catch((err) => {
+                      if (mountedRef.current) {
+                        ngaAlert(
+                          '操作失败',
+                          err instanceof Error ? err.message : '更新收藏版面失败'
+                        );
+                      }
+                    })
+                    .finally(() => {
+                      pinningRef.current = false;
+                      if (mountedRef.current) setPinning(false);
+                    });
                 }}
                 hitSlop={8}
+                style={{ opacity: pinning ? 0.5 : 1 }}
               >
                 <Ionicons
                   name={pinned ? 'star' : 'star-outline'}
@@ -1076,17 +1138,17 @@ export default function BoardScreen() {
           <GHFlatList
             ref={listRef}
             data={visibleThreads}
-            keyExtractor={(item, idx) => `${item.tid}_${idx}`}
-            contentContainerStyle={visibleThreads.length === 0 ? styles.emptyList : styles.listContent}
+            keyExtractor={(item) => String(item.tid)}
+            contentContainerStyle={
+              visibleThreads.length === 0
+                ? [styles.emptyList, { paddingBottom: 24 + Math.max(0, insets.bottom) }]
+                : [styles.listContent, { paddingBottom: 28 + Math.max(0, insets.bottom) }]
+            }
             overScrollMode="always"
             refreshControl={
               <GHRefreshControl
                 refreshing={refreshing}
-                onRefresh={async () => {
-                  setRefreshing(true);
-                  await loadThreads(1, false, undefined, true);
-                  setRefreshing(false);
-                }}
+                onRefresh={handleRefresh}
                 colors={[filterMode === 'hot' ? hotAccentColor : palette.accent]}
                 progressBackgroundColor={palette.surface}
                 tintColor={filterMode === 'hot' ? hotAccentColor : palette.accent}
@@ -1128,7 +1190,14 @@ export default function BoardScreen() {
             onViewableItemsChanged={handleViewableItemsChangedRef.current}
             onEndReachedThreshold={0.4}
             onEndReached={() => {
-              if (hasMore && !loadingMore && !loading && !errorMsg) {
+              if (
+                hasMore &&
+                !loadingMore &&
+                !loading &&
+                !refreshing &&
+                !refreshingRef.current &&
+                !errorMsg
+              ) {
                 loadThreads(page + 1, true);
               }
             }}
@@ -1151,6 +1220,9 @@ export default function BoardScreen() {
                   <Pressable
                     onPress={() => {
                       hotLoadedKeyRef.current = null;
+                      if (filterMode === 'hot') {
+                        ngaApi.clearBoardHotCache(fid);
+                      }
                       loadThreads(1, false);
                     }}
                     style={[styles.retryBtn, { borderColor: filterMode === 'hot' ? hotAccentColor : palette.accent }]}
@@ -1172,12 +1244,22 @@ export default function BoardScreen() {
                 </View>
               ) : errorMsg && visibleThreads.length > 0 ? (
                 <Pressable
-                  onPress={() =>
-                    errorIsAppend ? loadThreads(page + 1, true) : loadThreads(1, false)
-                  }
+                  disabled={refreshing || loadingMore || loading}
+                  onPress={() => {
+                    if (errorIsAppend) {
+                      loadThreads(page + 1, true);
+                    } else {
+                      hotLoadedKeyRef.current = null;
+                      handleRefresh();
+                    }
+                  }}
                   style={[
                     styles.footerErrorCard,
-                    { backgroundColor: palette.card, borderColor: palette.accent },
+                    {
+                      backgroundColor: palette.card,
+                      borderColor: palette.accent,
+                      opacity: refreshing || loadingMore || loading ? 0.6 : 1,
+                    },
                   ]}
                 >
                   <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.footerErrorText, { color: palette.text }]}>
@@ -1191,10 +1273,15 @@ export default function BoardScreen() {
                 </Pressable>
               ) : hasMore && visibleThreads.length > 0 ? (
                 <Pressable
+                  disabled={refreshing || loadingMore || loading}
                   onPress={() => loadThreads(page + 1, true)}
                   style={[
                     styles.loadMoreBtn,
-                    { backgroundColor: palette.card, borderColor: palette.glassBorder },
+                    {
+                      backgroundColor: palette.card,
+                      borderColor: palette.glassBorder,
+                      opacity: refreshing || loadingMore || loading ? 0.6 : 1,
+                    },
                   ]}
                 >
                   <Text {...ANDROID_SAFE_TEXT_PROPS} style={[styles.loadMoreText, { color: palette.accent }]}>
@@ -1220,7 +1307,13 @@ export default function BoardScreen() {
         animationType="slide"
         onRequestClose={() => setSubModalVisible(false)}
       >
-        <Pressable style={styles.sheetBackdrop} onPress={() => setSubModalVisible(false)}>
+        <Pressable
+          style={[
+            styles.sheetBackdrop,
+            { paddingBottom: 14 + Math.max(0, insets.bottom) },
+          ]}
+          onPress={() => setSubModalVisible(false)}
+        >
           <Pressable onPress={() => undefined} style={styles.sheetHost}>
             <GlassSurface variant="floating" borderRadius={26} contentStyle={styles.sheetInner}>
               <View style={styles.sheetHeader}>

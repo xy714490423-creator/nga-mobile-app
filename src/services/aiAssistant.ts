@@ -24,6 +24,9 @@ export interface AiChatRequest extends AiRuntimeEndpoint {
   messages: AiChatMessage[];
   maxTokens?: number;
   timeoutMs?: number;
+  signal?: AbortSignal;
+  disableThinking?: boolean;
+  expectJson?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -82,24 +85,144 @@ export class AiRequestError extends Error {
   status?: number;
   isRateLimit?: boolean;
   isAuthError?: boolean;
+  isAborted?: boolean;
 
   constructor(
     message: string,
-    opts?: { status?: number; isRateLimit?: boolean; isAuthError?: boolean }
+    opts?: { status?: number; isRateLimit?: boolean; isAuthError?: boolean; isAborted?: boolean }
   ) {
     super(message);
     this.name = 'AiRequestError';
     this.status = opts?.status;
     this.isRateLimit = opts?.isRateLimit;
     this.isAuthError = opts?.isAuthError;
+    this.isAborted = opts?.isAborted;
   }
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Masks API keys, Bearer tokens, query key params, and URL userinfo before
+ * any error message or upstream body snippet is surfaced to UI or logs.
+ */
+export function redactSensitiveText(
+  text: string,
+  secrets?: Array<string | undefined | null>
+): string {
+  if (!text) return '';
+  let out = text;
+
+  if (secrets && secrets.length > 0) {
+    for (const rawSecret of secrets) {
+      const secret = typeof rawSecret === 'string' ? rawSecret.trim() : '';
+      if (secret.length < 4) continue;
+      out = out.replace(new RegExp(escapeRegExp(secret), 'g'), '***REDACTED***');
+      try {
+        const encoded = encodeURIComponent(secret);
+        if (encoded !== secret && encoded.length >= 4) {
+          out = out.replace(new RegExp(escapeRegExp(encoded), 'g'), '***REDACTED***');
+        }
+      } catch {
+        // ignore encode errors
+      }
+    }
+  }
+
+  // Authorization Bearer tokens
+  out = out.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1***REDACTED***');
+  // Query parameter keys/tokens (?key=..., &api_key=..., &token=...)
+  out = out.replace(
+    /([?&](?:api_?key|key|token|access_token|secret)=)([^&\s'"<>]+)/gi,
+    '$1***REDACTED***'
+  );
+  // Common API key formats (OpenAI/Anthropic/DashScope/OpenRouter sk-*, Google AIza*)
+  out = out.replace(/\bsk-(?:proj-|ant-|sp-|or-v1-)?[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])/g, '***REDACTED***');
+  out = out.replace(/\bAIza[0-9A-Za-z_-]{8,}(?![A-Za-z0-9_-])/g, '***REDACTED***');
+  // URL embedded userinfo (https://user:pass@host)
+  out = out.replace(/(https?:\/\/)([^/\s@]+)@/gi, '$1***REDACTED***@');
+
+  return out;
+}
+
+function hasExplicitNonHttpScheme(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (/^https?:\/\//i.test(trimmed)) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return true;
+  // Detect non-http schemes without // (javascript:..., file:..., data:...) while
+  // allowing host:port forms like localhost:11434 or example.com:8443/v1.
+  const m = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/);
+  if (m) {
+    const afterColon = m[2];
+    if (!/^\d+(?:\/|$)/.test(afterColon)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isLocalOrPrivateAiHost(hostname: string): boolean {
+  let host = hostname.trim().toLowerCase().replace(/\.+$/, '');
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  const zoneIdx = host.indexOf('%');
+  if (zoneIdx >= 0) {
+    host = host.slice(0, zoneIdx);
+  }
+  if (!host) return false;
+
+  if (
+    host === 'localhost' ||
+    host === 'ip6-localhost' ||
+    host === 'ip6-loopback' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local')
+  ) {
+    return true;
+  }
+
+  // IPv6 loopback / private ULA / link-local (ONLY for actual IPv6 literals containing ':')
+  if (
+    host.includes(':') &&
+    (host === '::1' ||
+      /^0*(?::0*)*:0*1$/.test(host) ||
+      /^f[cd][0-9a-f]{2}:/i.test(host) ||
+      /^fe[89ab][0-9a-f]:/i.test(host))
+  ) {
+    return true;
+  }
+
+  // IPv4 loopback & RFC1918 private LAN ranges
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b, c, d] = ipv4Match.slice(1).map(Number);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    if (a === 127) return true;
+    if (a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+
+  return false;
 }
 
 function ensureHttpScheme(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(trimmed)) {
+  if (/^\[::1\](?::\d+)?(?:\/|$)/i.test(trimmed)) {
+    return `http://${trimmed}`;
+  }
+  if (/^::1(?:\/|$)/i.test(trimmed)) {
+    return `http://[::1]${trimmed.slice(3)}`;
+  }
+  if (
+    /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(trimmed) ||
+    /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.local(?::\d+)?(?:\/|$)/i.test(trimmed)
+  ) {
     return `http://${trimmed}`;
   }
   return `https://${trimmed}`;
@@ -109,6 +232,59 @@ function stripTrailingSlashes(url: string): string {
   return url.replace(/\/+$/, '');
 }
 
+function stripUrlSecretsAndQuery(rawUrl: string): string {
+  const withScheme = ensureHttpScheme(rawUrl);
+  if (!withScheme) return '';
+  try {
+    const parsed = new URL(withScheme);
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return stripTrailingSlashes(parsed.toString());
+  } catch {
+    return stripTrailingSlashes(withScheme.split(/[?#]/)[0]);
+  }
+}
+
+function sanitizeAndValidateBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new AiRequestError('尚未配置 API 接口地址，请先在「AI 助手设置」中填写');
+  }
+  if (hasExplicitNonHttpScheme(trimmed)) {
+    throw new AiRequestError('API 接口地址仅支持 https:// 或本地 http:// 协议');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(ensureHttpScheme(trimmed));
+  } catch {
+    throw new AiRequestError('API 接口地址格式无效，请检查域名或 IP:端口是否正确');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new AiRequestError('API 接口地址仅支持 https:// 或本地 http:// 协议');
+  }
+  if (!parsed.hostname) {
+    throw new AiRequestError('API 接口地址缺少有效的主机名或 IP');
+  }
+
+  if (parsed.protocol === 'http:' && !isLocalOrPrivateAiHost(parsed.hostname)) {
+    throw new AiRequestError(
+      '公网 API 接口地址必须使用 https:// 加密连接（仅本机或局域网私网开发地址允许 http://）'
+    );
+  }
+
+  // Strip accidentally pasted query (?key=...), hash, and userinfo credentials
+  parsed.username = '';
+  parsed.password = '';
+  parsed.search = '';
+  parsed.hash = '';
+
+  return stripTrailingSlashes(parsed.toString());
+}
+
 /**
  * Normalizes an OpenAI-compatible base URL while preserving custom paths & ports
  * such as:
@@ -116,25 +292,34 @@ function stripTrailingSlashes(url: string): string {
  * - https://open.bigmodel.cn/api/coding/paas/v4
  * - https://dashscope.aliyuncs.com/compatible-mode/v1
  * - http://192.168.1.20:11434 (auto-appends /v1)
+ * - http://[::1]:11434 (auto-appends /v1)
  * - http://192.168.1.20:8080/v1/chat/completions (strips /chat/completions)
  */
 export function normalizeOpenAiBaseUrl(raw: string): string {
-  const withScheme = stripTrailingSlashes(ensureHttpScheme(raw));
-  if (!withScheme) return '';
+  const cleaned = stripUrlSecretsAndQuery(raw);
+  if (!cleaned) return '';
 
-  const withoutSuffix = withScheme
+  const withoutSuffix = cleaned
     .replace(/\/chat\/completions$/i, '')
     .replace(/\/models$/i, '');
 
-  const match = withoutSuffix.match(/^(https?:\/\/[^/]+)(\/.*)?$/i);
-  if (!match) return withoutSuffix;
-
-  const origin = match[1];
-  const pathname = stripTrailingSlashes(match[2] || '');
-  if (!pathname) {
-    return `${origin}/v1`;
+  try {
+    const parsed = new URL(withoutSuffix);
+    const pathname = stripTrailingSlashes(parsed.pathname || '');
+    if (!pathname) {
+      return `${parsed.origin}/v1`;
+    }
+    return `${parsed.origin}${pathname}`;
+  } catch {
+    const match = withoutSuffix.match(/^(https?:\/\/[^/]+)(\/.*)?$/i);
+    if (!match) return withoutSuffix;
+    const origin = match[1];
+    const pathname = stripTrailingSlashes(match[2] || '');
+    if (!pathname) {
+      return `${origin}/v1`;
+    }
+    return `${origin}${pathname}`;
   }
-  return `${origin}${pathname}`;
 }
 
 export function buildOpenAiChatUrl(baseUrl: string): string {
@@ -148,9 +333,9 @@ export function buildOpenAiModelsUrl(baseUrl: string): string {
 }
 
 export function normalizeGoogleBaseUrl(raw: string): string {
-  const withScheme = stripTrailingSlashes(ensureHttpScheme(raw));
-  if (!withScheme) return 'https://generativelanguage.googleapis.com';
-  return withScheme.replace(/\/(v1beta|v1)(\/models.*)?$/i, '');
+  const cleaned = stripUrlSecretsAndQuery(raw);
+  if (!cleaned) return 'https://generativelanguage.googleapis.com';
+  return cleaned.replace(/\/(v1beta|v1)(\/models.*)?$/i, '');
 }
 
 export function buildGoogleGenerateUrl(baseUrl: string, model: string): string {
@@ -165,9 +350,9 @@ export function buildGoogleModelsUrl(baseUrl: string): string {
 }
 
 export function normalizeAnthropicBaseUrl(raw: string): string {
-  const withScheme = stripTrailingSlashes(ensureHttpScheme(raw));
-  if (!withScheme) return 'https://api.anthropic.com/v1';
-  const stripped = withScheme
+  const cleaned = stripUrlSecretsAndQuery(raw);
+  if (!cleaned) return 'https://api.anthropic.com/v1';
+  const stripped = cleaned
     .replace(/\/v1\/messages$/i, '/v1')
     .replace(/\/messages$/i, '')
     .replace(/\/models$/i, '');
@@ -185,23 +370,104 @@ export function buildAnthropicModelsUrl(baseUrl: string): string {
   return `${normalizeAnthropicBaseUrl(baseUrl)}/models`;
 }
 
-function extractApiErrorDetail(payload: unknown, rawText: string): string {
+function isOfficialAnthropicEndpoint(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'api.anthropic.com' || host.endsWith('.anthropic.com');
+  } catch {
+    return false;
+  }
+}
+
+function isOpenAiReasoningModel(model: string): boolean {
+  return /^(?:openai\/)?(?:o1|o3|o4|gpt-5)(?:$|[-_.])/i.test(model.trim());
+}
+
+function isThinkingOrReasoningModel(protocol: AiProtocol, model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  if (!lower) return false;
+  if (isOpenAiReasoningModel(lower)) return true;
+  if (protocol === 'google' && /gemini-(?:2\.5|3|4)|thinking/i.test(lower)) return true;
+  if (
+    /(?:^|[-_/.:])(?:reasoner|thinking|qwq|qvq|glm-z1)(?:$|[-_/.:\d])|deepseek-r\d/i.test(lower)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function getGeminiMinimalThinkingConfig(model: string): Record<string, unknown> | null {
+  const lower = model.trim().toLowerCase();
+  if (/gemini-2\.5-pro/.test(lower)) {
+    return { thinkingBudget: 128 };
+  }
+  if (/gemini-2\.5-flash/.test(lower)) {
+    return { thinkingBudget: 0 };
+  }
+  if (/gemini-(?:3|4)/.test(lower)) {
+    return { thinkingLevel: 'LOW' };
+  }
+  return null;
+}
+
+export function stripThinkTags(raw: string): string {
+  if (!raw) return '';
+  // 1. Strip balanced <think>...</think> blocks
+  let out = raw.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '');
+  // 2. If only an orphan closing </think> exists (e.g. template pre-filled <think>),
+  //    strip everything from the beginning through the last </think>
+  const orphanCloseMatch = out.match(/^[\s\S]*<\/think\s*>/i);
+  if (orphanCloseMatch) {
+    out = out.slice(orphanCloseMatch[0].length);
+  }
+  // 3. Strip any unclosed trailing <think>... block
+  out = out.replace(/<think\b[^>]*>[\s\S]*$/gi, '');
+  return out.trim();
+}
+
+function extractSummaryJsonFromReasoning(reasoning: string): string | null {
+  if (!reasoning || !reasoning.includes('"conclusion"')) return null;
+  const candidate = tryParseSummaryObject(reasoning);
+  if (!candidate || typeof candidate.conclusion !== 'string' || !candidate.conclusion.trim()) {
+    return null;
+  }
+  return JSON.stringify(candidate);
+}
+
+function extractApiErrorDetail(
+  payload: unknown,
+  rawText: string,
+  secrets?: Array<string | undefined | null>
+): string {
+  let detail = '';
   if (payload && typeof payload === 'object') {
     const obj = payload as Record<string, unknown>;
     const err = obj.error;
-    if (typeof err === 'string' && err.trim()) return err.trim();
-    if (err && typeof err === 'object') {
+    if (typeof err === 'string' && err.trim()) {
+      detail = err.trim();
+    } else if (err && typeof err === 'object') {
       const msg = (err as Record<string, unknown>).message;
-      if (typeof msg === 'string' && msg.trim()) return msg.trim();
+      if (typeof msg === 'string' && msg.trim()) {
+        detail = msg.trim();
+      }
     }
-    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
+    if (!detail && typeof obj.message === 'string' && obj.message.trim()) {
+      detail = obj.message.trim();
+    }
   }
-  const compact = rawText.replace(/\s+/g, ' ').trim();
-  return compact.slice(0, 180);
+  if (!detail) {
+    detail = rawText.replace(/\s+/g, ' ').trim();
+  }
+  return redactSensitiveText(detail, secrets).slice(0, 180);
 }
 
-export function formatFriendlyAiHttpError(status: number, detail: string): AiRequestError {
-  const shortDetail = detail ? `（${detail.slice(0, 140)}）` : '';
+export function formatFriendlyAiHttpError(
+  status: number,
+  detail: string,
+  secrets?: Array<string | undefined | null>
+): AiRequestError {
+  const safeDetail = redactSensitiveText(detail, secrets);
+  const shortDetail = safeDetail ? `（${safeDetail.slice(0, 140)}）` : '';
   if (status === 401) {
     return new AiRequestError(
       `API 密钥无效或未授权 (401)，请核对 Key 是否对应当前服务商/套餐通道${shortDetail}`,
@@ -240,34 +506,136 @@ export function formatFriendlyAiHttpError(status: number, detail: string): AiReq
   return new AiRequestError(`请求失败 (HTTP ${status})${shortDetail}`, { status });
 }
 
-async function fetchWithTimeout(
+function parseHttpErrorStatusCode(raw: unknown): number | undefined {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw >= 400 && raw <= 599 ? raw : undefined;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^\d{3}$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isInteger(n) && n >= 400 && n <= 599) return n;
+    }
+  }
+  return undefined;
+}
+
+function throwIfBusinessErrorPayload(
+  parsed: Record<string, unknown> | null,
+  rawText: string,
+  secrets?: Array<string | undefined | null>
+): void {
+  if (!parsed || parsed.error === undefined || parsed.error === null || parsed.error === false) {
+    return;
+  }
+  if (typeof parsed.error === 'string' && !parsed.error.trim()) {
+    return;
+  }
+
+  const detail = extractApiErrorDetail(parsed, rawText, secrets);
+  let statusCode: number | undefined;
+  if (parsed.error && typeof parsed.error === 'object') {
+    const errObj = parsed.error as Record<string, unknown>;
+    // Prefer finite numeric HTTP status from code/status so non-numeric strings
+    // like Google's status: "RESOURCE_EXHAUSTED" never shadow numeric code: 429
+    statusCode =
+      parseHttpErrorStatusCode(errObj.code) ??
+      parseHttpErrorStatusCode(errObj.status) ??
+      parseHttpErrorStatusCode(errObj.http_status);
+  }
+  if (statusCode === undefined) {
+    statusCode =
+      parseHttpErrorStatusCode(parsed.code) ?? parseHttpErrorStatusCode(parsed.status);
+  }
+  if (statusCode !== undefined) {
+    throw formatFriendlyAiHttpError(statusCode, detail, secrets);
+  }
+  throw new AiRequestError(
+    detail ? `AI 接口返回业务错误：${detail}` : 'AI 接口返回了业务错误，请检查配置或额度'
+  );
+}
+
+async function readResponseTextWithSignal(resp: Response, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) {
+    resp.body?.cancel?.().catch(() => undefined);
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+
+  let onAbort: (() => void) | null = null;
+  const abortPromise = new Promise<never>((_, reject) => {
+    onAbort = () => {
+      resp.body?.cancel?.().catch(() => undefined);
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+
+  try {
+    return await Promise.race([resp.text(), abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
+async function fetchTextWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs: number,
-  fetchImpl: typeof fetch
-): Promise<Response> {
+  fetchImpl: typeof fetch,
+  opts?: { signal?: AbortSignal; secrets?: Array<string | undefined | null> }
+): Promise<{ resp: Response; rawText: string }> {
+  if (opts?.signal?.aborted) {
+    throw new AiRequestError('请求已取消', { isAborted: true });
+  }
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  let externallyAborted = false;
+
+  const onExternalAbort = () => {
+    externallyAborted = true;
+    controller.abort();
+  };
+  opts?.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
   try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
+    const resp = await fetchImpl(url, { ...init, signal: controller.signal });
+    // Keep timeout and external AbortSignal active while reading the full response body
+    const rawText = await readResponseTextWithSignal(resp, controller.signal);
+    return { resp, rawText };
   } catch (err: unknown) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new AiRequestError(`请求超时（>${Math.round(timeoutMs / 1000)} 秒），请检查网络或切换更快的模型`);
+    if (externallyAborted || opts?.signal?.aborted) {
+      throw new AiRequestError('请求已取消', { isAborted: true });
     }
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new AiRequestError(`网络连接失败：${msg}（请确认代理、端口或域名可达）`);
+    if (timedOut || (err instanceof Error && err.name === 'AbortError')) {
+      throw new AiRequestError(
+        `请求超时（>${Math.round(timeoutMs / 1000)} 秒），请检查网络或切换更快的模型`
+      );
+    }
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = redactSensitiveText(rawMsg, opts?.secrets);
+    throw new AiRequestError(`网络连接失败：${safeMsg}（请确认代理、端口或域名可达）`);
   } finally {
     clearTimeout(timer);
+    opts?.signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
 function validateEndpoint(req: AiRuntimeEndpoint): { baseUrl: string; apiKey: string; model: string } {
-  const baseUrl = req.baseUrl.trim();
+  const baseUrl = sanitizeAndValidateBaseUrl(req.baseUrl);
   const apiKey = req.apiKey.trim();
   const model = req.model.trim();
-  if (!baseUrl) {
-    throw new AiRequestError('尚未配置 API 接口地址，请先在「AI 助手设置」中填写');
-  }
   if (!apiKey && !req.keyOptional) {
     throw new AiRequestError('尚未填写 API 密钥，请先前往「AI 助手设置」配置 Key', {
       isAuthError: true,
@@ -284,6 +652,7 @@ export async function callAiChat(req: AiChatRequest): Promise<AiChatResponse> {
   const fetchImpl = req.fetchImpl || fetch;
   const timeoutMs = req.timeoutMs ?? 45000;
   const maxTokens = req.maxTokens ?? 1800;
+  const secrets = apiKey ? [apiKey] : undefined;
   const start = Date.now();
 
   if (req.protocol === 'google') {
@@ -307,11 +676,19 @@ export async function callAiChat(req: AiChatRequest): Promise<AiChatResponse> {
       };
     });
 
+    const generationConfig: Record<string, unknown> = {
+      maxOutputTokens: maxTokens,
+    };
+    if (req.disableThinking) {
+      const thinkingConfig = getGeminiMinimalThinkingConfig(model);
+      if (thinkingConfig) {
+        generationConfig.thinkingConfig = thinkingConfig;
+      }
+    }
+
     const body: Record<string, unknown> = {
       contents,
-      generationConfig: {
-        maxOutputTokens: maxTokens,
-      },
+      generationConfig,
     };
     if (req.systemPrompt?.trim()) {
       body.systemInstruction = {
@@ -324,13 +701,13 @@ export async function callAiChat(req: AiChatRequest): Promise<AiChatResponse> {
     };
     if (apiKey) headers['x-goog-api-key'] = apiKey;
 
-    const resp = await fetchWithTimeout(
+    const { resp, rawText } = await fetchTextWithTimeout(
       url,
       { method: 'POST', headers, body: JSON.stringify(body) },
       timeoutMs,
-      fetchImpl
+      fetchImpl,
+      { signal: req.signal, secrets }
     );
-    const rawText = await resp.text();
     let parsed: Record<string, unknown> | null = null;
     try {
       parsed = JSON.parse(rawText);
@@ -339,24 +716,51 @@ export async function callAiChat(req: AiChatRequest): Promise<AiChatResponse> {
     }
 
     if (!resp.ok) {
-      throw formatFriendlyAiHttpError(resp.status, extractApiErrorDetail(parsed, rawText));
+      throw formatFriendlyAiHttpError(
+        resp.status,
+        extractApiErrorDetail(parsed, rawText, secrets),
+        secrets
+      );
     }
+    throwIfBusinessErrorPayload(parsed, rawText, secrets);
 
     const candidates = Array.isArray(parsed?.candidates) ? parsed.candidates : [];
     const firstCandidate = candidates[0] as Record<string, unknown> | undefined;
     const contentObj = firstCandidate?.content as Record<string, unknown> | undefined;
     const parts = Array.isArray(contentObj?.parts) ? contentObj.parts : [];
-    const text = parts
+    let hadThoughtParts = false;
+    let thoughtText = '';
+    const rawContentText = parts
       .map((part) => {
         if (!part || typeof part !== 'object') return '';
         const p = part as Record<string, unknown>;
-        if (p.thought === true) return '';
+        if (p.thought === true) {
+          hadThoughtParts = true;
+          if (typeof p.text === 'string') thoughtText += p.text;
+          return '';
+        }
         return typeof p.text === 'string' ? p.text : '';
       })
       .join('')
       .trim();
 
+    const finishReason = typeof firstCandidate?.finishReason === 'string' ? firstCandidate.finishReason : '';
+    const usageMeta = parsed?.usageMetadata as Record<string, unknown> | undefined;
+    const thoughtsTokenCount = Number(usageMeta?.thoughtsTokenCount ?? 0);
+
+    const text = stripThinkTags(rawContentText);
     if (!text) {
+      if (req.expectJson && thoughtText) {
+        const extracted = extractSummaryJsonFromReasoning(thoughtText);
+        if (extracted) return { text: extracted, latencyMs: Date.now() - start, model };
+      }
+      if (
+        hadThoughtParts ||
+        /<think\b|<\/think\s*>/i.test(rawContentText) ||
+        (finishReason === 'MAX_TOKENS' && thoughtsTokenCount > 0)
+      ) {
+        throw new AiRequestError('模型思考过程耗尽了输出上限，未生成正文回复，请重试或切换模型');
+      }
       throw new AiRequestError('模型返回了空内容，可能被安全策略过滤或上下文过长');
     }
     return { text, latencyMs: Date.now() - start, model };
@@ -397,16 +801,19 @@ export async function callAiChat(req: AiChatRequest): Promise<AiChatResponse> {
     };
     if (apiKey) {
       headers['x-api-key'] = apiKey;
-      headers.Authorization = `Bearer ${apiKey}`;
+      // Anthropic official endpoints only accept x-api-key; avoid conflicting Bearer header
+      if (!isOfficialAnthropicEndpoint(url)) {
+        headers.Authorization = `Bearer ${apiKey}`;
+      }
     }
 
-    const resp = await fetchWithTimeout(
+    const { resp, rawText } = await fetchTextWithTimeout(
       url,
       { method: 'POST', headers, body: JSON.stringify(body) },
       timeoutMs,
-      fetchImpl
+      fetchImpl,
+      { signal: req.signal, secrets }
     );
-    const rawText = await resp.text();
     let parsed: Record<string, unknown> | null = null;
     try {
       parsed = JSON.parse(rawText);
@@ -415,20 +822,40 @@ export async function callAiChat(req: AiChatRequest): Promise<AiChatResponse> {
     }
 
     if (!resp.ok) {
-      throw formatFriendlyAiHttpError(resp.status, extractApiErrorDetail(parsed, rawText));
+      throw formatFriendlyAiHttpError(
+        resp.status,
+        extractApiErrorDetail(parsed, rawText, secrets),
+        secrets
+      );
     }
+    throwIfBusinessErrorPayload(parsed, rawText, secrets);
 
     const contentArr = Array.isArray(parsed?.content) ? parsed.content : [];
-    const text = contentArr
+    let hadThinkingBlocks = false;
+    let thinkingText = '';
+    const rawContentText = contentArr
       .map((item) => {
         if (!item || typeof item !== 'object') return '';
         const b = item as Record<string, unknown>;
+        if (b.type === 'thinking') {
+          hadThinkingBlocks = true;
+          if (typeof b.thinking === 'string') thinkingText += b.thinking;
+          return '';
+        }
         return b.type === 'text' && typeof b.text === 'string' ? b.text : '';
       })
       .join('')
       .trim();
 
+    const text = stripThinkTags(rawContentText);
     if (!text) {
+      if (req.expectJson && thinkingText) {
+        const extracted = extractSummaryJsonFromReasoning(thinkingText);
+        if (extracted) return { text: extracted, latencyMs: Date.now() - start, model };
+      }
+      if (hadThinkingBlocks || /<think\b|<\/think\s*>/i.test(rawContentText)) {
+        throw new AiRequestError('模型思考过程耗尽了输出上限，未生成正文回复，请重试或切换模型');
+      }
       throw new AiRequestError('模型返回了空内容，请稍后重试');
     }
     return { text, latencyMs: Date.now() - start, model };
@@ -461,9 +888,17 @@ export async function callAiChat(req: AiChatRequest): Promise<AiChatResponse> {
   const body: Record<string, unknown> = {
     model,
     messages,
-    max_tokens: maxTokens,
     stream: false,
   };
+  const isReasoningOai = isOpenAiReasoningModel(model);
+  if (isReasoningOai) {
+    body.max_completion_tokens = maxTokens;
+    if (req.disableThinking) {
+      body.reasoning_effort = 'low';
+    }
+  } else {
+    body.max_tokens = maxTokens;
+  }
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -472,13 +907,13 @@ export async function callAiChat(req: AiChatRequest): Promise<AiChatResponse> {
     headers.Authorization = `Bearer ${apiKey}`;
   }
 
-  const resp = await fetchWithTimeout(
+  const { resp, rawText } = await fetchTextWithTimeout(
     url,
     { method: 'POST', headers, body: JSON.stringify(body) },
     timeoutMs,
-    fetchImpl
+    fetchImpl,
+    { signal: req.signal, secrets }
   );
-  const rawText = await resp.text();
   let parsed: Record<string, unknown> | null = null;
   try {
     parsed = JSON.parse(rawText);
@@ -487,20 +922,38 @@ export async function callAiChat(req: AiChatRequest): Promise<AiChatResponse> {
   }
 
   if (!resp.ok) {
-    throw formatFriendlyAiHttpError(resp.status, extractApiErrorDetail(parsed, rawText));
+    throw formatFriendlyAiHttpError(
+      resp.status,
+      extractApiErrorDetail(parsed, rawText, secrets),
+      secrets
+    );
   }
+  throwIfBusinessErrorPayload(parsed, rawText, secrets);
 
   const choices = Array.isArray(parsed?.choices) ? parsed.choices : [];
   const firstChoice = choices[0] as Record<string, unknown> | undefined;
+  const finishReason =
+    typeof firstChoice?.finish_reason === 'string' ? firstChoice.finish_reason : '';
+  const usageObj = parsed?.usage as Record<string, unknown> | undefined;
+  const completionDetails = usageObj?.completion_tokens_details as
+    | Record<string, unknown>
+    | undefined;
+  const reasoningTokens = Number(completionDetails?.reasoning_tokens ?? 0);
   const msgObj = firstChoice?.message as Record<string, unknown> | undefined;
-  let text = '';
+  let rawContentText = '';
   if (typeof msgObj?.content === 'string') {
-    text = msgObj.content.trim();
+    rawContentText = msgObj.content.trim();
   } else if (Array.isArray(msgObj?.content)) {
-    text = msgObj.content
+    rawContentText = msgObj.content
       .map((part) => {
         if (typeof part === 'string') return part;
-        if (part && typeof part === 'object' && typeof (part as Record<string, unknown>).text === 'string') {
+        if (
+          part &&
+          typeof part === 'object' &&
+          (part as Record<string, unknown>).type !== 'reasoning' &&
+          (part as Record<string, unknown>).type !== 'thinking' &&
+          typeof (part as Record<string, unknown>).text === 'string'
+        ) {
           return (part as Record<string, unknown>).text as string;
         }
         return '';
@@ -508,11 +961,39 @@ export async function callAiChat(req: AiChatRequest): Promise<AiChatResponse> {
       .join('')
       .trim();
   }
-  if (!text && typeof msgObj?.reasoning_content === 'string') {
-    text = msgObj.reasoning_content.trim();
-  }
 
+  const reasoningText =
+    typeof msgObj?.reasoning_content === 'string'
+      ? msgObj.reasoning_content.trim()
+      : typeof msgObj?.reasoning === 'string'
+        ? msgObj.reasoning.trim()
+        : '';
+
+  const text = stripThinkTags(rawContentText);
   if (!text) {
+    // NEVER dump raw reasoning_content as user-facing reply; only rescue structured JSON when requested
+    if (req.expectJson) {
+      const jsonSource = reasoningText || rawContentText;
+      const extracted = extractSummaryJsonFromReasoning(jsonSource);
+      if (extracted) {
+        return { text: extracted, latencyMs: Date.now() - start, model };
+      }
+    }
+    if (
+      reasoningText ||
+      /<think\b|<\/think\s*>/i.test(rawContentText) ||
+      reasoningTokens > 0 ||
+      (finishReason === 'length' && isReasoningOai)
+    ) {
+      throw new AiRequestError(
+        '模型思考过程耗尽了输出上限，未生成正文回复，请重试或切换非思考/更快模型'
+      );
+    }
+    if (finishReason === 'length') {
+      throw new AiRequestError(
+        '模型输出达到长度上限（finish_reason=length）且未生成有效正文，请重试或切换其他模型'
+      );
+    }
     throw new AiRequestError('模型返回了空回复，请检查该接口是否兼容 OpenAI Chat Completions 格式');
   }
   return { text, latencyMs: Date.now() - start, model };
@@ -524,26 +1005,30 @@ export async function fetchProviderModels(opts: {
   apiKey: string;
   keyOptional?: boolean;
   timeoutMs?: number;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<string[]> {
-  const baseUrl = opts.baseUrl.trim();
+  const baseUrl = sanitizeAndValidateBaseUrl(opts.baseUrl);
   const apiKey = opts.apiKey.trim();
-  if (!baseUrl) {
-    throw new AiRequestError('请先填写接口地址再拉取模型列表');
-  }
   if (!apiKey && !opts.keyOptional) {
     throw new AiRequestError('拉取模型列表前请先填写 API 密钥', { isAuthError: true });
   }
 
   const fetchImpl = opts.fetchImpl || fetch;
   const timeoutMs = opts.timeoutMs ?? 20000;
+  const secrets = apiKey ? [apiKey] : undefined;
 
   if (opts.protocol === 'google') {
     const url = buildGoogleModelsUrl(baseUrl);
     const headers: Record<string, string> = {};
     if (apiKey) headers['x-goog-api-key'] = apiKey;
-    const resp = await fetchWithTimeout(url, { method: 'GET', headers }, timeoutMs, fetchImpl);
-    const rawText = await resp.text();
+    const { resp, rawText } = await fetchTextWithTimeout(
+      url,
+      { method: 'GET', headers },
+      timeoutMs,
+      fetchImpl,
+      { signal: opts.signal, secrets }
+    );
     let parsed: Record<string, unknown> | null = null;
     try {
       parsed = JSON.parse(rawText);
@@ -551,8 +1036,13 @@ export async function fetchProviderModels(opts: {
       parsed = null;
     }
     if (!resp.ok) {
-      throw formatFriendlyAiHttpError(resp.status, extractApiErrorDetail(parsed, rawText));
+      throw formatFriendlyAiHttpError(
+        resp.status,
+        extractApiErrorDetail(parsed, rawText, secrets),
+        secrets
+      );
     }
+    throwIfBusinessErrorPayload(parsed, rawText, secrets);
     const models = Array.isArray(parsed?.models) ? parsed.models : [];
     const ids = models
       .filter((m) => {
@@ -574,14 +1064,21 @@ export async function fetchProviderModels(opts: {
     headers['anthropic-version'] = '2023-06-01';
     if (apiKey) {
       headers['x-api-key'] = apiKey;
-      headers.Authorization = `Bearer ${apiKey}`;
+      if (!isOfficialAnthropicEndpoint(url)) {
+        headers.Authorization = `Bearer ${apiKey}`;
+      }
     }
   } else if (apiKey) {
     headers.Authorization = `Bearer ${apiKey}`;
   }
 
-  const resp = await fetchWithTimeout(url, { method: 'GET', headers }, timeoutMs, fetchImpl);
-  const rawText = await resp.text();
+  const { resp, rawText } = await fetchTextWithTimeout(
+    url,
+    { method: 'GET', headers },
+    timeoutMs,
+    fetchImpl,
+    { signal: opts.signal, secrets }
+  );
   let parsed: Record<string, unknown> | null = null;
   try {
     parsed = JSON.parse(rawText);
@@ -589,8 +1086,13 @@ export async function fetchProviderModels(opts: {
     parsed = null;
   }
   if (!resp.ok) {
-    throw formatFriendlyAiHttpError(resp.status, extractApiErrorDetail(parsed, rawText));
+    throw formatFriendlyAiHttpError(
+      resp.status,
+      extractApiErrorDetail(parsed, rawText, secrets),
+      secrets
+    );
   }
+  throwIfBusinessErrorPayload(parsed, rawText, secrets);
 
   const dataArr = Array.isArray(parsed?.data)
     ? parsed.data
@@ -612,15 +1114,55 @@ export async function fetchProviderModels(opts: {
 }
 
 export async function testAiConnection(
-  endpoint: AiRuntimeEndpoint & { fetchImpl?: typeof fetch }
+  endpoint: AiRuntimeEndpoint & { fetchImpl?: typeof fetch; signal?: AbortSignal }
 ): Promise<AiConnectionTestResult> {
-  const res = await callAiChat({
+  const isReasoning = isThinkingOrReasoningModel(endpoint.protocol, endpoint.model);
+  const testMaxTokens = isReasoning ? 512 : 128;
+
+  const baseReq: AiChatRequest = {
     ...endpoint,
     systemPrompt: 'You are a connection health check responder. Reply briefly with OK.',
     messages: [{ role: 'user', content: 'Hi, reply OK.' }],
-    maxTokens: 24,
+    maxTokens: testMaxTokens,
     timeoutMs: 25000,
-  });
+    disableThinking: true,
+    signal: endpoint.signal,
+  };
+
+  let res: AiChatResponse;
+  try {
+    res = await callAiChat(baseReq);
+  } catch (err) {
+    // Fallback if a specific Gemini model variant rejects thinkingConfig with HTTP 400
+    if (
+      endpoint.protocol === 'google' &&
+      err instanceof AiRequestError &&
+      err.status === 400 &&
+      /thinking/i.test(err.message)
+    ) {
+      res = await callAiChat({
+        ...baseReq,
+        disableThinking: false,
+        maxTokens: Math.max(testMaxTokens, 512),
+      });
+    } else if (
+      endpoint.protocol === 'openai' &&
+      isOpenAiReasoningModel(endpoint.model) &&
+      err instanceof AiRequestError &&
+      err.status === 400 &&
+      /reasoning_effort/i.test(err.message)
+    ) {
+      // Fallback if an OpenAI-compatible proxy or specific reasoning variant rejects reasoning_effort
+      res = await callAiChat({
+        ...baseReq,
+        disableThinking: false,
+        maxTokens: Math.max(testMaxTokens, 512),
+      });
+    } else {
+      throw err;
+    }
+  }
+
   return {
     ok: true,
     latencyMs: res.latencyMs,
@@ -633,7 +1175,8 @@ export function stripHtmlTags(raw: string): string {
   if (!raw) return '';
   return raw
     .replace(/<br\s*\/?>/gi, ' ')
-    .replace(/<[^>]+>/g, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<\/?[a-zA-Z][^>]*>/g, '')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
@@ -935,20 +1478,74 @@ function extractFloorNumbersFromText(text: string): number[] {
   let m: RegExpExecArray | null;
   while ((m = regex.exec(text)) !== null) {
     const n = Number(m[1] || m[2]);
-    if (Number.isFinite(n) && !found.includes(n)) {
+    if (Number.isInteger(n) && n >= 0 && !found.includes(n)) {
       found.push(n);
     }
   }
   return found.slice(0, 4);
 }
 
+function parseFloorNumberValue(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw >= 0 ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed === '0' || /^#?0$/.test(trimmed)) return 0;
+    const m = trimmed.match(/^#?(\d{1,6})(?:楼)?$/);
+    if (!m) return null;
+    const n = Number(m[1]);
+    return Number.isInteger(n) && n >= 0 ? n : null;
+  }
+  return null;
+}
+
+function stripTrailingCommasOutsideStrings(src: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < src.length && /\s/.test(src[j])) {
+        j++;
+      }
+      if (j < src.length && (src[j] === '}' || src[j] === ']')) {
+        // Drop trailing comma outside string literals only
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function sanitizeDirtyJson(raw: string): string {
-  // Escape literal newlines/tabs inside JSON strings and drop trailing commas before } or ]
+  // Escape unescaped 0x00-0x1F control chars inside JSON strings without mutating string contents
   let out = '';
   let inString = false;
   let escaped = false;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
+    const code = raw.charCodeAt(i);
     if (inString) {
       if (escaped) {
         out += ch;
@@ -965,15 +1562,14 @@ function sanitizeDirtyJson(raw: string): string {
         out += ch;
         continue;
       }
-      if (ch === '\n') {
-        out += '\\n';
-        continue;
-      }
-      if (ch === '\r') {
-        continue;
-      }
-      if (ch === '\t') {
-        out += '\\t';
+      if (code < 0x20) {
+        if (ch === '\n') out += '\\n';
+        else if (ch === '\r') {
+          if (raw[i + 1] !== '\n') out += '\\r';
+        } else if (ch === '\t') out += '\\t';
+        else if (ch === '\b') out += '\\b';
+        else if (ch === '\f') out += '\\f';
+        else out += `\\u${code.toString(16).padStart(4, '0')}`;
         continue;
       }
       out += ch;
@@ -982,7 +1578,7 @@ function sanitizeDirtyJson(raw: string): string {
       out += ch;
     }
   }
-  return out.replace(/,\s*([}\]])/g, '$1');
+  return stripTrailingCommasOutsideStrings(out);
 }
 
 function repairTruncatedJson(sanitized: string): string | null {
@@ -1078,7 +1674,7 @@ function repairTruncatedJson(sanitized: string): string | null {
 
   for (const cand of candidates) {
     try {
-      const cleaned = cand.replace(/,\s*([}\]])/g, '$1');
+      const cleaned = stripTrailingCommasOutsideStrings(cand);
       JSON.parse(cleaned);
       return cleaned;
     } catch {
@@ -1089,7 +1685,7 @@ function repairTruncatedJson(sanitized: string): string | null {
 }
 
 function tryParseSummaryObject(rawText: string): Record<string, unknown> | null {
-  const stripped = rawText
+  const stripped = stripThinkTags(rawText)
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
@@ -1146,8 +1742,8 @@ function tryParseSummaryObject(rawText: string): Record<string, unknown> | null 
       }
       const floors = bm[2]
         .split(',')
-        .map((n) => Number(n.trim()))
-        .filter((n) => Number.isFinite(n));
+        .map((token) => parseFloorNumberValue(token.replace(/^["'\s]+|["'\s]+$/g, '')))
+        .filter((n): n is number => n !== null);
       if (text.trim()) bullets.push({ text, floors });
     }
     return { conclusion, bullets, stances: [], jargons: [], suggestedQuestions: [] };
@@ -1157,7 +1753,7 @@ function tryParseSummaryObject(rawText: string): Record<string, unknown> | null 
 }
 
 export function parseThreadSummaryJson(rawText: string): AiThreadSummaryData {
-  const stripped = rawText
+  const stripped = stripThinkTags(rawText)
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
@@ -1182,8 +1778,8 @@ export function parseThreadSummaryJson(rawText: string): AiThreadSummaryData {
           if (!text) return null;
           const floors = Array.isArray(obj.floors)
             ? obj.floors
-                .map((n) => Number(String(n).replace(/[^\d]/g, '')))
-                .filter((n) => Number.isFinite(n))
+                .map((n) => parseFloorNumberValue(n))
+                .filter((n): n is number => n !== null)
             : extractFloorNumbersFromText(text);
           return { text, floors: Array.from(new Set(floors)).slice(0, 4) };
         }
@@ -1263,6 +1859,77 @@ export function parseThreadSummaryJson(rawText: string): AiThreadSummaryData {
   };
 }
 
+/**
+ * Normalizes multi-turn chat history before appending the current user question:
+ * - Drops empty/invalid turns
+ * - Merges consecutive same-role messages (prevents Anthropic/Google HTTP 400)
+ * - Ensures the first message is always `user`
+ * - Enforces turn count and total character budget to prevent 32K context overflow
+ */
+export function normalizeChatHistory(
+  history: AiChatMessage[],
+  opts?: { maxMessages?: number; maxTotalChars?: number }
+): AiChatMessage[] {
+  const maxMessages = Math.max(0, opts?.maxMessages ?? 8);
+  const maxTotalChars = Math.max(500, opts?.maxTotalChars ?? 8000);
+  if (maxMessages === 0 || !Array.isArray(history) || history.length === 0) return [];
+
+  const merged: AiChatMessage[] = [];
+  for (const raw of history) {
+    if (!raw || (raw.role !== 'user' && raw.role !== 'assistant')) continue;
+    const content = typeof raw.content === 'string' ? raw.content.trim() : '';
+    const images = raw.images && raw.images.length > 0 ? raw.images : undefined;
+    if (!content && !images) continue;
+
+    const prev = merged[merged.length - 1];
+    if (prev && prev.role === raw.role) {
+      const combinedContent = [prev.content, content].filter(Boolean).join('\n\n');
+      const combinedImages =
+        prev.images || images ? [...(prev.images || []), ...(images || [])] : undefined;
+      merged[merged.length - 1] = {
+        role: prev.role,
+        content: combinedContent,
+        images: combinedImages,
+      };
+    } else {
+      merged.push({ role: raw.role, content, images });
+    }
+  }
+
+  let sliced = merged.slice(-maxMessages);
+  while (sliced.length > 0 && sliced[0].role !== 'user') {
+    sliced = sliced.slice(1);
+  }
+
+  // Keep most recent turns within total character budget
+  const kept: AiChatMessage[] = [];
+  let usedChars = 0;
+  for (let i = sliced.length - 1; i >= 0; i--) {
+    const msg = sliced[i];
+    const remaining = maxTotalChars - usedChars;
+    if (remaining <= 0) break;
+    if (msg.content.length <= remaining) {
+      kept.unshift(msg);
+      usedChars += msg.content.length;
+    } else if (kept.length === 0) {
+      kept.unshift({
+        ...msg,
+        content: msg.content.slice(0, remaining),
+      });
+      usedChars = maxTotalChars;
+      break;
+    } else {
+      break;
+    }
+  }
+
+  while (kept.length > 0 && kept[0].role !== 'user') {
+    kept.shift();
+  }
+
+  return kept;
+}
+
 export async function summarizeThreadWithAi(opts: {
   endpoint: AiRuntimeEndpoint;
   communityName: string;
@@ -1272,6 +1939,7 @@ export async function summarizeThreadWithAi(opts: {
   maxFloors?: number;
   images?: AiImageInput[];
   imageManifestNote?: string;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<{ data: AiThreadSummaryData; includedCount: number }> {
   const { contextText, includedCount } = buildThreadContextText({
@@ -1317,6 +1985,8 @@ export async function summarizeThreadWithAi(opts: {
       },
     ],
     maxTokens: 4096,
+    expectJson: true,
+    signal: opts.signal,
     fetchImpl: opts.fetchImpl,
   });
 
@@ -1343,6 +2013,7 @@ export async function askThreadWithAi(opts: {
   images?: AiImageInput[];
   imageManifestNote?: string;
   focusFloorNote?: string;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<AiChatResponse> {
   const priorityAuthors = findMentionedAuthorsInQuestion(opts.question, opts.floors);
@@ -1371,21 +2042,44 @@ export async function askThreadWithAi(opts: {
     opts.imageManifestNote ? `\n${opts.imageManifestNote}` : '',
   ].join('\n');
 
-  const trimmedHistory = opts.history.slice(-8);
-  const messages: AiChatMessage[] = [
-    ...trimmedHistory,
-    {
+  const normalizedHistory = normalizeChatHistory(opts.history, {
+    maxMessages: 8,
+    maxTotalChars: 8000,
+  });
+  const currentQuestion = opts.question.trim();
+  const currentImages = opts.images && opts.images.length > 0 ? opts.images : undefined;
+
+  const messages: AiChatMessage[] = [...normalizedHistory];
+  const lastMsg = messages[messages.length - 1];
+  if (lastMsg && lastMsg.role === 'user') {
+    // Avoid consecutive `user` turns (e.g. after a failed previous request)
+    if (lastMsg.content === currentQuestion) {
+      messages[messages.length - 1] = {
+        role: 'user',
+        content: currentQuestion,
+        images: currentImages ?? lastMsg.images,
+      };
+    } else {
+      messages[messages.length - 1] = {
+        role: 'user',
+        content: [lastMsg.content, currentQuestion].filter(Boolean).join('\n\n'),
+        images: currentImages ?? lastMsg.images,
+      };
+    }
+  } else {
+    messages.push({
       role: 'user',
-      content: opts.question.trim(),
-      images: opts.images && opts.images.length > 0 ? opts.images : undefined,
-    },
-  ];
+      content: currentQuestion,
+      images: currentImages,
+    });
+  }
 
   return callAiChat({
     ...opts.endpoint,
     systemPrompt,
     messages,
     maxTokens: 4096,
+    signal: opts.signal,
     fetchImpl: opts.fetchImpl,
   });
 }
@@ -1397,6 +2091,7 @@ export async function polishReplyWithAi(opts: {
   draft: string;
   threadTitle?: string;
   quotePreview?: string;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<AiChatResponse> {
   const cleanDraft = opts.draft.trim();
@@ -1433,6 +2128,7 @@ export async function polishReplyWithAi(opts: {
     messages: [{ role: 'user', content: contextLines.join('\n\n') }],
     maxTokens: 2048,
     timeoutMs: 30000,
+    signal: opts.signal,
     fetchImpl: opts.fetchImpl,
   });
 }

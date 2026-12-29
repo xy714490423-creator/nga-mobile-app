@@ -123,6 +123,7 @@ export interface NgaPostItem {
   attachs: NgaPostAttachment[];
   comments: NgaPostComment[];
   isAnonymous: boolean;
+  isHidden?: boolean;
 }
 
 export interface NgaThreadDetailResult {

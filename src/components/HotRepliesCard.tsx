@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { BBCodeRenderer, PostImageBlock } from '@/components/BBCodeRenderer';
@@ -8,17 +8,29 @@ import { getCardShadow, getTextOutlineStyle } from '@/constants/ngaTheme';
 import { ANDROID_SAFE_TEXT_PROPS } from '@/constants/textSafety';
 import { useApp } from '@/context/AppContext';
 import { extractImagesFromBbNodes, parseBbCode } from '@/services/bbcodeParser';
-import { formatNgaTime } from '@/services/ngaJson';
-import type { NgaPostItem } from '@/types/nga';
+import { formatNgaTime, resolveImageUrl } from '@/services/ngaJson';
+import type { NgaPostAttachment, NgaPostItem } from '@/types/nga';
 
 const INITIAL_VISIBLE_COUNT = 3;
 const FLAME_COLOR = '#D95B2B';
 
+function normalizeHotReplyImageKey(rawUrl: string, attachBaseUrl?: string): string {
+  const resolved = resolveImageUrl(rawUrl, attachBaseUrl) || rawUrl.trim();
+  if (!resolved) return '';
+  const queryOrHashIdx = resolved.search(/[?#]/);
+  const pathPart = queryOrHashIdx >= 0 ? resolved.slice(0, queryOrHashIdx) : resolved;
+  const suffixPart = queryOrHashIdx >= 0 ? resolved.slice(queryOrHashIdx) : '';
+  const strippedPath = pathPart.replace(/\.(medium|thumb|thumb_s|thumb_ss)\.jpg$/i, '');
+  return `${strippedPath}${suffixPart}`;
+}
+
 export interface HotRepliesCardProps {
+  tid?: number;
   hotReplies: NgaPostItem[];
   opAuthorId: number;
   attachBaseUrl?: string;
   fontScale: number;
+  voteDeltas?: Record<number, number>;
   onImagePress: (url: string) => void;
   onUserPress: (uid: number, name?: string, avatar?: string) => void;
   onJumpToPost: (post: NgaPostItem) => void;
@@ -26,11 +38,12 @@ export interface HotRepliesCardProps {
   onBoardPress?: (fid: string, stid?: string, label?: string) => void;
 }
 
-function HotReplyItemRow({
+const HotReplyItemRow = React.memo(function HotReplyItemRow({
   item,
   opAuthorId,
   attachBaseUrl,
   fontScale,
+  voteDelta,
   onImagePress,
   onUserPress,
   onJumpToPost,
@@ -41,6 +54,7 @@ function HotReplyItemRow({
   opAuthorId: number;
   attachBaseUrl?: string;
   fontScale: number;
+  voteDelta?: number;
   onImagePress: (url: string) => void;
   onUserPress: (uid: number, name?: string, avatar?: string) => void;
   onJumpToPost: (post: NgaPostItem) => void;
@@ -52,18 +66,31 @@ function HotReplyItemRow({
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
 
   const isOp = opAuthorId > 0 && item.authorid === opAuthorId;
-  const upvotes = item.score || item.recommend || 0;
+  const upvotes = (item.score || item.recommend || 0) + (voteDelta || 0);
   const timeLabel = item.postdate || formatNgaTime(item.postTimestamp);
   const clampedScale = Math.min(1.2, Math.max(0.9, fontScale || 1));
 
+  const parsedNodes = useMemo(
+    () => (item.content ? parseBbCode(item.content, attachBaseUrl) : []),
+    [item.content, attachBaseUrl]
+  );
+
   const extraImgs = useMemo(() => {
-    const inlineImgs = new Set(
-      extractImagesFromBbNodes(parseBbCode(item.content, attachBaseUrl))
-    );
-    return (item.attachs || []).filter(
-      (a) => a.type === 'img' && a.url && !inlineImgs.has(a.url)
-    );
-  }, [item.content, item.attachs, attachBaseUrl]);
+    const seen = new Set<string>();
+    for (const u of extractImagesFromBbNodes(parsedNodes)) {
+      const key = normalizeHotReplyImageKey(u, attachBaseUrl);
+      if (key) seen.add(key);
+    }
+    const result: NgaPostAttachment[] = [];
+    for (const a of item.attachs || []) {
+      if (a.type !== 'img' || !a.url) continue;
+      const key = normalizeHotReplyImageKey(a.url, attachBaseUrl);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      result.push(a);
+    }
+    return result;
+  }, [parsedNodes, item.attachs, attachBaseUrl]);
 
   const authorInitial = (item.author || '?').trim().slice(0, 1).toUpperCase() || '?';
   const flameTint = palette.isDark ? '#F07142' : FLAME_COLOR;
@@ -166,6 +193,7 @@ function HotReplyItemRow({
         {item.content ? (
           <BBCodeRenderer
             content={item.content}
+            parsedNodes={parsedNodes}
             attachBaseUrl={attachBaseUrl}
             onImagePress={onImagePress}
             onThreadPress={onThreadPress}
@@ -228,13 +256,15 @@ function HotReplyItemRow({
       </View>
     </View>
   );
-}
+});
 
 export function HotRepliesCard({
+  tid,
   hotReplies,
   opAuthorId,
   attachBaseUrl,
   fontScale,
+  voteDeltas,
   onImagePress,
   onUserPress,
   onJumpToPost,
@@ -245,6 +275,12 @@ export function HotRepliesCard({
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
   const [collapsed, setCollapsed] = useState(false);
   const [showAll, setShowAll] = useState(false);
+
+  const effectiveTid = tid ?? hotReplies?.[0]?.tid ?? 0;
+  useEffect(() => {
+    setCollapsed(false);
+    setShowAll(false);
+  }, [effectiveTid]);
 
   if (!hotReplies || hotReplies.length === 0) return null;
 
@@ -319,6 +355,7 @@ export function HotRepliesCard({
               opAuthorId={opAuthorId}
               attachBaseUrl={attachBaseUrl}
               fontScale={fontScale}
+              voteDelta={voteDeltas?.[hr.pid] || 0}
               onImagePress={onImagePress}
               onUserPress={onUserPress}
               onJumpToPost={onJumpToPost}

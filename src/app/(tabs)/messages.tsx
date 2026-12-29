@@ -5,8 +5,11 @@ import {
   ActivityIndicator,
   Animated,
   Dimensions,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -18,6 +21,7 @@ import {
   RefreshControl as GHRefreshControl,
   usePanGesture,
 } from 'react-native-gesture-handler';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AuthRequiredCard } from '@/components/AuthRequiredCard';
 import { GlassSurface } from '@/components/GlassSurface';
@@ -41,6 +45,7 @@ const SEG_TABS: Array<{ key: MsgTab; label: string }> = [
 
 export default function MessagesScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const {
     session,
     palette,
@@ -50,17 +55,28 @@ export default function MessagesScreen() {
   } = useApp();
   const textOutline = getTextOutlineStyle(palette, 'normal');
   const subtleOutline = getTextOutlineStyle(palette, 'subtle');
+  const listBottomPad = 96 + Math.max(0, insets.bottom);
 
   const [activeTab, setActiveTab] = useState<MsgTab>('repliesToMe');
   const [notifications, setNotifications] = useState<NgaReplyNotification[]>([]);
   const [pmThreads, setPmThreads] = useState<NgaPmThread[]>([]);
+  const [myReplies, setMyReplies] = useState<NgaThreadItem[]>([]);
   const [myThreads, setMyThreads] = useState<NgaThreadItem[]>([]);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [authExpired, setAuthExpired] = useState(false);
+
+  const reqIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  const loadingMoreRef = useRef(false);
+  const pmThreadsRef = useRef<NgaPmThread[]>([]);
+  const myRepliesRef = useRef<NgaThreadItem[]>([]);
+  const myThreadsRef = useRef<NgaThreadItem[]>([]);
+  const sendingPmRef = useRef(false);
 
   // New PM modal state
   const [newPmVisible, setNewPmVisible] = useState(false);
@@ -68,6 +84,37 @@ export default function MessagesScreen() {
   const [pmSubject, setPmSubject] = useState('');
   const [pmContent, setPmContent] = useState('');
   const [sendingPm, setSendingPm] = useState(false);
+  const [pmFormError, setPmFormError] = useState<string | null>(null);
+  const [pmNotice, setPmNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqIdRef.current += 1;
+    };
+  }, []);
+
+  const sessionUid = session?.uid || null;
+  useEffect(() => {
+    reqIdRef.current += 1;
+    loadingMoreRef.current = false;
+    pmThreadsRef.current = [];
+    myRepliesRef.current = [];
+    myThreadsRef.current = [];
+    setNotifications([]);
+    setPmThreads([]);
+    setMyReplies([]);
+    setMyThreads([]);
+    setPage(1);
+    setHasMore(false);
+    setLoading(false);
+    setLoadingMore(false);
+    setRefreshing(false);
+    setErrorMsg(null);
+    setAuthExpired(false);
+    setPmNotice(null);
+  }, [sessionUid]);
 
   // Spring animated segmented indicator + directional content transition + cyclic swipe
   const [trackWidth, setTrackWidth] = useState(0);
@@ -118,59 +165,143 @@ export default function MessagesScreen() {
   }, [contentAnim]);
 
   const loadData = useCallback(
-    async (tab: MsgTab, targetPage = 1, append = false) => {
+    async (tab: MsgTab, targetPage = 1, append = false, isRefresh = false) => {
       if (!session) return;
-      if (!append) setLoading(true);
+      if (append && loadingMoreRef.current) return;
+
+      const reqId = ++reqIdRef.current;
+      if (append) {
+        loadingMoreRef.current = true;
+        setLoadingMore(true);
+      } else {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+        if (!isRefresh) {
+          setLoading(true);
+        }
+      }
       setErrorMsg(null);
       setAuthExpired(false);
 
       try {
         if (tab === 'repliesToMe') {
           const res = await ngaApi.fetchNotifications(session);
-          const merged = [...res.replies, ...res.approbations, ...res.pms].sort(
-            (a, b) => b.timestamp - a.timestamp
-          );
+          if (!mountedRef.current || reqId !== reqIdRef.current) return;
+          const seenId = new Set<string>();
+          const merged = [...res.replies, ...res.approbations, ...res.pms]
+            .sort((a, b) => b.timestamp - a.timestamp)
+            .filter((item) => {
+              if (seenId.has(item.id)) return false;
+              seenId.add(item.id);
+              return true;
+            });
           setNotifications(merged);
           syncUnreadCountFromItems(merged.map((m) => m.timestamp));
+          setPage(1);
           setHasMore(false);
         } else if (tab === 'pms') {
           const res = await ngaApi.fetchPmList(session, targetPage);
-          setPage(targetPage);
-          setHasMore(res.hasNextPage);
-          setPmThreads((prev) => {
-            if (!append) return res.threads;
-            const seen = new Set(prev.map((x) => x.mid));
-            return [...prev, ...res.threads.filter((x) => !seen.has(x.mid))];
+          if (!mountedRef.current || reqId !== reqIdRef.current) return;
+          const incomingSeen = new Set<number>();
+          const dedupedIncoming = res.threads.filter((x) => {
+            if (incomingSeen.has(x.mid)) return false;
+            incomingSeen.add(x.mid);
+            return true;
           });
+          let nextPms: NgaPmThread[];
+          let addedUniqueCount: number;
+          if (!append) {
+            nextPms = dedupedIncoming;
+            addedUniqueCount = dedupedIncoming.length;
+          } else {
+            const seen = new Set(pmThreadsRef.current.map((x) => x.mid));
+            const fresh = dedupedIncoming.filter((x) => !seen.has(x.mid));
+            addedUniqueCount = fresh.length;
+            nextPms = [...pmThreadsRef.current, ...fresh];
+          }
+          pmThreadsRef.current = nextPms;
+          setPmThreads(nextPms);
+          setPage(targetPage);
+          setHasMore(res.hasNextPage && (!append || addedUniqueCount > 0));
         } else if (tab === 'myReplies') {
           const res = await ngaApi.fetchMyReplies(session, targetPage);
-          setPage(targetPage);
-          setHasMore(computeHasMorePages(res.threads.length, res.perPage, targetPage, res.totalRows));
-          setMyThreads((prev) => {
-            if (!append) return res.threads;
-            const seen = new Set(prev.map((x) => `${x.tid}_${x.replySnippet?.pid || 0}`));
-            return [
-              ...prev,
-              ...res.threads.filter((x) => !seen.has(`${x.tid}_${x.replySnippet?.pid || 0}`)),
-            ];
+          if (!mountedRef.current || reqId !== reqIdRef.current) return;
+          const keyOf = (x: NgaThreadItem) => `${x.tid}_${x.replySnippet?.pid || 0}`;
+          const incomingSeen = new Set<string>();
+          const dedupedIncoming = res.threads.filter((x) => {
+            const k = keyOf(x);
+            if (incomingSeen.has(k)) return false;
+            incomingSeen.add(k);
+            return true;
           });
+          let nextReplies: NgaThreadItem[];
+          let addedUniqueCount: number;
+          if (!append) {
+            nextReplies = dedupedIncoming;
+            addedUniqueCount = dedupedIncoming.length;
+          } else {
+            const seen = new Set(myRepliesRef.current.map(keyOf));
+            const fresh = dedupedIncoming.filter((x) => !seen.has(keyOf(x)));
+            addedUniqueCount = fresh.length;
+            nextReplies = [...myRepliesRef.current, ...fresh];
+          }
+          myRepliesRef.current = nextReplies;
+          setMyReplies(nextReplies);
+          setPage(targetPage);
+          setHasMore(
+            computeHasMorePages(
+              res.threads.length,
+              res.perPage,
+              targetPage,
+              res.totalRows,
+              append ? addedUniqueCount : undefined
+            )
+          );
         } else {
           const res = await ngaApi.fetchMyThreads(session, targetPage);
-          setPage(targetPage);
-          setHasMore(computeHasMorePages(res.threads.length, res.perPage, targetPage, res.totalRows));
-          setMyThreads((prev) => {
-            if (!append) return res.threads;
-            const seen = new Set(prev.map((x) => x.tid));
-            return [...prev, ...res.threads.filter((x) => !seen.has(x.tid))];
+          if (!mountedRef.current || reqId !== reqIdRef.current) return;
+          const incomingSeen = new Set<number>();
+          const dedupedIncoming = res.threads.filter((x) => {
+            if (incomingSeen.has(x.tid)) return false;
+            incomingSeen.add(x.tid);
+            return true;
           });
+          let nextThreads: NgaThreadItem[];
+          let addedUniqueCount: number;
+          if (!append) {
+            nextThreads = dedupedIncoming;
+            addedUniqueCount = dedupedIncoming.length;
+          } else {
+            const seen = new Set(myThreadsRef.current.map((x) => x.tid));
+            const fresh = dedupedIncoming.filter((x) => !seen.has(x.tid));
+            addedUniqueCount = fresh.length;
+            nextThreads = [...myThreadsRef.current, ...fresh];
+          }
+          myThreadsRef.current = nextThreads;
+          setMyThreads(nextThreads);
+          setPage(targetPage);
+          setHasMore(
+            computeHasMorePages(
+              res.threads.length,
+              res.perPage,
+              targetPage,
+              res.totalRows,
+              append ? addedUniqueCount : undefined
+            )
+          );
         }
       } catch (err) {
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
         if (err instanceof NgaApiError && err.isAuthError) {
           setAuthExpired(true);
         }
         setErrorMsg(err instanceof Error ? err.message : '加载消息失败');
       } finally {
-        setLoading(false);
+        if (mountedRef.current && reqId === reqIdRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+          loadingMoreRef.current = false;
+        }
       }
     },
     [session, syncUnreadCountFromItems]
@@ -180,11 +311,16 @@ export default function MessagesScreen() {
     (nextTab: MsgTab, nextIdx: number, explicitDir?: 1 | -1) => {
       if (nextTab === activeTab) return;
       slideDirRef.current = explicitDir ?? (nextIdx >= activeIdx ? 1 : -1);
+      reqIdRef.current += 1;
+      loadingMoreRef.current = false;
+      setPage(1);
+      setHasMore(false);
+      setLoadingMore(false);
+      setErrorMsg(null);
       setActiveTab(nextTab);
       animateContentSwitch();
-      loadData(nextTab, 1, false);
     },
-    [activeTab, activeIdx, animateContentSwitch, loadData]
+    [activeTab, activeIdx, animateContentSwitch]
   );
 
   const swipeStateRef = useRef({
@@ -284,6 +420,10 @@ export default function MessagesScreen() {
       if (session) {
         loadData(activeTab, 1, false);
       }
+      return () => {
+        reqIdRef.current += 1;
+        loadingMoreRef.current = false;
+      };
     }, [session, activeTab, loadData])
   );
 
@@ -330,12 +470,21 @@ export default function MessagesScreen() {
     ]);
   };
 
+  const closeNewPmModal = () => {
+    if (sendingPmRef.current) return;
+    setNewPmVisible(false);
+    setPmFormError(null);
+  };
+
   const handleSendNewPm = async () => {
+    if (sendingPmRef.current) return;
     if (!pmTo.trim() || !pmSubject.trim() || !pmContent.trim()) {
-      ngaAlert('请填写完整', '收件人（UID或用户名）、标题和内容均不能为空。');
+      setPmFormError('收件人（UID或用户名）、标题和内容均不能为空。');
       return;
     }
+    sendingPmRef.current = true;
     setSendingPm(true);
+    setPmFormError(null);
     try {
       const msg = await ngaApi.sendNewPm({
         session,
@@ -343,18 +492,26 @@ export default function MessagesScreen() {
         subject: pmSubject,
         content: pmContent,
       });
+      if (!mountedRef.current) return;
       setNewPmVisible(false);
       setPmTo('');
       setPmSubject('');
       setPmContent('');
-      ngaAlert('发送成功', msg);
+      setPmFormError(null);
+      setPmNotice(msg || '私信已发送');
       loadData('pms', 1, false);
     } catch (err) {
-      ngaAlert('发送私信失败', err instanceof Error ? err.message : '请稍后重试');
+      if (!mountedRef.current) return;
+      setPmFormError(err instanceof Error ? err.message : '发送私信失败，请稍后重试');
     } finally {
-      setSendingPm(false);
+      sendingPmRef.current = false;
+      if (mountedRef.current) {
+        setSendingPm(false);
+      }
     }
   };
+
+  const activeThreadList = activeTab === 'myReplies' ? myReplies : myThreads;
 
   const slideDir = slideDirRef.current;
   const unreadPmCount = pmThreads.filter((p) => p.isUnread).length;
@@ -441,11 +598,35 @@ export default function MessagesScreen() {
             站内短消息会话 ({pmThreads.length})
           </Text>
           <Pressable
-            onPress={() => setNewPmVisible(true)}
+            onPress={() => {
+              setPmFormError(null);
+              setNewPmVisible(true);
+            }}
             style={[styles.newPmBtn, { backgroundColor: palette.accent }]}
           >
             <Ionicons name="create-outline" size={14} color={palette.accentText} />
             <Text style={[styles.newPmBtnText, { color: palette.accentText }]}>发私信</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {activeTab === 'pms' && pmNotice ? (
+        <View
+          style={[
+            styles.pmNoticeBar,
+            { backgroundColor: palette.successSoft, borderBottomColor: palette.divider },
+          ]}
+        >
+          <Ionicons name="checkmark-circle-outline" size={15} color={palette.success} />
+          <Text
+            {...ANDROID_SAFE_TEXT_PROPS}
+            style={[styles.pmNoticeText, { color: palette.success }]}
+            numberOfLines={2}
+          >
+            {pmNotice}
+          </Text>
+          <Pressable onPress={() => setPmNotice(null)} hitSlop={8}>
+            <Ionicons name="close" size={15} color={palette.success} />
           </Pressable>
         </View>
       ) : null}
@@ -476,7 +657,7 @@ export default function MessagesScreen() {
           ? notifications.length === 0
           : activeTab === 'pms'
             ? pmThreads.length === 0
-            : myThreads.length === 0) ? (
+            : activeThreadList.length === 0) ? (
           <View style={styles.center}>
             <View style={[styles.emptyPill, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}>
               <ActivityIndicator size="large" color={palette.accent} />
@@ -489,14 +670,21 @@ export default function MessagesScreen() {
           <GHFlatList
             data={notifications}
             keyExtractor={(item) => item.id}
-            contentContainerStyle={notifications.length === 0 ? styles.emptyList : styles.listContent}
+            contentContainerStyle={[
+              notifications.length === 0 ? styles.emptyList : styles.listContent,
+              { paddingBottom: listBottomPad },
+            ]}
             refreshControl={
               <GHRefreshControl
                 refreshing={refreshing}
                 onRefresh={async () => {
+                  if (refreshing) return;
                   setRefreshing(true);
-                  await loadData('repliesToMe', 1, false);
-                  setRefreshing(false);
+                  try {
+                    await loadData('repliesToMe', 1, false, true);
+                  } finally {
+                    if (mountedRef.current) setRefreshing(false);
+                  }
                 }}
                 colors={[palette.accent]}
                 progressBackgroundColor={palette.surface}
@@ -608,14 +796,21 @@ export default function MessagesScreen() {
           <GHFlatList
             data={pmThreads}
             keyExtractor={(item) => `pm_${item.mid}`}
-            contentContainerStyle={pmThreads.length === 0 ? styles.emptyList : styles.listContent}
+            contentContainerStyle={[
+              pmThreads.length === 0 ? styles.emptyList : styles.listContent,
+              { paddingBottom: listBottomPad },
+            ]}
             refreshControl={
               <GHRefreshControl
                 refreshing={refreshing}
                 onRefresh={async () => {
+                  if (refreshing) return;
                   setRefreshing(true);
-                  await loadData('pms', 1, false);
-                  setRefreshing(false);
+                  try {
+                    await loadData('pms', 1, false, true);
+                  } finally {
+                    if (mountedRef.current) setRefreshing(false);
+                  }
                 }}
                 colors={[palette.accent]}
                 progressBackgroundColor={palette.surface}
@@ -702,28 +897,51 @@ export default function MessagesScreen() {
             ListFooterComponent={
               hasMore ? (
                 <Pressable
+                  disabled={loadingMore || refreshing}
                   onPress={() => loadData('pms', page + 1, true)}
-                  style={[styles.loadMoreBtn, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}
+                  style={[
+                    styles.loadMoreBtn,
+                    {
+                      backgroundColor: palette.card,
+                      borderColor: palette.glassBorder,
+                      opacity: loadingMore || refreshing ? 0.65 : 1,
+                    },
+                  ]}
                 >
-                  <Text style={[styles.loadMoreText, subtleOutline, { color: palette.accent }]}>
-                    加载更多私信
-                  </Text>
+                  {loadingMore ? (
+                    <ActivityIndicator size="small" color={palette.accent} />
+                  ) : (
+                    <Text style={[styles.loadMoreText, subtleOutline, { color: palette.accent }]}>
+                      加载更多私信
+                    </Text>
+                  )}
                 </Pressable>
               ) : undefined
             }
           />
         ) : (
           <GHFlatList
-            data={myThreads}
-            keyExtractor={(item, idx) => `${item.tid}_${item.replySnippet?.pid || 0}_${idx}`}
-            contentContainerStyle={myThreads.length === 0 ? styles.emptyList : styles.listContent}
+            data={activeThreadList}
+            keyExtractor={(item) =>
+              activeTab === 'myReplies'
+                ? `mr_${item.tid}_${item.replySnippet?.pid || 0}`
+                : `mt_${item.tid}`
+            }
+            contentContainerStyle={[
+              activeThreadList.length === 0 ? styles.emptyList : styles.listContent,
+              { paddingBottom: listBottomPad },
+            ]}
             refreshControl={
               <GHRefreshControl
                 refreshing={refreshing}
                 onRefresh={async () => {
+                  if (refreshing) return;
                   setRefreshing(true);
-                  await loadData(activeTab, 1, false);
-                  setRefreshing(false);
+                  try {
+                    await loadData(activeTab, 1, false, true);
+                  } finally {
+                    if (mountedRef.current) setRefreshing(false);
+                  }
                 }}
                 colors={[palette.accent]}
                 progressBackgroundColor={palette.surface}
@@ -759,12 +977,24 @@ export default function MessagesScreen() {
             ListFooterComponent={
               hasMore ? (
                 <Pressable
+                  disabled={loadingMore || refreshing}
                   onPress={() => loadData(activeTab, page + 1, true)}
-                  style={[styles.loadMoreBtn, { backgroundColor: palette.card, borderColor: palette.glassBorder }]}
+                  style={[
+                    styles.loadMoreBtn,
+                    {
+                      backgroundColor: palette.card,
+                      borderColor: palette.glassBorder,
+                      opacity: loadingMore || refreshing ? 0.65 : 1,
+                    },
+                  ]}
                 >
-                  <Text style={[styles.loadMoreText, subtleOutline, { color: palette.accent }]}>
-                    加载下一页
-                  </Text>
+                  {loadingMore ? (
+                    <ActivityIndicator size="small" color={palette.accent} />
+                  ) : (
+                    <Text style={[styles.loadMoreText, subtleOutline, { color: palette.accent }]}>
+                      加载下一页
+                    </Text>
+                  )}
                 </Pressable>
               ) : undefined
             }
@@ -818,68 +1048,118 @@ export default function MessagesScreen() {
         visible={newPmVisible}
         transparent
         animationType="fade"
-        onRequestClose={() => setNewPmVisible(false)}
+        onRequestClose={closeNewPmModal}
       >
-        <Pressable style={styles.modalBackdrop} onPress={() => setNewPmVisible(false)}>
-          <Pressable onPress={() => undefined} style={styles.modalHost}>
-            <GlassSurface variant="floating" borderRadius={24} contentStyle={styles.modalInner}>
-              <View style={styles.modalHeader}>
-                <Text style={[styles.modalTitle, textOutline, { color: palette.text }]}>发起新私信</Text>
-                <Pressable onPress={() => setNewPmVisible(false)} hitSlop={8}>
-                  <Ionicons name="close" size={20} color={palette.textSecondary} />
-                </Pressable>
-              </View>
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        >
+          <ScrollView
+            style={styles.modalScroll}
+            contentContainerStyle={styles.modalScrollContent}
+            keyboardShouldPersistTaps="handled"
+            bounces={false}
+          >
+            <Pressable
+              style={styles.modalBackdropHitArea}
+              disabled={sendingPm}
+              onPress={closeNewPmModal}
+            >
+              <Pressable onPress={() => undefined} style={styles.modalHost}>
+                <GlassSurface variant="floating" borderRadius={24} contentStyle={styles.modalInner}>
+                  <View style={styles.modalHeader}>
+                    <Text style={[styles.modalTitle, textOutline, { color: palette.text }]}>发起新私信</Text>
+                    <Pressable
+                      disabled={sendingPm}
+                      onPress={closeNewPmModal}
+                      hitSlop={8}
+                      style={{ opacity: sendingPm ? 0.45 : 1 }}
+                    >
+                      <Ionicons name="close" size={20} color={palette.textSecondary} />
+                    </Pressable>
+                  </View>
 
-              <TextInput
-                value={pmTo}
-                onChangeText={setPmTo}
-                placeholder="收件人 UID 或用户名（多人用空格分隔）"
-                placeholderTextColor={palette.textMuted}
-                style={[
-                  styles.modalInput,
-                  { backgroundColor: palette.glassBg, borderColor: palette.glassBorder, color: palette.text },
-                ]}
-              />
-              <TextInput
-                value={pmSubject}
-                onChangeText={setPmSubject}
-                placeholder="私信标题"
-                placeholderTextColor={palette.textMuted}
-                style={[
-                  styles.modalInput,
-                  { backgroundColor: palette.glassBg, borderColor: palette.glassBorder, color: palette.text },
-                ]}
-              />
-              <TextInput
-                value={pmContent}
-                onChangeText={setPmContent}
-                placeholder="输入私信正文内容…"
-                placeholderTextColor={palette.textMuted}
-                multiline
-                textAlignVertical="top"
-                style={[
-                  styles.modalTextarea,
-                  { backgroundColor: palette.glassBg, borderColor: palette.glassBorder, color: palette.text },
-                ]}
-              />
+                  {pmFormError ? (
+                    <View
+                      style={[
+                        styles.modalErrorBar,
+                        { backgroundColor: palette.dangerSoft, borderColor: palette.danger },
+                      ]}
+                    >
+                      <Ionicons name="alert-circle-outline" size={16} color={palette.danger} />
+                      <Text
+                        {...ANDROID_SAFE_TEXT_PROPS}
+                        style={[styles.modalErrorText, { color: palette.danger }]}
+                      >
+                        {pmFormError}
+                      </Text>
+                    </View>
+                  ) : null}
 
-              <Pressable
-                disabled={sendingPm}
-                onPress={handleSendNewPm}
-                style={[
-                  styles.modalSendBtn,
-                  { backgroundColor: palette.accent, opacity: sendingPm ? 0.6 : 1 },
-                ]}
-              >
-                {sendingPm ? (
-                  <ActivityIndicator size="small" color={palette.accentText} />
-                ) : (
-                  <Text style={[styles.modalSendText, { color: palette.accentText }]}>发送私信</Text>
-                )}
+                  <TextInput
+                    value={pmTo}
+                    editable={!sendingPm}
+                    onChangeText={(t) => {
+                      setPmTo(t);
+                      if (pmFormError) setPmFormError(null);
+                    }}
+                    placeholder="收件人 UID 或用户名（多人用空格分隔）"
+                    placeholderTextColor={palette.textMuted}
+                    style={[
+                      styles.modalInput,
+                      { backgroundColor: palette.glassBg, borderColor: palette.glassBorder, color: palette.text },
+                    ]}
+                  />
+                  <TextInput
+                    value={pmSubject}
+                    editable={!sendingPm}
+                    onChangeText={(t) => {
+                      setPmSubject(t);
+                      if (pmFormError) setPmFormError(null);
+                    }}
+                    placeholder="私信标题"
+                    placeholderTextColor={palette.textMuted}
+                    style={[
+                      styles.modalInput,
+                      { backgroundColor: palette.glassBg, borderColor: palette.glassBorder, color: palette.text },
+                    ]}
+                  />
+                  <TextInput
+                    value={pmContent}
+                    editable={!sendingPm}
+                    onChangeText={(t) => {
+                      setPmContent(t);
+                      if (pmFormError) setPmFormError(null);
+                    }}
+                    placeholder="输入私信正文内容…"
+                    placeholderTextColor={palette.textMuted}
+                    multiline
+                    textAlignVertical="top"
+                    style={[
+                      styles.modalTextarea,
+                      { backgroundColor: palette.glassBg, borderColor: palette.glassBorder, color: palette.text },
+                    ]}
+                  />
+
+                  <Pressable
+                    disabled={sendingPm}
+                    onPress={handleSendNewPm}
+                    style={[
+                      styles.modalSendBtn,
+                      { backgroundColor: palette.accent, opacity: sendingPm ? 0.6 : 1 },
+                    ]}
+                  >
+                    {sendingPm ? (
+                      <ActivityIndicator size="small" color={palette.accentText} />
+                    ) : (
+                      <Text style={[styles.modalSendText, { color: palette.accentText }]}>发送私信</Text>
+                    )}
+                  </Pressable>
+                </GlassSurface>
               </Pressable>
-            </GlassSurface>
-          </Pressable>
-        </Pressable>
+            </Pressable>
+          </ScrollView>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
   );
@@ -1085,6 +1365,15 @@ const styles = StyleSheet.create({
   modalBackdrop: {
     flex: 1,
     backgroundColor: 'rgba(8, 7, 12, 0.48)',
+  },
+  modalScroll: {
+    flex: 1,
+  },
+  modalScrollContent: {
+    flexGrow: 1,
+  },
+  modalBackdropHitArea: {
+    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
     padding: 20,
@@ -1096,6 +1385,34 @@ const styles = StyleSheet.create({
   modalInner: {
     padding: 18,
     gap: 11,
+  },
+  modalErrorBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 11,
+    borderWidth: 1,
+  },
+  modalErrorText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '600',
+  },
+  pmNoticeBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  pmNoticeText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '700',
   },
   modalHeader: {
     flexDirection: 'row',

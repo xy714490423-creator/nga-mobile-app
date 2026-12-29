@@ -309,20 +309,66 @@ export const NGA_SMILE_PACKS: Record<string, SmilePack> = {
   }
 };
 
+const hasOwn = Object.prototype.hasOwnProperty;
+
+function decodeSmileEntities(input: string): string {
+  if (!input.includes('&')) return input;
+  let text = input;
+  for (let pass = 0; pass < 2; pass++) {
+    const next = text
+      .replace(/&amp;/gi, '&')
+      .replace(/&hellip;/gi, '…')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&apos;/gi, "'")
+      .replace(/&#(\d+);/g, (m, num) => {
+        const code = Number(num);
+        if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return m;
+        if (code >= 0xd800 && code <= 0xdfff) return '';
+        return String.fromCodePoint(code);
+      })
+      .replace(/&#x([0-9a-f]+);/gi, (m, hex) => {
+        const code = parseInt(hex, 16);
+        if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return m;
+        if (code >= 0xd800 && code <= 0xdfff) return '';
+        return String.fromCodePoint(code);
+      });
+    if (next === text) break;
+    text = next;
+  }
+  return text;
+}
+
 export function resolveNgaSmileUrl(rawCode: string): { url: string; label: string } | null {
-  const trimmed = rawCode.trim();
+  if (typeof rawCode !== 'string') return null;
+  const trimmed = decodeSmileEntities(rawCode).trim();
+  if (!trimmed) return null;
   if (/^\d+$/.test(trimmed)) {
-    const file = NGA_SMILE_PACKS['0']?.items[trimmed];
-    if (file) return { url: NGA_SMILE_BASE_URL + file, label: trimmed };
+    const defaultItems = NGA_SMILE_PACKS['0']?.items;
+    if (defaultItems && hasOwn.call(defaultItems, trimmed)) {
+      return { url: NGA_SMILE_BASE_URL + defaultItems[trimmed], label: trimmed };
+    }
     return null;
   }
   const idx = trimmed.indexOf(':');
   if (idx === -1) return null;
-  const pack = trimmed.slice(0, idx) || '0';
-  const key = trimmed.slice(idx + 1);
-  const file = NGA_SMILE_PACKS[pack]?.items[key];
-  if (!file) return null;
-  return { url: NGA_SMILE_BASE_URL + file, label: key };
+  const pack = (trimmed.slice(0, idx).trim() || '0').toLowerCase();
+  const key = trimmed.slice(idx + 1).trim();
+  if (!key || !hasOwn.call(NGA_SMILE_PACKS, pack)) return null;
+  const items = NGA_SMILE_PACKS[pack].items;
+  if (!items) return null;
+  if (hasOwn.call(items, key)) {
+    return { url: NGA_SMILE_BASE_URL + items[key], label: key };
+  }
+  const lowerKey = key.toLowerCase();
+  for (const ownKey of Object.keys(items)) {
+    if (ownKey.toLowerCase() === lowerKey) {
+      return { url: NGA_SMILE_BASE_URL + items[ownKey], label: ownKey };
+    }
+  }
+  return null;
 }
 
 export const QUICK_SMILE_KEYS: { tag: string; label: string; url: string }[] = [

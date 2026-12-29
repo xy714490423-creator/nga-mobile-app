@@ -4,12 +4,12 @@ plugins {
 }
 
 group = 'cn.nga.mobileclient'
-version = '1.1.6'
+version = '1.5.0'
 
 android {
   namespace "cn.nga.mobileclient.nativetools"
   defaultConfig {
     versionCode 1
-    versionName '1.1.6'
+    versionName '1.5.0'
   }
 }
