@@ -125,11 +125,15 @@ jobs:
           fi
           CERT_INFO="$("$APKSIGNER" verify --print-certs "$SRC_APK")"
           echo "$CERT_INFO"
-          if ! echo "$CERT_INFO" | grep -Fq "Signer #1 certificate SHA-256 digest"; then
-            echo "Error: Failed to verify Signer #1 certificate SHA-256 digest from $SRC_APK"
+          if ! printf '%s\n' "$CERT_INFO" | grep -Eq 'certificate SHA-256 digest:[[:space:]]*[0-9a-fA-F]{64}'; then
+            echo "Error: Failed to verify certificate SHA-256 digest from $SRC_APK"
             exit 1
           fi
-          if echo "$CERT_INFO" | grep -qi "Android Debug"; then
+          if ! printf '%s\n' "$CERT_INFO" | grep -Eq 'certificate DN:'; then
+            echo "Error: Failed to verify certificate DN from $SRC_APK"
+            exit 1
+          fi
+          if printf '%s\n' "$CERT_INFO" | grep -qi "Android Debug"; then
             echo "Error: Release APK is signed with Android Debug certificate! Aborting."
             exit 1
           fi
